@@ -88,7 +88,7 @@
     }
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "^3.18.4",
+    "@deepseek-ai/schemastery": "^3.19.0",
     "clsx": "^2.1.1",
     "qrcode.react": "^4.2.0",
     "web-push": "^3.6.7",
