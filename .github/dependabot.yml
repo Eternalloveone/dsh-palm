@@ -21,6 +21,14 @@ updates:
         dependency-type: production
       development-dependencies:
         dependency-type: development
+    ignore:
+      # web-push 4.x is ESM-only and has no `default` export. The plugin's
+      # `import webPush from 'web-push'` (src/notify/notify-store.ts,
+      # src/notify/notify-deliver.ts) would then fail at ESM link time and take
+      # the whole plugin down, not just pushes (see PR #13). Major bumps stay
+      # ignored until that migration is done.
+      - dependency-name: web-push
+        update-types: ['version-update:semver-major']
   - package-ecosystem: github-actions
     directory: /
     schedule:
