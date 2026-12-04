@@ -22,11 +22,11 @@
     "src/mobile/platform/skin-catalog.ts": 207
   },
   "dirs": {
-    "src/mobile": 64157,
+    "src/mobile": 64188,
     "src/mobile/styles": 0,
     "src/mobile/api": 4103,
     "src/mobile/components": 3138,
-    "src/mobile/data": 2126,
+    "src/mobile/data": 2170,
     "src/mobile/design": 380,
     "src/mobile/dev": 187,
     "src/mobile/kernels": 774,
@@ -49,7 +49,7 @@
       "expires": "2027-03-31"
     },
     "src/mobile": {
-      "reason": "2026-11-17 消息行的改动（image placeholder / 行内尺寸交给 image-box），实测 message-row 1425、src/mobile 63185；按实测 + 15 余量上调，P8 收账时回落。 ⏹ 2026-11-17 S1.1 新增 stream/scroll-claim.ts（60 行纯判定）+ use-stick-to-bottom.scrollToTarget（+73）+ ChatView 定位改走唯一入口（+2）（结构性新增而非补丁；P8 收账时与其余 dirs 一并回落）。（同上 +1，63312。） ⏹ 2026-11-17 S2 行高账本：新增 views/chat/lib/row-metrics.ts（实测优先/按身份记账/视口上方不收新值）与 use-row-window 接入 ResizeObserver（+45），合计 +208（结构性新增；P8 收账时与其余 dirs 一并回落）。 ⏹ 2026-11-17 S2b 测量补偿接线：账本 record 返回 shift、窗口层把差值交回 scrollBy（+54）。 ⏹ 2026-11-17 S4-1：搜索落点机制搬进 views/chat/hooks/use-search-marks.ts（+94，ChatView 同时 −254）。 ⏹ 2026-11-17 S4-2a：ChatView 的 props/常量契约搬进 chat/chat-view-contract.ts（净 +27，ChatView 同时 −129）。 ⏹ 2026-11-17 S4-2b：回合锚点三个纯函数搬进 chat/lib/turn-anchor.ts（+1，ChatView −82）。 ⏹ 2026-11-17 S4-3a：补页锚点并回滚动所有者（history −102、ui +47，净 +6；散读布局 62→56）。 ⏹ 2026-11-17 S4-3b：滚动所有者新增 gapPx/noteContentHeight/firstRowIdAbove（+35），ChatView 少 8 行、散读布局 56→50。 ⏹ 2026-11-17 S4-3c：阅读读数收进 reading-projection（+61），ChatView 少 41 行。 ⏹ 2026-11-17 T3′：卡补读判据收进 card-recovery.ts（+62 含用例）。 ⏹ 2026-11-17 T1：行收工判据收进 row-phase.ts（+59 含用例），ChatView −6。 ⏹ 2026-11-17 T2：状态条投影收进 stream/status-feed.ts（+115 含用例），ChatView −25。 ⏹ 2026-11-17 S5-1：搜索/定位/翻页状态收进 search-locate-store.ts（+80），ChatView −11。 ⏹ 2026-11-18 空白屏根因修复：use-row-window 判据改用 DOM 真几何并新增「视口不能停在下方占位里」不变量（+50，明细见 views 条目）。",
+      "reason": "2026-11-17 消息行的改动（image placeholder / 行内尺寸交给 image-box），实测 message-row 1425、src/mobile 63185；按实测 + 15 余量上调，P8 收账时回落。 ⏹ 2026-11-17 S1.1 新增 stream/scroll-claim.ts（60 行纯判定）+ use-stick-to-bottom.scrollToTarget（+73）+ ChatView 定位改走唯一入口（+2）（结构性新增而非补丁；P8 收账时与其余 dirs 一并回落）。（同上 +1，63312。） ⏹ 2026-11-17 S2 行高账本：新增 views/chat/lib/row-metrics.ts（实测优先/按身份记账/视口上方不收新值）与 use-row-window 接入 ResizeObserver（+45），合计 +208（结构性新增；P8 收账时与其余 dirs 一并回落）。 ⏹ 2026-11-17 S2b 测量补偿接线：账本 record 返回 shift、窗口层把差值交回 scrollBy（+54）。 ⏹ 2026-11-17 S4-1：搜索落点机制搬进 views/chat/hooks/use-search-marks.ts（+94，ChatView 同时 −254）。 ⏹ 2026-11-17 S4-2a：ChatView 的 props/常量契约搬进 chat/chat-view-contract.ts（净 +27，ChatView 同时 −129）。 ⏹ 2026-11-17 S4-2b：回合锚点三个纯函数搬进 chat/lib/turn-anchor.ts（+1，ChatView −82）。 ⏹ 2026-11-17 S4-3a：补页锚点并回滚动所有者（history −102、ui +47，净 +6；散读布局 62→56）。 ⏹ 2026-11-17 S4-3b：滚动所有者新增 gapPx/noteContentHeight/firstRowIdAbove（+35），ChatView 少 8 行、散读布局 56→50。 ⏹ 2026-11-17 S4-3c：阅读读数收进 reading-projection（+61），ChatView 少 41 行。 ⏹ 2026-11-17 T3′：卡补读判据收进 card-recovery.ts（+62 含用例）。 ⏹ 2026-11-17 T1：行收工判据收进 row-phase.ts（+59 含用例），ChatView −6。 ⏹ 2026-11-17 T2：状态条投影收进 stream/status-feed.ts（+115 含用例），ChatView −25。 ⏹ 2026-11-17 S5-1：搜索/定位/翻页状态收进 search-locate-store.ts（+80），ChatView −11。 ⏹ 2026-11-18 空白屏根因修复：use-row-window 判据改用 DOM 真几何并新增「视口不能停在下方占位里」不变量（+50，明细见 views 条目）。 ⏹ 2026-12-04 补齐不再被流式帧饿死：use-row-window 的补齐改成自续链条（只在「是否还在补」翻转时重建、行数走 ref），+28 —— 原来计时器挂在 start/total 依赖上，流式回合里每帧 cleanup 都清掉它，窗口冻在尾部 32 行，更早的行（含开这一轮的用户消息）整场不进 DOM。",
       "expires": "2027-03-31"
     },
     "src/mobile/shared": {
@@ -105,7 +105,7 @@
       "expires": "2027-03-31"
     },
     "src/mobile/data": {
-      "reason": "2026-11-15 跨会话排队：session.ts 的 entryLoads 闸门扩成全局（anyEntryWaiters）—— 切走后旧会话的 rows:false 还在和新会话首屏抢宿主单线程。实测同一个 73 字节响应：单独 TTFB 1.3ms，切会话时排队 1508ms，首屏排在它后面。 ｜ 2026-11-15 历史页去重：`data/impl/session.ts` 的 history() 增加同参数短期复用（10s TTL + 在飞合并）。真机实测切一个会话时 session.history 被两条链路各拉三页、参数逐字相同（25 / beforeSeq 2386 / beforeSeq 2235），255KB 拉了两遍共 510KB；一条是分页器往上补，另一条是 loadTurnReportRows 补读交付卡片。会话日志越大越贵（要解压整份日志，52MB 会话实测 34 秒），这 2 倍重复直接翻倍了切会话的卡顿。改后请求 6→3、数据 510KB→255KB（perf-switch-timeline 实测）。 ｜ 2026-11-15 首屏闸门：sessionState 唯一出口加 entryLoads（首屏读日志期间，同会话 rows:false 的收件箱/回合对账/语音/附件请求等它落地再发），一处覆盖全部调用点。真机时间线：两条读同一份日志，rows:false 708ms、首屏 1682ms，用户等的是这段排队。 ｜ 2026-11-14 切换会话误降级修复：chat-page.ts 的 entryOrTail 判据从「行数是否够 40」改成「是否固定回一页 25 行 + 连续两次才认定」，并新增 pagedStrikes 计数与注释（+21 行）。原判据会把任何不足 40 行的会话当成老宿主，一进短会话就全局降级到 logTail，之后每次切换都慢 —— 这是「切来切去都卡」的真因。 ｜ 2026-11-16 修「用户消息/正文不见」：history 空页自愈（data 的 historyOrFoldChat）+ 更早页折不出行时不中断铺开（ChatView）。 ｜ 2026-11-16 根因修复：auto-extend 的「已加载行数」改按渲染行统计（原来数宿主行，1 行页面被判成已够 16 行，铺开循环一次都不跑 → 用户消息消失）。",
+      "reason": "2026-11-15 跨会话排队：session.ts 的 entryLoads 闸门扩成全局（anyEntryWaiters）—— 切走后旧会话的 rows:false 还在和新会话首屏抢宿主单线程。实测同一个 73 字节响应：单独 TTFB 1.3ms，切会话时排队 1508ms，首屏排在它后面。 ｜ 2026-11-15 历史页去重：`data/impl/session.ts` 的 history() 增加同参数短期复用（10s TTL + 在飞合并）。真机实测切一个会话时 session.history 被两条链路各拉三页、参数逐字相同（25 / beforeSeq 2386 / beforeSeq 2235），255KB 拉了两遍共 510KB；一条是分页器往上补，另一条是 loadTurnReportRows 补读交付卡片。会话日志越大越贵（要解压整份日志，52MB 会话实测 34 秒），这 2 倍重复直接翻倍了切会话的卡顿。改后请求 6→3、数据 510KB→255KB（perf-switch-timeline 实测）。 ｜ 2026-11-15 首屏闸门：sessionState 唯一出口加 entryLoads（首屏读日志期间，同会话 rows:false 的收件箱/回合对账/语音/附件请求等它落地再发），一处覆盖全部调用点。真机时间线：两条读同一份日志，rows:false 708ms、首屏 1682ms，用户等的是这段排队。 ｜ 2026-11-14 切换会话误降级修复：chat-page.ts 的 entryOrTail 判据从「行数是否够 40」改成「是否固定回一页 25 行 + 连续两次才认定」，并新增 pagedStrikes 计数与注释（+21 行）。原判据会把任何不足 40 行的会话当成老宿主，一进短会话就全局降级到 logTail，之后每次切换都慢 —— 这是「切来切去都卡」的真因。 ｜ 2026-11-16 修「用户消息/正文不见」：history 空页自愈（data 的 historyOrFoldChat）+ 更早页折不出行时不中断铺开（ChatView）。 ｜ 2026-11-16 根因修复：auto-extend 的「已加载行数」改按渲染行统计（原来数宿主行，1 行页面被判成已够 16 行，铺开循环一次都不跑 → 用户消息消失）。 ｜ 2026-12-04 首屏补到一条用户消息：chat-page.ts 新增 ensureUserRow（页里没有 user 行就往前补最多两页，失败/到头就原样交出），+44；补的是宿主按字节窗口切在半轮中间时「我发的话不见了」这条，注释里从 2026-11-16 就写着这个承诺、此前没有任何实现。",
       "expires": "2027-03-31"
     },
     "src/mobile/design": {

@@ -37,8 +37,12 @@ const tailMock = vi.mocked(logTail)
 const chatMock = vi.mocked(readChat)
 const historyMock = vi.mocked(history)
 
-/** 造 n 行"行"（形状只要够 foldChatPage 用）。 */
-const rows = (n: number) => Array.from({ length: n }, (_, index) => ({ id: `r${index}`, kind: 'assistant' as const, seq: index + 1 }))
+/** 造 n 行"行"（形状只要够 foldChatPage 用）。首行给 user：正常尾页就是"用户一句话 + 回复"。 */
+const rows = (n: number) => Array.from({ length: n }, (_, index) => ({
+  id: `r${index}`,
+  kind: index === 0 ? ('user' as const) : ('assistant' as const),
+  seq: index + 1,
+}))
 
 /** 一份能跳过投影补读分支的原子快照。 */
 const entry = (n: number) => ({
