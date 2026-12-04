@@ -163,15 +163,29 @@ export function useRowWindow(input: RowWindowInput): RowWindow {
   /*
    * 补齐：一次只多挂一屏，然后让出主线程 —— 一次挂满会把进会话按住（真机就是卡）。
    * 这是后台行为：用户在看尾部，补上来的都是他看不见的历史。
+   *
+   * **链条自己续、不挂在渲染上**（2026-12-04 修）：`start`/`total` 在流式回合里
+   * 每一帧都在变，只要它们进了依赖，cleanup 就把上一拍的计时器清掉，补齐永远等不到
+   * 那 120ms —— 窗口冻在"尾部一屏"，更早的行（包括开这个回合的那条用户消息）整场
+   * 都不进 DOM，屏幕上就是「我的话没了，只剩回复和工具卡」。这里只在"是否还在补"
+   * 翻转时重建链条，行数用 ref 读。
    */
+  const filling = start > 0
   useEffect(() => {
-    if (off || scroller === null || start === 0) return
-    const timer = setTimeout(
-      () => setMounted(current => Math.min(total, current + WINDOW_RENDER_ROWS)),
-      120,
-    )
-    return () => clearTimeout(timer)
-  }, [off, scroller, start, total])
+    if (off || scroller === null || !filling) return
+    let cancelled = false
+    let timer = 0
+    const step = (): void => {
+      if (cancelled) return
+      setMounted(current => Math.min(totalRef.current, current + WINDOW_RENDER_ROWS))
+      timer = window.setTimeout(step, 120)
+    }
+    timer = window.setTimeout(step, 120)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [off, scroller, filling])
 
   /*
    * 读者往上滑到已挂载区间的上沿：**当场**再挂一屏，别等他滑进还没挂的那段。
