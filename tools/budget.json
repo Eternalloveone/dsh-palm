@@ -22,7 +22,7 @@
     "src/mobile/platform/skin-catalog.ts": 207
   },
   "dirs": {
-    "src/mobile": 64188,
+    "src/mobile": 64217,
     "src/mobile/styles": 0,
     "src/mobile/api": 4103,
     "src/mobile/components": 3138,
@@ -33,7 +33,7 @@
     "src/mobile/message-row": 1425,
     "src/mobile/platform": 5208,
     "src/mobile/projections": 548,
-    "src/mobile/render": 7657,
+    "src/mobile/render": 7686,
     "src/mobile/runtime": 450,
     "src/mobile/session": 4047,
     "src/mobile/shared": 293,
@@ -81,7 +81,7 @@
       "expires": "2027-03-31"
     },
     "src/mobile/render": {
-      "reason": "P4 结论卡接入 render/message-row.tsx：纯文字回合由空白改为渲染结论卡（+18 行）与 4 条行级测试；旧状态条合并后回落 ｜ 2026-11-12 render 目录按实测放开（+8）：本批是并行会话的 run-status / markdown / message-row 增量，搜索定位重写未改本目录。 ｜ 2026-11-13 搜索口径统一：新增 mobile/render/search-corpus.ts（搜索语料唯一真源：只收用户消息 + 助手结论正文，思考/工具/过程/代码块一律不算）与 shared/strip-tool-blocks.ts（mobile 与宿主共用剥离规则），host/search-text.ts 只留 documentRows 与转出口；预算按实测同步。 ｜ 2026-11-13 搜索高亮分通道：focusedQuery（搜索，只标答案/气泡）与 anchorQuery（定位，可落在折叠步骤并展开），过程条不再接搜索词；预算按实测同步。 ｜ 2026-11-14 按实测同步：手机端性能批次（会话同步账簿 chat-sync-ledger、同帧读去重 dedupeRead、首屏行数收敛 120→40、图标层守卫测试）与并行会话的皮肤/对话流增量一并按实测放开，待两批收尾后一起回落。 ｜ 2026-11-16 冷启动「两个过程条」排查第一步：新增 render/seq-domain.ts（seq 域判定 + 每会话一次上报节流 + window.__palmSeqDomain 快照，约 115 行）与 seq-domain.test.ts（10 条用例），messages.ts 的 EventFolder 记下 lastFoldSkipped（+9）；目录按实测放开到 7484。这一步只采集证据，不改变渲染与去重行为。 ｜ 2026-11-16 冷启动「两个过程条」根治（真机证据：同一轮一张绿点 33 次 / 一张红点 15 次，id、seq 区间、turn+step 全对不上）：messages.ts 新增 mergeFinishedTurnDuplicates —— 只收「一收工、一在跑」这种一眼可判的形态（两个都在跑=并行步骤、两个都收工=历史切片，一律不动），收工那份定状态与时间、内容取两者更全的，并把并进来的 running 工具落成 ok（否则合并后的行仍被判成在跑）；+56，目录放开到 7540。 ｜ 2026-11-16 同轮两份第二次现场（两张都绿点、标题都是「成了」，33 次与 17 次）：规则从「只收一收工一在跑」放开为「同 turn 一律收一行」（渲染后一轮只有一行是契约，四道老判据靠 id/seq/turn+step，域一错开就全放过）；上报改带每轮明细（ids/tools/running）。 ｜ 2026-11-16 同上，补「两份都必须带工具调用」的守卫（纯文本多条助手消息同轮并存是合法的 —— 突发消息、插话后的多段回答，合掉会丢正文）+6。 ｜ 2026-11-16 冷启动一屏多张孤卡（真机实测：6 张卡、4 张所属行无正文；宿主同轮最后一行有 1500+ 字正文）：keepTurnReports 从「只带卡」改为「卡与正文成对保留」，页里该轮无正文就不带卡 +16。 ｜ 2026-11-16 冷启动一屏 8 张过程条（真机实测：首屏那次提交 70+ 行、rawSpan=4123..8832，覆盖 8 轮，每轮一张卡）：新增 hideHistoricalProcessCards，只留最近两轮的过程条卡 + 3 条用例。 ｜ 2026-11-16 冷启动/切回一屏两条过程条（真机：一次提问下宿主 turn 12 收工 + turn 13 续跑，中间无用户消息）：hideHistoricalProcessCards 增「续跑前段不画卡」，卡按段收敛。 ｜ 2026-11-16 缓存带构建戳（旧 bundle 存下的那一屏不再直通）+ coalesceTurnMessages 回滚到基线。 ⏹ 2026-11-17 S2 MessageRow 增 rowKey prop 与 data-row-key 属性（3 处根元素，+7）（结构性新增；P8 收账时与其余 dirs 一并回落）。",
+      "reason": "P4 结论卡接入 render/message-row.tsx：纯文字回合由空白改为渲染结论卡（+18 行）与 4 条行级测试；旧状态条合并后回落 ｜ 2026-11-12 render 目录按实测放开（+8）：本批是并行会话的 run-status / markdown / message-row 增量，搜索定位重写未改本目录。 ｜ 2026-11-13 搜索口径统一：新增 mobile/render/search-corpus.ts（搜索语料唯一真源：只收用户消息 + 助手结论正文，思考/工具/过程/代码块一律不算）与 shared/strip-tool-blocks.ts（mobile 与宿主共用剥离规则），host/search-text.ts 只留 documentRows 与转出口；预算按实测同步。 ｜ 2026-11-13 搜索高亮分通道：focusedQuery（搜索，只标答案/气泡）与 anchorQuery（定位，可落在折叠步骤并展开），过程条不再接搜索词；预算按实测同步。 ｜ 2026-11-14 按实测同步：手机端性能批次（会话同步账簿 chat-sync-ledger、同帧读去重 dedupeRead、首屏行数收敛 120→40、图标层守卫测试）与并行会话的皮肤/对话流增量一并按实测放开，待两批收尾后一起回落。 ｜ 2026-11-16 冷启动「两个过程条」排查第一步：新增 render/seq-domain.ts（seq 域判定 + 每会话一次上报节流 + window.__palmSeqDomain 快照，约 115 行）与 seq-domain.test.ts（10 条用例），messages.ts 的 EventFolder 记下 lastFoldSkipped（+9）；目录按实测放开到 7484。这一步只采集证据，不改变渲染与去重行为。 ｜ 2026-11-16 冷启动「两个过程条」根治（真机证据：同一轮一张绿点 33 次 / 一张红点 15 次，id、seq 区间、turn+step 全对不上）：messages.ts 新增 mergeFinishedTurnDuplicates —— 只收「一收工、一在跑」这种一眼可判的形态（两个都在跑=并行步骤、两个都收工=历史切片，一律不动），收工那份定状态与时间、内容取两者更全的，并把并进来的 running 工具落成 ok（否则合并后的行仍被判成在跑）；+56，目录放开到 7540。 ｜ 2026-11-16 同轮两份第二次现场（两张都绿点、标题都是「成了」，33 次与 17 次）：规则从「只收一收工一在跑」放开为「同 turn 一律收一行」（渲染后一轮只有一行是契约，四道老判据靠 id/seq/turn+step，域一错开就全放过）；上报改带每轮明细（ids/tools/running）。 ｜ 2026-11-16 同上，补「两份都必须带工具调用」的守卫（纯文本多条助手消息同轮并存是合法的 —— 突发消息、插话后的多段回答，合掉会丢正文）+6。 ｜ 2026-11-16 冷启动一屏多张孤卡（真机实测：6 张卡、4 张所属行无正文；宿主同轮最后一行有 1500+ 字正文）：keepTurnReports 从「只带卡」改为「卡与正文成对保留」，页里该轮无正文就不带卡 +16。 ｜ 2026-11-16 冷启动一屏 8 张过程条（真机实测：首屏那次提交 70+ 行、rawSpan=4123..8832，覆盖 8 轮，每轮一张卡）：新增 hideHistoricalProcessCards，只留最近两轮的过程条卡 + 3 条用例。 ｜ 2026-11-16 冷启动/切回一屏两条过程条（真机：一次提问下宿主 turn 12 收工 + turn 13 续跑，中间无用户消息）：hideHistoricalProcessCards 增「续跑前段不画卡」，卡按段收敛。 ｜ 2026-11-16 缓存带构建戳（旧 bundle 存下的那一屏不再直通）+ coalesceTurnMessages 回滚到基线。 ⏹ 2026-11-17 S2 MessageRow 增 rowKey prop 与 data-row-key 属性（3 处根元素，+7）（结构性新增；P8 收账时与其余 dirs 一并回落）。 ⏹ 2026-12-04 换页保留判据改成覆盖关系：preferRicherRows 不再「页覆盖范围内页里没有就丢」，改为按行的 seq 区间判页有没有表达过那段事件（+29 含注释；用例 row-retention.test.ts 5 条）。治的是真机「过程卡还在、正文没了」——页（宿主窗口缓存）比屏幕旧时抹掉最后一帧。",
       "expires": "2026-12-11"
     },
     "src/mobile/layouts": {

@@ -1746,6 +1746,35 @@ export function preferRicherRows(
   const keptOlder = previous
     .filter(row => (row.startSeq ?? row.seq) < firstNextSeq)
     .slice(-MAX_KEPT_OLDER_ROWS)
+  /*
+   * **页是"这一轮的部分视图"还是"整轮替换"**（2026-12-04 根治）。
+   *
+   * 旧判据只看位置：比页首更早的行保留，**页覆盖范围内**、页里却没有的行一律丢掉。
+   * 于是页只要比屏幕略旧（宿主窗口缓存没被 push 最后一帧刷新、或窗口在轮边界截断），
+   * 屏幕上那一轮的最后一段正文就被静默抹掉 —— 真机表现是"过程卡还在，正文没了"，
+   * 而所有折叠/去重都正常（回放实测：单帧折叠链路一路留着它）。
+   *
+   * 判据换成覆盖关系：页里没有任何一行**覆盖**它的 seq（行的 `startSeq..seq` 就是它
+   * 覆盖的事件区间），说明这一段事件页根本没表达出来 → 它是漏帧，保留；反过来，页里有
+   * 一行覆盖它（同一轮已被并成一行，或同一行换了个身份），页已经表达过 → 不重复保留。
+   */
+  const pageTailSeq = next[next.length - 1]!.seq
+  const covered = (seq: number): boolean => next.some((row) => {
+    const start = row.startSeq ?? row.seq
+    return start <= seq && row.seq >= seq
+  })
+  const carried = previous.filter((row) => {
+    if (next.some(other => rowIdentity(other) === rowIdentity(row))) return false
+    // 页比屏幕还旧（尾页没吃到最后一帧）：屏上这几行是更新的真相，不能因为页里没有就丢。
+    if (row.seq > pageTailSeq) return true
+    if (row.seq < firstNextSeq) return false
+    // 在页覆盖范围内、页里却没有任何一行覆盖它 → 页把这段事件漏了（不是"替换"）。
+    return !covered(row.seq)
+  })
+  /** 按 seq 归位：补回来的行夹在页的行中间，不能整段塞到最前。 */
+  const seeded = carried.length === 0
+    ? keptOlder
+    : [...keptOlder, ...carried].sort((left, right) => (left.startSeq ?? left.seq) - (right.startSeq ?? right.seq))
   const merged: RenderMessage[] = []
   /** 身份 → 它在 merged 里的下标。同身份的行只出现一次，后来者就地合并。 */
   const slots = new Map<string, number>()
@@ -1767,7 +1796,7 @@ export function preferRicherRows(
     const mergedRow = mergeRows(merged[at]!, row)
     merged[at] = sameRenderedRow(merged[at]!, mergedRow) ? merged[at]! : mergedRow
   }
-  for (const older of keptOlder) pushOrMerge(older)
+  for (const older of seeded) pushOrMerge(older)
   for (const row of next) {
     // 真机（2026-10-29）：尾页每步一行（turn 98 step 3），实时流折出来的那段还没经历
     // `turn/start`、轮号是 undefined，id 又是另一套 —— 只按 id 找不到同一行，于是两行
