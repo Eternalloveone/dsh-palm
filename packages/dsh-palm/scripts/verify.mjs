@@ -674,6 +674,21 @@ function commitlint() {
       return run(`npx --prefix "${rootDir}" commitlint --edit "${file}"`, rootDir)
     }
     const hasOriginMain = git(['rev-parse', '--verify', 'origin/main']).status === 0
+    // A depth-1 checkout (pull_request default) has neither `origin/main` nor
+    // a parent commit: `HEAD~1..HEAD` would fail with "unknown revision".
+    // Fall back to linting just HEAD's message instead of failing the gate.
+    const hasParent = git(['rev-parse', '--verify', '--quiet', 'HEAD~1']).status === 0
+    if (!hasOriginMain && !hasParent) {
+      const head = git(['log', '-1', '--format=%B', 'HEAD'])
+      if (head.status !== 0) {
+        process.stdout.write('[verify] no origin/main or parent commit - skipping commitlint\n')
+        return true
+      }
+      const file = join(dir, 'message.txt')
+      writeFileSync(file, `${head.stdout}\n`)
+      process.stdout.write('[verify] shallow checkout: linting HEAD message only\n')
+      return run(`npx --prefix "${rootDir}" commitlint --edit "${file}"`, rootDir)
+    }
     const base = hasOriginMain ? 'origin/main' : 'HEAD~1'
     const range = git(['rev-list', '--count', `${base}..HEAD`])
     if (range.status === 0 && range.stdout === '0') {
