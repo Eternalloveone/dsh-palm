@@ -97,6 +97,30 @@ async function openChat(page, wait = 2500) {
   await page.waitForTimeout(wait)
 }
 
+/**
+ * 抽屉里是**活数据**：标题、时间、在跑状态、余额每次都会变 → 像素基线必然对不上。
+ * 截图前把会变的文本归一、去掉动态徽标/当前行标记（结构与图标不动），再拍；
+ * 遮罩下面的聊天正文也藏掉（它同样在变）。这样比的是版式，不是内容。
+ */
+async function stabilizeDrawer(page) {
+  await page.evaluate(() => {
+    document.querySelectorAll('.palm-drawer-row').forEach((row, index) => {
+      row.classList.remove('palm-drawer-row-current', 'palm-drawer-row-pinned')
+      const title = row.querySelector('.palm-drawer-title')
+      if (title !== null) title.textContent = `会话 ${String((index % 5) + 1).padStart(2, '0')}`
+      row.querySelectorAll('.palm-strip-wrap, .palm-drawer-when, .palm-drawer-pin').forEach(node => node.remove())
+    })
+    document.querySelectorAll('.palm-drawer-bucket').forEach(node => { node.textContent = '分组' })
+    const smalls = [...document.querySelectorAll('.palm-drawer-tool small')]
+    if (smalls[0] !== undefined) smalls[0].textContent = '1 在跑 · 8 刚完成'
+    if (smalls[1] !== undefined) smalls[1].textContent = '余额 ¥0.00'
+    if (smalls[2] !== undefined) smalls[2].textContent = '默认外观'
+    const chat = document.querySelector('.chat-scroll')
+    if (chat !== null) chat.style.visibility = 'hidden'
+  })
+  await page.waitForTimeout(120)
+}
+
 const surfaces = [
   {
     id: 'chat-composer',
@@ -118,6 +142,7 @@ const surfaces = [
     async prepare(page) {
       await openChat(page, 2500)
       await pressAndWait(page, '[aria-label="会话抽屉"]', '.palm-drawer', { settle: 700 })
+      await stabilizeDrawer(page)
     },
   },
   /* ── P6 迁出来的独立页（原来都是浮层，没有像素基线） ───────────────
@@ -161,15 +186,20 @@ const surfaces = [
 
 async function pickSession() {
   const explicit = process.env.PALM_SESSION
-  if (explicit !== undefined && explicit !== '') return explicit
   const list = (await rpc('session.list', { workspaceId: WORKSPACE }))?.value?.items ?? []
-  const ranked = list
+  const entries = list
     .map(item => ({
       id: item.sessionId ?? item.id,
       turns: item.projections?.values?.sessionStats?.turns ?? 0,
       running: item.running === true,
     }))
     .filter(entry => typeof entry.id === 'string' && entry.id !== '')
+  // PALM_SESSION 不生效：换一个会话，输入区/产物页的内容就变了，像素基线必然漂（实测 36%）。
+  // 像素基线只能绑在「固定挑法」上（空闲优先 + id 排序）。
+  if (explicit !== undefined && explicit !== '') {
+    console.warn('视觉基线固定挑「空闲 + id 排序」的会话，PALM_SESSION 不生效')
+  }
+  const ranked = entries
     // 优先挑**空闲**会话：在跑的会话输入区有排队条/停止按钮，截两次差 12%（实测）。
     // 同为空闲时按 id 排序（不是 turns/时间）：后两者会随活动变化，导致两次运行
     // 挑中不同会话，基线自然对不上（实测 chat-composer 相差 26%）。

@@ -7,7 +7,7 @@
  * 三种现场都跑：
  *   A. 在跑会话，反复进/出 10 次（每次采样 2 秒）
  *   B. 静置会话，逐个进 1 次（历史行/交付卡不许减少、不许被改写）
- *   C. 跨页面往返（列表 → 聊天 → 返回 → 再进）
+ *   C. 跨会话往返（聊天 → 抽屉 → 换会话 → 抽屉 → 回来）
  *
  * 用法：node tools/mobile-render-audit/stress-proc.mjs
  */
@@ -171,40 +171,56 @@ for (const id of idleIds) {
   await page.close()
 }
 
-// ── C. 跨页面往返：列表 → 聊天 → 返回 ─────────────────────────────────
-console.log('C 段：跨页面往返（列表 → 聊天 → 返回）')
+// ── C. 跨会话往返：聊天 → 抽屉 → 换会话 → 抽屉 → 回来 ─────────────────
+console.log('C 段：跨会话往返（聊天 → 抽屉 → 换会话 → 回来）')
 {
   const page = await ctx.newPage()
-  await page.goto(`${BASE}/m/?workspace=${WS}`, { waitUntil: 'domcontentloaded' })
-  // 等列表真的渲染出来（固定 1.5 秒偶发 0 行，会假报"列表空了"）
-  let listReady = false
-  for (let i = 0; i < 40; i += 1) {
-    await page.waitForTimeout(250)
-    const count = await page.evaluate(() => document.querySelectorAll('.mobile-row-sess, .mobile-row').length)
-    if (count > 0) { listReady = true; break }
-  }
-  if (!listReady) {
-    note('list-not-rendered', {})
-  }
-  const row = page.locator('.mobile-row-sess, .mobile-row').first()
-  if (await row.count() > 0) {
-    await row.click()
-    // 聊天页是"先骨架后正文"，固定 2 秒会偶发 0 行（实测 1 次假红）。
-    // 轮询到有行为止，最多 12 秒。
-    let inChat = await sampleOnce(page)
-    for (let i = 0; i < 24 && inChat.rows === 0; i += 1) {
-      await page.waitForTimeout(500)
-      inChat = await sampleOnce(page)
+  await page.goto(`${BASE}/m/?debug=1&workspace=${WS}`, { waitUntil: 'domcontentloaded' })
+  // 单一会话页（2026-11-08 起）：`?workspace=` 直接进上次的会话，没有独立列表页。
+  // 「返回」这次由会话抽屉承担：打开 → 点另一行 → 再开 → 点回来。
+  const waitChatRows = async (maxMs) => {
+    let snap = await sampleOnce(page)
+    const until = Date.now() + maxMs
+    while (snap.rows === 0 && Date.now() < until) {
+      await page.waitForTimeout(300)
+      snap = await sampleOnce(page)
       frames += 1
     }
-    if (inChat.rows === 0) note('chat-empty-after-nav', { rows: inChat.rows })
-    await page.goto(`${BASE}/m/?workspace=${WS}`, { waitUntil: 'domcontentloaded' })
-    await page.waitForTimeout(1200)
-    const inList = await page.evaluate(() => document.querySelectorAll('.mobile-row-sess').length)
-    frames += 1
-    if (inList === 0) note('list-empty-after-back', { rows: inList })
-  } else {
-    note('no-session-row-on-list', {})
+    return snap
+  }
+  const openDrawer = async () => {
+    const button = page.getByRole('button', { name: '会话抽屉' }).first()
+    if (await button.count() === 0) { note('drawer-button-missing', {}); return false }
+    await button.click({ timeout: 15_000 })
+    for (let i = 0; i < 25; i += 1) {
+      await page.waitForTimeout(200)
+      if (await page.evaluate(() => document.querySelectorAll('.palm-drawer-rows li').length > 0)) return true
+    }
+    note('drawer-rows-not-rendered', {})
+    return false
+  }
+  const inChat = await waitChatRows(12_000)
+  if (inChat.rows === 0) note('chat-empty-after-nav', { rows: inChat.rows })
+  if (await openDrawer()) {
+    const rows = page.locator('.palm-drawer-rows li')
+    const count = await rows.count()
+    if (count < 2) {
+      note('drawer-too-few-sessions', { rows: count })
+    } else {
+      await rows.nth(1).click({ timeout: 15_000 })
+      const switched = await waitChatRows(12_000)
+      if (switched.rows === 0) note('chat-empty-after-switch', { rows: switched.rows })
+      if (await openDrawer()) {
+        const rowsBack = page.locator('.palm-drawer-rows li')
+        if (await rowsBack.count() > 0) {
+          await rowsBack.first().click({ timeout: 15_000 })
+          const back = await waitChatRows(12_000)
+          if (back.rows === 0) note('chat-empty-after-back', { rows: back.rows })
+        } else {
+          note('drawer-rows-not-rendered', { after: 'switch' })
+        }
+      }
+    }
   }
   await page.close()
 }
