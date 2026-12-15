@@ -1,8 +1,10 @@
-// 模块图：用 TS 编译器 API 读真实 import 关系，替代正则扫描。
+// 模块图：用 @babel/parser 读真实 import 关系，替代正则扫描。
 // 覆盖正则漏掉的四种形态：动态 import()、export *、路径别名、import type。
+// 2026-12-15：typescript 7 的包入口不再导出 compiler API（createSourceFile 等）；
+// 这里用 Babel 的 TS/JSX parser 拿同一份 AST 语义（architecture 测试的依赖图）。
 import { readFileSync, existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import ts from 'typescript'
+import { parse } from '@babel/parser'
 
 export interface ModuleEdge {
   /** 发起方（相对仓库根，POSIX 分隔） */
@@ -43,9 +45,37 @@ export function resolveSpecifier(
   return null
 }
 
+/** Babel AST 的最小结构（只用到 type 与若干语法字段）。 */
+interface AstNode {
+  type: string
+  [key: string]: unknown
+}
+
+const isAstNode = (value: unknown): value is AstNode =>
+  typeof value === 'object' && value !== null && typeof (value as { type?: unknown }).type === 'string'
+
+const stringLiteral = (value: unknown): string | undefined => {
+  if (!isAstNode(value) || value.type !== 'StringLiteral') return undefined
+  return typeof value.value === 'string' ? value.value : undefined
+}
+
+/** 递归走 Babel AST（跳过 loc/range 等非语法字段）。 */
+function walkAst(node: AstNode, visit: (node: AstNode) => void): void {
+  visit(node)
+  for (const [key, value] of Object.entries(node)) {
+    if (key === 'loc' || key === 'start' || key === 'end' || key === 'extra' || key === 'range') continue
+    if (Array.isArray(value)) {
+      for (const child of value) if (isAstNode(child)) walkAst(child, visit)
+    } else if (isAstNode(value)) {
+      walkAst(value, visit)
+    }
+  }
+}
+
 /** 读一个文件的全部出边。 */
 export function edgesOf(file: string, rootDir: string, aliases: Record<string, string> = {}): ModuleEdge[] {
-  const source = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true)
+  const plugins: Array<'typescript' | 'jsx'> = file.endsWith('.tsx') ? ['typescript', 'jsx'] : ['typescript']
+  const ast = parse(readFileSync(file, 'utf8'), { sourceType: 'module', plugins })
   const edges: ModuleEdge[] = []
   const push = (specifier: string, kind: ModuleEdge['kind']) => {
     const abs = resolveSpecifier(specifier, file, rootDir, aliases)
@@ -57,32 +87,31 @@ export function edgesOf(file: string, rootDir: string, aliases: Record<string, s
     })
   }
 
-  const visit = (node: ts.Node) => {
+  walkAst(ast as unknown as AstNode, (node) => {
     // import x from 'y' / import 'y'
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      const typeOnly =
-        node.importClause?.isTypeOnly === true ||
-        (node.importClause?.namedBindings !== undefined &&
-          ts.isNamedImports(node.importClause.namedBindings) &&
-          node.importClause.namedBindings.elements.every(e => e.isTypeOnly))
-      push(node.moduleSpecifier.text, typeOnly ? 'type-only' : 'static')
+    if (node.type === 'ImportDeclaration') {
+      const specifier = stringLiteral(node.source)
+      if (specifier === undefined) return
+      const specifiers = Array.isArray(node.specifiers) ? node.specifiers.filter(isAstNode) : []
+      const named = specifiers.filter(item => item.type === 'ImportSpecifier')
+      const typeOnly = node.importKind === 'type' || (named.length > 0 && named.every(item => item.importKind === 'type'))
+      push(specifier, typeOnly ? 'type-only' : 'static')
+      return
     }
     // export * from 'y' / export { x } from 'y'
-    else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-      push(node.moduleSpecifier.text, node.isTypeOnly ? 'type-only' : 're-export')
+    if (node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') {
+      const specifier = stringLiteral(node.source)
+      if (specifier !== undefined) push(specifier, node.exportKind === 'type' ? 'type-only' : 're-export')
+      return
     }
-    // await import('y') / require('y')
-    else if (
-      ts.isCallExpression(node) &&
-      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-      node.arguments.length > 0 &&
-      ts.isStringLiteral(node.arguments[0]!)
-    ) {
-      push((node.arguments[0] as ts.StringLiteral).text, 'dynamic')
+    // await import('y') / require('y')  （只认动态 import，与原 TS AST 实现一致）
+    if (node.type === 'CallExpression') {
+      const callee = node.callee
+      const args = Array.isArray(node.arguments) ? node.arguments : []
+      const specifier = args.length > 0 ? stringLiteral(args[0]) : undefined
+      if (isAstNode(callee) && callee.type === 'Import' && specifier !== undefined) push(specifier, 'dynamic')
     }
-    ts.forEachChild(node, visit)
-  }
-  visit(source)
+  })
   return edges
 }
 

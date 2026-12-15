@@ -10,6 +10,7 @@
  * failure.
  */
 import { describe, expect, it, beforeEach, afterEach } from 'vitest'
+import type { JSX } from 'react'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { ErrorBoundary } from './error-boundary.tsx'
 import { errorClear, errorSnapshot } from '../platform/errors.ts'
