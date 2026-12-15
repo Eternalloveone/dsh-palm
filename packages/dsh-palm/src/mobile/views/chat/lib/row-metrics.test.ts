@@ -82,3 +82,12 @@ describe('行高账本', () => {
     expect(metrics.totalHeight()).toBe(500)
   })
 })
+
+describe('setRows 快路径（2026-12-15 白盒复核）', () => {
+  it('同数量但中间行 key 变了：重建索引，record 认得出新 key', () => {
+    const metrics = createRowMetrics(() => flat(100))
+    metrics.setRows(3, keys(['a', 'b', 'c']))
+    metrics.setRows(3, keys(['a', 'x', 'c']))
+    expect(metrics.record('x', 600)).toEqual({ changed: true, shift: 0 })
+  })
+})

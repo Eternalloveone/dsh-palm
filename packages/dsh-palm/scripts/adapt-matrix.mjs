@@ -7,7 +7,7 @@
  * 就知道要改哪几处。
  *
  * 用法：
- *   node scripts/adapt-matrix.mjs                 # 默认跑推荐矩阵
+ *   node scripts/adapt-matrix.mjs                 # 默认跑推荐矩阵（含 2.1.0 目标 0.3.0-rc.2）
  *   node scripts/adapt-matrix.mjs 0.2.2-alpha.2   # 只跑一个版本
  *   node scripts/adapt-matrix.mjs --no-docker     # 只打印要执行的命令
  *
@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(here, '../../..')
 const image = process.env.DSH_ADAPT_IMAGE ?? 'node:22-bookworm'
-const DEFAULT_MATRIX = ['0.2.2-alpha.2', '0.2.1-rc.4', '0.2.1-rc.2', '0.1.5-rc.2']
+const DEFAULT_MATRIX = ['0.3.0-rc.2', '0.2.2-alpha.2', '0.2.1-rc.4', '0.2.1-rc.2', '0.1.5-rc.2']
 
 const argv = process.argv.slice(2)
 const dryRun = argv.includes('--no-docker')

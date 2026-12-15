@@ -35,7 +35,32 @@ async function typeSearch(page, box, term) {
     await page.waitForTimeout(150)
     marks = await page.locator('mark.chat-search-mark').count()
   }
+  // 高亮是分批落的（窗口化逐行补）：第一次看到 >0 就返回会把「2 处」读成「1 处」，
+  // 让 search.chat-prev-scrolls 误判「没有 2 处以上高亮的词」（2026-12-15 实测）。
+  // 等计数连续两拍不变再交差。
+  for (let tick = 0, stable = 0; marks > 0 && tick < 8 && stable < 2; tick += 1) {
+    await page.waitForTimeout(120)
+    const now = await page.locator('mark.chat-search-mark').count()
+    if (now === marks) stable += 1
+    else { marks = now; stable = 0 }
+  }
   return { marks, elapsed: Date.now() - started }
+}
+
+/**
+ * 从当前渲染的正文里找出现 ≥2 次的二字词（写死的候选词在新 fixture 上可能一个都不够 2 次）。
+ */
+async function repeatedTerms(page) {
+  return await page.evaluate(() => {
+    const text = [...document.querySelectorAll('.chat-md-body, .chat-msg-text, .chat-msg-plain')].map(e => e.textContent ?? '').join('')
+    const counts = new Map()
+    for (let i = 0; i + 2 <= text.length; i += 1) {
+      const gram = text.slice(i, i + 2)
+      if (!/^[\u4e00-\u9fff]{2}$/.test(gram)) continue
+      counts.set(gram, (counts.get(gram) ?? 0) + 1)
+    }
+    return [...counts].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([g]) => g)
+  })
 }
 
 export default [
@@ -82,7 +107,7 @@ export default [
       await ctx.waitForChatRows(page)
       const box = await openInSessionSearch(page)
       // 词要真的在这条会话里：按候选依次试，全 0 才算失败（不拿"没命中"当"没高亮"）。
-      const candidates = ['编译', '支付', '会话', '失败', 'ok']
+      const candidates = [...await repeatedTerms(page), '编译', '支付', '会话', '失败', 'ok']
       for (const term of candidates) {
         const { marks } = await typeSearch(page, box, term)
         if (marks > 0) return `${term} → ${marks} 处`
@@ -98,7 +123,7 @@ export default [
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
       const box = await openInSessionSearch(page)
-      const candidates = ['编译', '支付', '会话', '失败', 'ok']
+      const candidates = [...await repeatedTerms(page), '编译', '支付', '会话', '失败', 'ok']
       for (const term of candidates) {
         const { marks } = await typeSearch(page, box, term)
         if (marks === 0) continue
@@ -134,7 +159,7 @@ export default [
       const box = await openInSessionSearch(page)
       // 这个词必须**在当前窗口里**真的出现，否则只能翻页（那是设计允许的慢路径，
       // 不是本用例要测的东西）。翻页时搜索条旁边会出现「载入中…」，据此区分。
-      const candidates = ['编译', '支付', '会话', '失败', 'ok', '完成', '可以']
+      const candidates = [...await repeatedTerms(page), '编译', '支付', '会话', '失败', 'ok', '完成', '可以']
       let paged = []
       for (const term of candidates) {
         const { marks, elapsed } = await typeSearch(page, box, term)
@@ -162,7 +187,7 @@ export default [
         if (node === null) return null
         return node.textContent + '|' + Math.round(node.getBoundingClientRect().top)
       })
-      const candidates = ['会话', '支付', '编译', '完成', '可以', '失败']
+      const candidates = [...await repeatedTerms(page), '会话', '支付', '编译', '完成', '可以', '失败']
       for (const term of candidates) {
         const { marks } = await typeSearch(page, box, term)
         if (marks < 2) continue
@@ -187,7 +212,7 @@ export default [
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
       const box = await openInSessionSearch(page)
-      const candidates = ['会话', '支付', '编译', '完成', '可以', '失败']
+      const candidates = [...await repeatedTerms(page), '会话', '支付', '编译', '完成', '可以', '失败']
       const readCount = async () => {
         const text = await page.locator('.chat-search-count').first().textContent()
         const matched = /(\d+)\s*\/\s*(\d+)/.exec(text ?? '')
@@ -217,7 +242,7 @@ export default [
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
       const box = await openInSessionSearch(page)
-      const candidates = ['会话', '支付', '编译', '完成', '可以']
+      const candidates = [...await repeatedTerms(page), '会话', '支付', '编译', '完成', '可以']
       const scrollTop = () => page.evaluate(() => {
         const el = document.querySelector('.chat-scroll')
         return el === null ? null : Math.round(el.scrollTop)

@@ -36,10 +36,18 @@ function scrollerWith(rows: Array<{ key: string; height: number }>): HTMLDivElem
     get: () => top,
     set: (value: number) => { top = value },
   })
+  Object.defineProperty(element, 'getBoundingClientRect', {
+    configurable: true,
+    value: () => ({ top: 0, bottom: 600, left: 0, right: 390, width: 390, height: 600 }),
+  })
   for (const row of rows) {
     const node = document.createElement('div')
     node.setAttribute('data-row-key', row.key)
     Object.defineProperty(node, 'offsetHeight', { configurable: true, value: row.height })
+    Object.defineProperty(node, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ top: 0, bottom: row.height, left: 0, right: 390, width: 390, height: row.height }),
+    })
     element.append(node)
   }
   document.body.appendChild(element)
@@ -79,6 +87,31 @@ describe('虚拟窗口：实测高度的补偿接线', () => {
       for (const observer of FakeResizeObserver.instances) observer.fire()
     })
     expect(shifts).toEqual([500])
+  })
+
+  it('屏外行（content-visibility 占位高度）不算实测：不写账本，也不补位移', () => {
+    const scroller = scrollerWith([{ key: 'k0', height: ROW }])
+    const shifts: number[] = []
+    renderHook(() => useRowWindow({
+      total: 60,
+      focusIndex: -1,
+      sessionKey: 's1',
+      estimate: () => ROW,
+      scroller,
+      keyOf: index => `k${index}`,
+      onGeometryShift: delta => { shifts.push(delta) },
+    }), { initialProps: {} })
+    const node = scroller.querySelector('[data-row-key="k0"]') as HTMLElement
+    // 不在视口（0..600）里：此时 offsetHeight 是 content-visibility 的占位高度
+    Object.defineProperty(node, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ top: 2000, bottom: 2100, left: 0, right: 390, width: 390, height: 100 }),
+    })
+    Object.defineProperty(node, 'offsetHeight', { configurable: true, value: 600 })
+    act(() => {
+      for (const observer of FakeResizeObserver.instances) observer.fire()
+    })
+    expect(shifts).toEqual([])
   })
 
   it('没接补偿回调时只记账、不动画面（单测/其它列表的老路径）', () => {

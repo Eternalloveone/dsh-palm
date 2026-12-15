@@ -19,27 +19,15 @@ const SESSION = process.env.PALM_SESSION ?? 'session-628d1093-aa42-4142-bac7-310
 const JSON_OUT = process.argv.includes('--json')
 
 /** 每个页面：怎么进、看哪些单元、怎么判断身份唯一。 */
+/** 2026-12-15：11-08 改成「单一会话页 + 抽屉」后，旧的首页 / 会话列表 / 运行中页已删除。
+ *  这里改成从聊天页进入的四个当前界面：聊天正文、会话抽屉、设置、任务（都从抽屉导航）。 */
+const CHAT_URL = `${BASE}/m/?workspace=${WS}&session=${encodeURIComponent(SESSION)}`
+const OPEN_DRAWER = { click: '[aria-label="会话抽屉"]', waitMs: 1200 }
 const PAGES = [
-  {
-    id: 'workspaces',
-    title: '首页（工作区）',
-    url: `${BASE}/m/`,
-    unit: '.mobile-row',
-    identity: null,
-    list: true,
-  },
-  {
-    id: 'sessions',
-    title: '会话列表',
-    url: `${BASE}/m/?workspace=${WS}`,
-    unit: '.mobile-row-sess',
-    identity: null,
-    list: true,
-  },
   {
     id: 'chat',
     title: '聊天（会话正文）',
-    url: `${BASE}/m/?workspace=${WS}&session=${encodeURIComponent(SESSION)}&debug=1`,
+    url: CHAT_URL,
     unit: '[data-message-id]',
     identity: 'data-message-id',
     list: true,
@@ -48,28 +36,41 @@ const PAGES = [
     warmViaReload: true,
   },
   {
-    id: 'run-overview',
-    title: '运行中',
-    url: `${BASE}/m/`,
-    click: '运行中',
-    unit: '.runov-sess, .runov-finish-row',
+    id: 'drawer',
+    title: '会话抽屉',
+    url: CHAT_URL,
+    steps: [OPEN_DRAWER],
+    waitFor: '.palm-drawer',
+    settleMs: 300,
+    unit: '.palm-drawer-row',
     identity: null,
     list: false,
-    /** 这一页内容会**合理减少**（会话跑完就离开"运行中"），行数回退不算不稳定。 */
+    // 抽屉是窗口化的（首屏只画前 20 行），计数随滚动/补齐会变，不算渲染回退。
     allowShrink: true,
   },
   {
     id: 'settings',
     title: '设置',
-    // 设置入口在**会话列表页**的顶部按钮（aria-label="设置"），不在首页。
-    // 以前写成从首页"快捷操作"点进去，选择器根本对不上，于是这一页长期是 SKIP。
-    url: `${BASE}/m/?workspace=${WS}`,
-    clickLabel: '设置',
-    unit: '.mobile-row, [class*=set-row], [class*=setting]',
+    url: CHAT_URL,
+    steps: [OPEN_DRAWER, { click: '.palm-drawer-tool:has-text("设置")' }],
+    waitFor: '.palm-spec-row',
+    settleMs: 300,
+    unit: '.palm-spec-row',
     identity: null,
     list: false,
-    // 设置页的行会"先出现再被真实状态替换"（例如检查更新：先有占位行，读到结果后合并），
-    // 行数回落是内容替换，不是渲染不稳定。这里只要求"没有重复 key、没有离底问题"。
+    // 设置行会先出占位再被真实状态替换，行数回落不算渲染不稳定。
+    allowShrink: true,
+  },
+  {
+    id: 'tasks',
+    title: '任务',
+    url: CHAT_URL,
+    steps: [OPEN_DRAWER, { click: '.palm-drawer-tool:has-text("任务")' }],
+    waitFor: '.tasks-row',
+    settleMs: 300,
+    unit: '.tasks-row',
+    identity: null,
+    list: false,
     allowShrink: true,
   },
 ]
@@ -88,7 +89,7 @@ async function sample(page, spec) {
         if (next === 2) duplicates += 1
       }
     }
-    const scroller = document.scrollingElement ?? document.documentElement
+    const scroller = document.querySelector('.chat-scroll') ?? document.scrollingElement ?? document.documentElement
     return {
       units: nodes.length,
       duplicates,
@@ -107,18 +108,12 @@ for (const spec of PAGES) {
   const entry = { id: spec.id, title: spec.title }
   try {
     await page.goto(spec.url, { waitUntil: 'domcontentloaded' })
-    if (spec.click !== undefined) {
-      await page.waitForTimeout(1500)
-      await page.locator('button, [role=button]', { hasText: spec.click }).first().click()
+    for (const step of spec.steps ?? []) {
+      await page.waitForTimeout(step.waitMs ?? 1500)
+      await page.locator(step.click).first().click()
     }
-    if (spec.clickLabel !== undefined) {
-      await page.waitForTimeout(1500)
-      await page.locator(`[aria-label="${spec.clickLabel}"]`).first().click()
-      await page.waitForTimeout(400)
-      if (spec.thenClick !== undefined) {
-        await page.locator('button, [role=button], [class*=row]', { hasText: spec.thenClick }).first().click()
-      }
-    }
+    if (spec.waitFor !== undefined) await page.waitForSelector(spec.waitFor, { timeout: 15000 })
+    if (spec.settleMs !== undefined) await page.waitForTimeout(spec.settleMs)
     const measure = async () => {
       let first = null
       let prevUnits = 0
@@ -173,6 +168,8 @@ for (const spec of PAGES) {
     // 不是数据回退。600ms 之后任何收缩都算不稳定。
     const lateShrink = (cold.shrinkTimes ?? []).some(at => at > 600)
     entry.pass = (spec.allowShrink === true || !lateShrink) && maxDuplicates === 0 && (spec.list ? (stable?.gap ?? 0) <= 2 : true)
+    // 2026-12-15：量到 0 个单元不是「稳定」而是没测到——旧首页/会话列表删掉后这一直假绿。
+    if ((stable?.units ?? 0) === 0) entry.pass = false
   } catch (error) {
     const message = String(error?.message ?? error)
     // 入口没找到（选择器/文案变了）不算渲染不达标：如实记 SKIP 并写清原因，
@@ -183,7 +180,7 @@ for (const spec of PAGES) {
     } else {
       entry.error = message.slice(0, 120)
     }
-    entry.pass = entry.skipped === true
+    entry.pass = false
   }
   await page.close()
   report.push(entry)

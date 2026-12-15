@@ -44,6 +44,7 @@ interface Props {
   total: number
   scroller: HTMLElement | null
   focusIndex?: number
+  sessionKey?: string
 }
 
 const renderWindow = (initial: Props) =>
@@ -52,7 +53,7 @@ const renderWindow = (initial: Props) =>
       const value = useRowWindow({
         total: props.total,
         focusIndex: props.focusIndex ?? -1,
-        sessionKey: 'session-a',
+        sessionKey: props.sessionKey ?? 'session-a',
         estimate: () => ROW_ESTIMATE,
         scroller: props.scroller,
         keyOf: index => `row-${index}`,
@@ -97,6 +98,21 @@ describe('虚拟窗口：下方永远是真实内容', () => {
     act(() => rerender({ total: 61, scroller }))
     expect(result.current.end).toBe(61)
     expect(result.current.bottomSpacer).toBe(0)
+  })
+
+  it('流式新增行时窗口起点不后退（顶部已挂行不被卸成占位再 120ms 补回）', () => {
+    const scroller = fakeScroller()
+    const { result, rerender } = renderWindow({ total: 60, scroller })
+    const startBefore = result.current.start
+    act(() => rerender({ total: 61, scroller }))
+    expect(result.current.start).toBe(startBefore)
+  })
+
+  it('首屏 0→N 不算尾部追加：仍从尾部一屏开始（不整份挂载）', () => {
+    const scroller = fakeScroller()
+    const { result, rerender } = renderWindow({ total: 0, scroller })
+    act(() => rerender({ total: 90, scroller }))
+    expect(result.current.start).toBe(90 - WINDOW_MIN_ROWS)
   })
 
   it('空闲时一屏一屏补齐，最后整份渲染（占位归零）', () => {

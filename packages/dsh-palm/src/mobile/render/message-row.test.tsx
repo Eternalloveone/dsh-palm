@@ -407,7 +407,7 @@ describe('MessageRow flow body (layout stability)', () => {
       const t0 = 1_700_000_000_000
       vi.setSystemTime(t0)
       const message: RenderMessage = { ...baseMessage(true), turnStartAt: t0 - 3_500 }
-      const view = render(<MessageRow message={message} showToolCalls showSystemMessages={false} />)
+      const view = render(<MessageRow message={message} showToolCalls showSystemMessages={false} hostNow={() => Date.now()} />)
       // 3.5 秒：不再走旧的「整秒向下取整 + 3 秒阈值」口径，而是定版图的一位小数。
       expect(view.container.querySelector('[data-role="strip-time"]')!.textContent).toBe('3s')
     } finally {
@@ -422,7 +422,7 @@ describe('MessageRow flow body (layout stability)', () => {
       vi.setSystemTime(t0)
       const message: RenderMessage = { ...baseMessage(true), turnStartAt: t0 }
       const view = render(
-        <MessageRow message={message} showToolCalls showSystemMessages={false} liveClockTick={0} />,
+        <MessageRow message={message} showToolCalls showSystemMessages={false} liveClockTick={0} hostNow={() => Date.now()} />,
       )
       const stripTime = (): string =>
         view.container.querySelector('[data-role="strip-time"]')?.textContent ?? ''
@@ -430,13 +430,13 @@ describe('MessageRow flow body (layout stability)', () => {
       vi.setSystemTime(t0 + 65_000)
       // 父级心跳每回到一次前台都会变：props 一变，memo 就挡不住这一行重渲染。
       view.rerender(
-        <MessageRow message={message} showToolCalls showSystemMessages={false} liveClockTick={1} />,
+        <MessageRow message={message} showToolCalls showSystemMessages={false} liveClockTick={1} hostNow={() => Date.now()} />,
       )
       expect(stripTime()).toBe('1分5秒')
       // 再一拍，读数继续跟上。
       vi.setSystemTime(t0 + 71_000)
       view.rerender(
-        <MessageRow message={message} showToolCalls showSystemMessages={false} liveClockTick={2} />,
+        <MessageRow message={message} showToolCalls showSystemMessages={false} liveClockTick={2} hostNow={() => Date.now()} />,
       )
       expect(stripTime()).toBe('1分11秒')
     } finally {

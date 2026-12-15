@@ -1,7 +1,7 @@
 /** foldEvents: message-list folding from a session event stream. */
 import { describe, expect, it } from 'vitest'
 import { coalesceTurnMessages, mergeProcessCardsByTurn, ensureTurnTails, preferRicherRows, expectsTurnReport, keepTurnReports, missingTurnReports, EventFolder, filesFromContent, foldEvents, foldTodoEvent, foldTodoSnapshot, mergeTurnReports, lastOpenTurnStartTime, latestTodoSnapshot, parseTodoList, type RenderMessage, type WireEvent,
-  normalizeTranscriptRows,
+  normalizeTranscriptRows, hasVisibleChatRows,
 } from './messages.ts'
 
 /** Assemble one event with an auto-incrementing seq / time. */
@@ -2190,5 +2190,22 @@ describe('回归闸门：猜出来的交付卡不许污染真卡', () => {
     const b = row({ id: 'g2', kind: 'turn', turn: 5, deliverables: [{ path: 'b.md' }], guessed: true })
     const merged = preferRicherRows([a], [b])
     expect(merged[0]?.guessed).toBe(true)
+  })
+})
+
+describe('hasVisibleChatRows', () => {
+  const user = (sourceKind?: string): RenderMessage => ({
+    id: 'u', kind: 'user', text: 'hi', seq: 1, time: 1,
+    ...(sourceKind === undefined ? {} : { sourceKind }),
+  })
+
+  it('不可见的注入 user 行与 turn 收尾行不算有内容', () => {
+    expect(hasVisibleChatRows([])).toBe(false)
+    expect(hasVisibleChatRows([
+      user('time-context'),
+      { id: 't', kind: 'turn', turn: 1, seq: 2, time: 2 } as RenderMessage,
+    ])).toBe(false)
+    expect(hasVisibleChatRows([user('user')])).toBe(true)
+    expect(hasVisibleChatRows([user()])).toBe(true)
   })
 })

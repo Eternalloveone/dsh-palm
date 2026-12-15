@@ -12,10 +12,16 @@
  */
 
 /** 八套皮肤：三套自带 + 五套移植（默认 Claude）。 */
-export type MobileSkin = 'graphite' | 'paper' | 'nocturne' | 'newsprint' | 'endfield' | 'claude' | 'matrix' | 'xp' | 'deep-current' | 'mint' | 'pink-sakura' | 'summer-liquid-glass' | 'furina' | 'minecraft' | 'trading' | 'cyber-night' | 'wallpaper-exclusive' | 'dragon-heir' | 'whale-song' | 'harbor' | 'war-thunder' | 'maid-atelier' | 'whale-mom' | 'blue-fantasy'
+export type MobileSkin = 'graphite' | 'paper' | 'nocturne' | 'newsprint' | 'endfield' | 'claude' | 'matrix' | 'xp' | 'deep-current' | 'mint' | 'pink-sakura' | 'summer-liquid-glass' | 'furina' | 'minecraft' | 'trading' | 'cyber-night' | 'wallpaper-exclusive' | 'dragon-heir' | 'whale-song' | 'harbor' | 'war-thunder' | 'maid-atelier' | 'whale-mom' | 'blue-fantasy' | 'gruvbox-dark' | 'nord' | 'dracula' | 'solarized-light' | 'rose-pine-dawn' | 'everforest'
 
 /** 皮肤的中文名（界面上只说人话）。 */
 export const SKIN_LABEL: Record<MobileSkin, string> = {
+  'everforest': '永恒森林',
+  'rose-pine-dawn': '玫瑰松 · 黎明',
+  'solarized-light': 'Solarized · 亮',
+  'dracula': 'Dracula',
+  'nord': 'Nord',
+  'gruvbox-dark': 'Gruvbox · 暗',
   'blue-fantasy': '蓝色幻想',
   'whale-mom': '鲸鱼妈妈',
   'maid-atelier': '女仆工坊',
@@ -44,6 +50,12 @@ export const SKIN_LABEL: Record<MobileSkin, string> = {
 
 /** 皮肤的适用底色说明（避免用户在浅色下选到为深色设计的皮肤）。 */
 export const SKIN_HINT: Record<MobileSkin, string> = {
+  'everforest': '低饱和森绿，像林间',
+  'rose-pine-dawn': '玫瑰灰 + 暖白，柔和',
+  'solarized-light': '米黄纸感 + 青蓝强调，护眼',
+  'dracula': '紫夜 + 霓虹青粉',
+  'nord': '冷灰蓝 + 极夜白，安静克制',
+  'gruvbox-dark': '暖土黄 + 砖红，像老式终端',
   'blue-fantasy': '深蓝梦境，冰光高光',
   'whale-mom': '冰蓝浅海，温柔奶白',
   'maid-atelier': '奶油粉白，蕾丝边',
@@ -72,6 +84,12 @@ export const SKIN_HINT: Record<MobileSkin, string> = {
 
 /** 每套皮肤对应的浏览器 chrome 色（iOS 状态栏 / Android 地址栏取这个值）。 */
 export const SKIN_CHROME: Record<MobileSkin, string> = {
+  'everforest': '#2d353b',
+  'rose-pine-dawn': '#faf4ed',
+  'solarized-light': '#fdf6e3',
+  'dracula': '#282a36',
+  'nord': '#2e3440',
+  'gruvbox-dark': '#282828',
   'blue-fantasy': '#0d1b3d',
   'whale-mom': '#eef6fb',
   'maid-atelier': '#fdf3f5',
@@ -107,7 +125,7 @@ const listeners = new Set<() => void>()
 export function getSkin(): MobileSkin {
   try {
     const value = localStorage.getItem(STORAGE_KEY)
-    return value === 'paper' || value === 'nocturne' || value === 'graphite' || value === 'newsprint' || value === 'endfield' || value === 'claude' || value === 'matrix' || value === 'xp' || value === 'deep-current' || value === 'mint' || value === 'pink-sakura' || value === 'summer-liquid-glass' || value === 'furina' || value === 'minecraft' || value === 'trading' || value === 'cyber-night' || value === 'wallpaper-exclusive' || value === 'dragon-heir' || value === 'whale-song' || value === 'harbor' || value === 'war-thunder' || value === 'maid-atelier' || value === 'whale-mom' || value === 'blue-fantasy' ? value : DEFAULT_SKIN
+    return value === 'paper' || value === 'nocturne' || value === 'graphite' || value === 'newsprint' || value === 'endfield' || value === 'claude' || value === 'matrix' || value === 'xp' || value === 'deep-current' || value === 'mint' || value === 'pink-sakura' || value === 'summer-liquid-glass' || value === 'furina' || value === 'minecraft' || value === 'trading' || value === 'cyber-night' || value === 'wallpaper-exclusive' || value === 'dragon-heir' || value === 'whale-song' || value === 'harbor' || value === 'war-thunder' || value === 'maid-atelier' || value === 'whale-mom' || value === 'blue-fantasy' || value === 'gruvbox-dark' || value === 'nord' || value === 'dracula' || value === 'solarized-light' || value === 'rose-pine-dawn' || value === 'everforest' ? value : DEFAULT_SKIN
   } catch {
     return DEFAULT_SKIN
   }
@@ -116,7 +134,7 @@ export function getSkin(): MobileSkin {
 /** 把皮肤写到 <html data-skin> 上（样式只认这个属性）。 */
 /** 皮肤极性：浅色底的在下面这个白名单里，其余（石墨/夜航/Matrix）一律深色。 */
 export function skinPolarity(skin: MobileSkin = getSkin()): 'light' | 'dark' {
-  return skin === 'paper' || skin === 'newsprint' || skin === 'endfield' || skin === 'claude' || skin === 'xp' || skin === 'deep-current' || skin === 'mint' || skin === 'pink-sakura' || skin === 'summer-liquid-glass' || skin === 'furina' || skin === 'trading' || skin === 'wallpaper-exclusive' || skin === 'dragon-heir' || skin === 'maid-atelier' || skin === 'whale-mom' ? 'light' : 'dark'
+  return skin === 'paper' || skin === 'newsprint' || skin === 'endfield' || skin === 'claude' || skin === 'xp' || skin === 'deep-current' || skin === 'mint' || skin === 'pink-sakura' || skin === 'summer-liquid-glass' || skin === 'furina' || skin === 'trading' || skin === 'wallpaper-exclusive' || skin === 'dragon-heir' || skin === 'maid-atelier' || skin === 'whale-mom' || skin === 'solarized-light' || skin === 'rose-pine-dawn' ? 'light' : 'dark'
 }
 
 /**

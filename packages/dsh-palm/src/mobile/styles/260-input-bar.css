@@ -608,6 +608,7 @@
 .chat-mic {
   /* 2026-11-12 真机：「语音按钮太大了」。它原来按 44px 命中区画，在 48px 高的框里几乎顶满；
      改成 30px 的视觉圆（命中区靠 padding 撑，仍够手指点）。 */
+  position: relative;
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -634,6 +635,14 @@
 
 .chat-mic:active {
   background: var(--palm-sur-2);
+}
+
+/* 视觉 30×30，可点区扩到 46×46（命中区，视觉不变）。 */
+.chat-mic::after {
+  content: '';
+  position: absolute;
+  inset: calc(var(--palm-s2) * -1);
+  border-radius: inherit;
 }
 
 /* 录音态：整条输入框换成录音条，边框变警示红。

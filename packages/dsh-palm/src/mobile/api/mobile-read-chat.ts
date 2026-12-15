@@ -75,6 +75,7 @@ export async function mobileReadChat(ctx: ReadChatContext): Promise<void> {
     const pageWithSearchText: ChatPage = {
       ...page,
       rows: page.rows.map(row => ({ ...row, searchText: rowSearchableText(row) })),
+      serverNow: Date.now(),
     }
     // 打开会话时顺带把小读取带回去：模型目录、子代理目录本来要各走一次隧道
     // 往返，弱网下每个 150~400ms。这里在服务端并行取齐，挂在同一个响应里；

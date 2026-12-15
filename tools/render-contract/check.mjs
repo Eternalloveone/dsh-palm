@@ -10,7 +10,7 @@
 // 判定口径：**先剥注释再计数**。注释里写「scrollTop = 0」不是写点，
 // 上一版人工数出的「9 处」有 4 处正是注释（见 docs 修订记录）。
 import { readFileSync, writeFileSync, readdirSync, statSync, existsSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { basename, join, relative } from 'node:path'
 
 const REPO = join(import.meta.dirname, '..', '..')
 const MOBILE = join(REPO, 'packages', 'dsh-palm', 'src', 'mobile')
@@ -90,6 +90,20 @@ const cssText = cssFiles
   .map(file => readFileSync(file, 'utf8'))
   .join('\n')
   .replace(/\/\*[\s\S]*?\*\//g, '')
+/**
+ * pxLiterals 只看组件样式：`000-tokens.css` 是令牌的唯一来源（尺寸字面值本来就该写在那里），
+ * `6XX-skin-*.css` 是装饰层——两者在 quality-budget 里同样不计入组件预算。否则每加一套皮肤
+ * （每块色板自带圆角/命中区 px 令牌）都会抬高「组件不许写死 px」的预算：2026-12 移植 6 套后
+ * 1671 → 1735。cssLayers 仍然扫全部 CSS（`@layer` 出现在哪个文件都不该被豁免）。
+ */
+const componentCssText = cssFiles
+  .filter(file => {
+    const name = basename(file)
+    return name !== '000-tokens.css' && !/^6\d{2}-skin-[^/]+\.css$/.test(name)
+  })
+  .map(file => readFileSync(file, 'utf8'))
+  .join('\n')
+  .replace(/\/\*[\s\S]*?\*\//g, '')
 
 const scrollTopHits = matches('\\bscrollTop\\s*=(?!=)', sources)
 const allLayoutHits = matches('getBoundingClientRect\\(|\\.scrollHeight\\b|\\.clientHeight\\b|\\.offsetHeight\\b', sources)
@@ -114,7 +128,7 @@ export const metrics = {
   // 只许降
   scrollTopWrites: scrollTopHits.length,
   layoutReads: layoutHits.length,
-  pxLiterals: (cssText.match(/\b\d+px\b/g) ?? []).length,
+  pxLiterals: (componentCssText.match(/\b\d+px\b/g) ?? []).length,
   chatViewLines: chatViewRaw.split('\n').length,
   chatViewEffects: (chatViewClean.match(/\buseEffect\(/g) ?? []).length,
   // 只许升

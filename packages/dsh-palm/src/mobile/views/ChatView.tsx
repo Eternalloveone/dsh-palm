@@ -78,7 +78,7 @@ import { cancelSession, history, prompt, sendCommand } from '../data/session.ts'
 import { fetchMobilePreferences, models, selectModel, listCommands } from '../data/settings.ts'
 import type { SessionModels } from '../../api-proxy-types'
 import type { CommandDescriptor, MobileGoalAction, PendingApproval } from '../api.ts'
-import { completedTurns, renderRows, missingTurnReports, EventFolder, foldEvents, mergeTurnReports, type RenderMessage, type TodoSnapshot, type WireEvent } from '../render/messages.ts'
+import { completedTurns, hasVisibleChatRows, renderRows, missingTurnReports, EventFolder, foldEvents, mergeTurnReports, type RenderMessage, type TodoSnapshot, type WireEvent } from '../render/messages.ts'
 /** renderRows 的实现已移到 messages.ts（会话 hook 共用）；保留导出供既有测试导入。 */
 export { renderRows }
 import { reportError, reportPerf, reportProbe } from '../data/diag.ts'
@@ -135,7 +135,6 @@ import { FinishedElsewhereBar, RunBadge, RunStatusSheet, runBadgeBits } from '..
 import { copyText, openFilePath, shareText } from '../render/code-actions.ts'
 import { MuxClient } from '../stream/mux.ts'
 import { getAutoScroll, subscribeDisplayPrefs } from '../platform/display-prefs.ts'
-import { timeVisibility } from '../render/ui-text.ts'
 import { QueueCard } from './chat/components/queue-card.tsx'
 import { queueAuthoritative } from '../stream/session-store.ts'
 import { GoalBar } from '../components/goal-bar.tsx'
@@ -831,7 +830,7 @@ function ChatSessionView({
   /** 宿主时钟（见 chat/host-clock.ts）：读数在宿主时间域里减法，手机墙钟不参与。 */
   const hostClock = useHostClock()
   /** 传给消息行的宿主时间（10 秒桶）：毫秒值当 prop 会让每行的 memo 永远失效（见 use-row-callbacks）。 */
-  const hostNowIdle = Math.floor(hostClock.hostNow() / 10_000) * 10_000
+  const hostNowIdle = (() => { const raw = hostClock.hostNow(); return raw === undefined ? undefined : Math.floor(raw / 10_000) * 10_000 })()
   /** 权限投影补给进行中（按钮可以连点）。 */
   const permissionPullRef = useSessionRef(session.sessionId, false)
   /** 本会话最后一次真的送来事件流的时间。只有本会话的 session/event 才算数
@@ -1013,10 +1012,8 @@ function ChatSessionView({
     resetFrameLedger()
     // 页还没到：实时帧先入缓冲（resetStreamState 把它清成 false，这里重新拉起）。
     stream.tailLoading = true
-    // 时钟校准是**本会话**的：换会话就从零开始攒样本，否则上一场的偏移会
-    // 直接套到这一场的秒表上（锚点是宿主时间，偏移偏多少秒表就偏多少）。
-    // 换会话：时钟基准重置（锚点是宿主时间，基准错了秒表就错；重进会话能修好正是因为它重置）。
-    hostClock.reset()
+    // 宿主时钟是**设备级**的：不随换会话 reset。会话页面响应自带 serverNow（+RTT/2）
+    // 到达即校准，所以切会话也不会再有「退回手机墙钟」的窗口。
   // 秒表的定锚记录也是**本会话**的：不清的话，切过去的会话（或切回来）会沿用
   // 上一场留下的锚点，读数就变成上一场的时间（真机：不同会话计时一样）。
   resetElapsedSamples()
@@ -1122,6 +1119,7 @@ function ChatSessionView({
       async (page) => {
         stopIntentKeepAlive()
         if (cancelled) return
+        if (page.serverNow !== undefined) hostClock.sync(page.serverNow) // 响应带宿主“现在”(+RTT/2)：不等第一帧就校准
         networkLanded = true
         /**
          * 权威尾页到了 = 这一场"在不在跑"有据可依了（页里带 turnOpen/锚点）。
@@ -1177,7 +1175,7 @@ function ChatSessionView({
         // 条件与下面的 auto-extend 完全一致：要么一次画满，要么立刻画尾页，不留半屏。
         const locatePending = initialFocusSeq !== undefined || initialFocusMessageId !== undefined
         // 宿主答了但一行都没有：这才是"真空会话"的证据。
-        if (page.rows.length === 0) setEntryAnswered(true)
+        if (!hasVisibleChatRows(page.rows)) setEntryAnswered(true)
         const willAutoExtend = page.hasMore && !stream.autoExtended && !locatePending
         if (!willAutoExtend) {
           applyMessages(foldedRows, { allowGuessedTails: false })
@@ -1247,7 +1245,7 @@ function ChatSessionView({
                 continue
               }
               older = [...rows, ...older]
-              loaded = holder.snapshot().length + older.length
+              loaded = renderRows(holder.snapshot()).length + older.length
               hasMore = olderPage.hasMore
             }
             if (older.length === 0) {
@@ -3965,12 +3963,6 @@ function ChatSessionView({
     )
   }, [pickerBusy, permissions, session.sessionId])
 
-  // Timestamp de-dup: each minute bucket shows only its LAST row's clock
-  // (computed over the full list so windowed slices stay consistent).
-  const timeFlags = useMemo(
-    () => timeVisibility(messages.map(message => message.time)),
-    [messages],
-  )
   // Quick-command context: the newest SETTLED assistant reply carries a code
   // fence — that's when the code follow-ups make sense to offer. Scanning
   // settled rows only also keeps this memo stable across stream frames (a
@@ -4029,7 +4021,8 @@ function ChatSessionView({
     const tailKey = tail === undefined ? undefined : messageKey(tail)
     const appended = tailKey !== undefined && tailKey !== lastTailKeyRef.current
     const grew = messages.length > lastRowCountRef.current
-    if (!appended && !grew) return
+    // 读者滚走（手势把 stick 关掉）就不补；只看 showJumpToLatest 有竞态（setState 还没提交时新消息先到）。
+    if ((!appended && !grew) || !mayAutoPin(scrollStateRef.current, Date.now())) return
     // 补到底之后才记账：这一帧的 rAF 可能被下一次渲染清掉，提前记账会把该补的
     // 那次吃掉。行全渲染 ⇒ commit 后的这一刻 DOM 已经是最终高度，直接补。
     lastTailKeyRef.current = tailKey
@@ -4146,7 +4139,6 @@ function ChatSessionView({
           liveTurn={liveTurn}
           settledOf={settledOf}
           isRowRunning={isRowRunningOf}
-          timeFlags={timeFlags}
           running={running}
           runningKnown={verdictKnown}
           activeTurn={activeTurn}
@@ -4382,4 +4374,3 @@ function ChatSessionView({
 /* ── bottom sheets ───────────────────────────────────────────────────── */
 
 /* Shared sheet chrome lives in ../sheet.tsx; the pickers below compose it. */
-

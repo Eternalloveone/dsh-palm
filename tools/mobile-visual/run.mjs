@@ -79,13 +79,13 @@ async function domClickByText(page, selector, text) {
 
 /** 从 ⋯ 菜单进设置：菜单展开有动画，点太早会落在错位坐标上。 */
 async function openSettings(page) {
-  // 冷启动会先停在「正在打开会话」：等顶栏真的挂上再点，别用固定 sleep 赌。
-  await page.waitForSelector('[aria-label="更多"]', { timeout: 20_000 })
-  await page.waitForTimeout(400)
-  await page.locator('[aria-label="更多"]').last().tap()
-  await page.waitForSelector('[role="menuitem"]')
-  await page.waitForTimeout(400)
-  await domClickByText(page, '[role="menuitem"]', '设置')
+  // 2026-12-15：设置入口已搬到会话抽屉底部（旧的「更多 → 设置」菜单项不存在了）。
+  await page.waitForSelector('[aria-label="会话抽屉"]', { timeout: 20_000 })
+  await page.waitForTimeout(500)
+  await page.locator('[aria-label="会话抽屉"]').first().click()
+  await page.waitForSelector('.palm-drawer-tool', { timeout: 10_000 })
+  await page.waitForTimeout(500)
+  await page.locator('.palm-drawer-tool', { hasText: '设置' }).first().click()
   await page.waitForSelector('[aria-label="搜索设置"]', { timeout: 15_000 })
   await page.waitForTimeout(900)
 }
@@ -139,9 +139,9 @@ const surfaces = [
     async prepare(page) {
       await openChat(page, 2500)
       await openSettings(page)
-      await domClickByText(page, '.palm-spec-row', '外观与皮肤')
-      await page.waitForSelector('.palm-spec-skin', { timeout: 15_000 })
-      await page.waitForTimeout(700)
+      // 2026-12-15：设置里的外观按行进入（标题「外观 / 字号、密度（明暗跟皮肤走）」）。
+      await domClickByText(page, '.palm-spec-row', '字号、密度')
+      await page.waitForTimeout(900)
     },
   },
   {
@@ -149,8 +149,12 @@ const surfaces = [
     title: '产物页',
     async prepare(page) {
       await openChat(page, 3000)
-      await pressAndWait(page, '[aria-label="会话抽屉"]', '.palm-drawer')
-      await tapUntil(page, page.getByRole('button', { name: /产物与文档/ }), '.artifacts-page-sub', { settle: 700 })
+      await page.waitForTimeout(300)
+      await page.locator('[aria-label="更多"]').first().click()
+      await page.waitForSelector('[role="menuitem"]', { timeout: 5000 })
+      await domClickByText(page, '[role="menuitem"]', '这一轮的产物')
+      await page.waitForSelector('.artifacts-page-sub', { timeout: 15_000 })
+      await page.waitForTimeout(700)
     },
   },
 ]

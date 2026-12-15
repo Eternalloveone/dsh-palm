@@ -58,11 +58,13 @@ pnpm build
 | `--label 中文名` | 商店卡片上的名字 | 不传就用 id |
 | `--hint "一句话"` | 卡片上的一句话说明 | 不传写「移植皮肤」 |
 | `--license MIT` | 署名行里的协议 | 默认 MIT，**必须与源仓库一致** |
+| `--source owner/name` | `--file` 本地移植时的来源署名 | 写进色板块注释与商店卡片；不传会写本机路径（`pnpm verify` 的 repo hygiene 会拦） |
 | `--radius sharp\|soft\|round\|pill` | 圆角档位：2/4/6、8/12/18、12/18/26、16/22/30 | 默认 soft（与石墨一致） |
 | `--dark` | 强制按深色档取色 | 皮肤同时给两档时用 |
 | `--set role=#rrggbb` | 手工指定某个角色（可多次） | 抽不到字面量时的兜底 |
 | `--decor <文件>` | 装饰层 CSS 复制进 `6NN-skin-<id>.css` | 已存在会拒绝覆盖（退出码 4） |
 | `--apply` | 真写源码 | 不传只出预览文件 |
+| `--keep-accent` | 保住主题标志色：强调色只压到页面底色上可辨（≥3.0），不在同色淡底上再压 AA | 深色主题强烈建议（否则橙/蓝/紫被提成淡彩）；`on-accent` 仍自动选黑/白过 4.5 |
 
 退出码：`0` 成功；`1` 参数/网络；`2` 抽不到核心角色（没写任何文件）；`3` 运行时注册不完整（写了一半）；`4` 装饰层冲突。
 
@@ -128,16 +130,16 @@ pnpm build
 
 ---
 
-## 7. 现有 6 套皮肤
+## 7. 现有皮肤
 
-| id | 名字 | 来源 | 特点 |
-|---|---|---|---|
-| `graphite` | 石墨 | 手机端自带 | 深灰底 + 靛蓝 |
-| `paper` | 纸 | 手机端自带 | 浅色偏暖 |
-| `nocturne` | 夜航 | 手机端自带 | 深蓝底 + 青色 |
-| `newsprint` | 报纸 | 2754LM/dsh-theme-newsprint · MIT | 暖白纸面 + 衬线正文 + 报头双线 |
-| `endfield` | 终末地 | ymh0000123/dsh-theme-endfield · MIT | 奶油纸底 + 信号黄 + 2px/4px 直角 |
-| `claude` | Claude（**默认**） | Nwflower/dsh-claude-style · MIT | 米白 + 陶土橙 + 衬线标题 |
+以 `src/mobile/platform/skin-catalog.ts` 为准（商店卡片就是它渲染的），2026-12 起共 **30 套**：
+
+| 来源 | 数量 | 说明 |
+|---|---|---|
+| 手机端自带 | 3 | `graphite` / `paper` / `nocturne` |
+| 开源主题移植 | 27 | 来源写在各自商店卡片的「来自 … · MIT」行；默认皮肤是 `maid-atelier` |
+
+最近一批来自 `math-lrz/dsh-theme-pack`（MIT）：`gruvbox-dark` / `nord` / `dracula` / `solarized-light` / `rose-pine-dawn` / `everforest`。用 `--file` 移植时传 `--source math-lrz/dsh-theme-pack`，色板块注释与商店卡片都写这个署名（不传会把本机路径写进源码，repo hygiene 门禁会红）。
 
 ---
 

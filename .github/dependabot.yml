@@ -1,6 +1,10 @@
 # Automated dependency updates (GitHub Dependabot):
 # - npm ecosystem reads the workspace pnpm-lock.yaml at the repo root
 #   and opens grouped PRs (production vs development dependencies)
+#   NOTE: Dependabot also requires a *manifest* in that directory — without one
+#   the weekly job fails with `dependency_file_not_found: /package.json not
+#   found` (that is the red "npm_and_yarn in /." run every Monday, seen since
+#   2026-11-09). Hence the private, dependency-free root package.json.
 # - github-actions keeps the workflows themselves current
 version: 2
 updates:
@@ -17,6 +21,14 @@ updates:
         dependency-type: production
       development-dependencies:
         dependency-type: development
+    ignore:
+      # web-push 4.x is ESM-only and has no `default` export. The plugin's
+      # `import webPush from 'web-push'` (src/notify/notify-store.ts,
+      # src/notify/notify-deliver.ts) would then fail at ESM link time and take
+      # the whole plugin down, not just pushes (see PR #13). Major bumps stay
+      # ignored until that migration is done.
+      - dependency-name: web-push
+        update-types: ['version-update:semver-major']
   - package-ecosystem: github-actions
     directory: /
     schedule:

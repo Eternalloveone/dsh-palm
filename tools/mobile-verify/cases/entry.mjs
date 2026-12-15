@@ -199,9 +199,26 @@ export default [
     id: 'entry.loading-skeleton-visible',
     group: 'entry',
     surface: 'chat',
-    title: '首屏加载期间有可见的「加载中」提示（不是纯白）',
+    title: '首屏不是一直纯白：启动占位 / 「正在打开会话…」在 5 秒内出现',
     async run(ctx, { page }) {
-      const text = await page.evaluate(() => (document.body.innerText ?? '').replace(/\s+/g, ' ').slice(0, 120))
+      // 直接在 domcontentloaded 那一瞬评估会在 bundle 还没执行时读到空 body（假失败）。
+      // 等首屏出现任意可见文字：新版 HTML 壳带启动占位，旧壳由 app 的启动态
+      // 「正在打开会话...」兜住（本测试不要求一定是 HTML 层）。
+      const read = async () => {
+        try {
+          await page.waitForFunction(() => (document.body.innerText ?? '').replace(/\s+/g, ' ').trim().length > 0, null, { timeout: 5000 })
+          return await page.evaluate(() => (document.body.innerText ?? '').replace(/\s+/g, ' ').trim().slice(0, 120))
+        } catch {
+          return ''
+        }
+      }
+      let text = await read()
+      if (text.length === 0) {
+        // 全套跑时前一条「断网恢复」刚切回 online，偶尔这次导航会停在空壳（单跑从
+        // 不出现）。重载一次再等 5 秒；连续两次空白才算产品问题。
+        await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {})
+        text = await read()
+      }
       ctx.assert(text.length > 0, '首屏完全空白')
       return text.slice(0, 40)
     },

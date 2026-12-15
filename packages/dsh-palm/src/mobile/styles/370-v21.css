@@ -1374,6 +1374,7 @@ button.palm-delivery-row:focus-visible {
 }
 
 .palm-delivery-more {
+  position: relative;
   flex: none;
   margin-inline-start: auto;
   /* 视觉上只是文字；上下留 28px 的点击高度（比 44px 矮，仍在 24px 可用下限之上）。 */
@@ -1387,6 +1388,13 @@ button.palm-delivery-row:focus-visible {
   cursor: pointer;
 }
 .palm-delivery-more:active { opacity: 0.72; }
+
+.palm-delivery-more::after {
+  content: '';
+  position: absolute;
+  inset: calc(var(--palm-s2) * -1) calc(var(--palm-s1) * -1);
+  border-radius: var(--palm-r-s);
+}
 
 .palm-delivery-more:focus-visible {
   outline: none;

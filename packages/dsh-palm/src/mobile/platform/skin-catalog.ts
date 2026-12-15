@@ -198,6 +198,48 @@ export const SKIN_CATALOG: readonly SkinCatalogEntry[] = [
     source: '来自 @linxin666\dsh-client-ui-skin-center\skins\whale-mom\skin.css · MIT',
     builtin: false,
   },
+  {
+    id: 'gruvbox-dark',
+    label: 'Gruvbox · 暗',
+    hint: '暖土黄 + 砖红，像老式终端',
+    source: '来自 math-lrz/dsh-theme-pack · MIT',
+    builtin: false,
+  },
+  {
+    id: 'nord',
+    label: 'Nord',
+    hint: '冷灰蓝 + 极夜白，安静克制',
+    source: '来自 math-lrz/dsh-theme-pack · MIT',
+    builtin: false,
+  },
+  {
+    id: 'dracula',
+    label: 'Dracula',
+    hint: '紫夜 + 霓虹青粉',
+    source: '来自 math-lrz/dsh-theme-pack · MIT',
+    builtin: false,
+  },
+  {
+    id: 'everforest',
+    label: '永恒森林',
+    hint: '低饱和森绿，像林间',
+    source: '来自 math-lrz/dsh-theme-pack · MIT',
+    builtin: false,
+  },
+  {
+    id: 'solarized-light',
+    label: 'Solarized · 亮',
+    hint: '米黄纸感 + 青蓝强调，护眼',
+    source: '来自 math-lrz/dsh-theme-pack · MIT',
+    builtin: false,
+  },
+  {
+    id: 'rose-pine-dawn',
+    label: '玫瑰松 · 黎明',
+    hint: '玫瑰灰 + 暖白，柔和',
+    source: '来自 math-lrz/dsh-theme-pack · MIT',
+    builtin: false,
+  },
 ]
 
 /** 按 id 取一条；查不到返回 undefined（调用方自己决定怎么兜底）。 */

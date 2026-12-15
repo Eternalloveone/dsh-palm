@@ -50,7 +50,7 @@
 |---|---|---|
 | 数据层 | `view-core`：`createViewStore({ identity, merge, watermark, cache })`，I1/I2/I3/I5/I6 由它保证 | 待建（本文件配套） |
 | 闸门 | `tools/mobile-render-audit/`：对每个页面自动跑 4 条不变式（见下），失败即红 | 已入库 |
-| 行为闸门 | `tools/mobile-verify/`（41 条真机用例） | 已入库 |
+| 行为闸门 | `tools/mobile-verify/`（67 条真机用例） | 已入库 |
 | 评审 | 新增页面必须声明 `identity / merge / cache / phase` 四项，缺一不予合入 | 本文件 §二 |
 
 ### 入场瞬时（50ms 一帧）另有一条判据
@@ -271,7 +271,7 @@ A/B 证据（同一台宿主、同一份数据）：
 
 | 项 | 命令 | 结果 |
 |---|---|---|
-| 逐页渲染审计 | `node tools/mobile-render-audit/run.mjs` | 5 页：4 PASS + 1 SKIP（设置入口选择器待补），行数回退 0、身份重复 0、离底 0px |
+| 逐页渲染审计 | `node tools/mobile-render-audit/run.mjs` | 2026-12-15 重写为当前四屏（聊天 / 会话抽屉 / 设置 / 任务）：4 PASS（聊天 43 单元、抽屉 20 行、设置 13 行、任务 9 行），行数回退 0、身份重复 0、离底 0px。量到 0 个单元或入口找不到现在算 FAIL，不再假绿 |
 | 入场高压（50ms 采样） | `node tools/mobile-render-audit/stress-entry.mjs` | 600 帧（静置 6 会话 + 在跑 3 次进入），**违规 0** |
 | 整屏重挂检测 | `probe-remount.mjs` | 首帧 67 个节点，4 秒后存活 **67/67 = 100%** |
 | 进会话耗时 | 冷 / 热 | 冷（首次、无缓存）**1.7s**；热（缓存命中）**100ms**，两者都是 67 行同一画面 |

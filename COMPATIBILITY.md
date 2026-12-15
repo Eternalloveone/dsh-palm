@@ -10,27 +10,29 @@
 | v1.5.4 | **0.1.5-rc.1 – 0.2.0-rc.2**（0.1.5-rc 线、0.1.7 线与 0.2.0 线） | ✅ 实测：0.2.0-rc.2 容器矩阵（改前 BOOT-FAIL —— 版本门读 peer 把整包跳过；改后 install ok + boot yes + 11 契约全 ok + 真配对，80s PASS）；0.1.7-rc.1 生产实跑沿用 v1.5.3 结论（本地门禁 8/8 PASS、1188 测试通过 / 9 跳过） | `dsh-palm` | **否** — 同上一行，升级后需重新扫码配对一次 | 0.2.0 线仅需放宽 peer 上界（`<0.1.8-0` → `<0.2.1-0`），**运行时零改动**；0.2.0 把自动化任务移到可选插件包，未装时「任务完成/失败」推送不触发（功能层，不是故障）；应急可在 0.2.0 上用 `dsh plugin allow-version` 给旧版本开精确豁免 |
 | v1.6.0 | **0.1.5-rc.1 – 0.2.1-rc.2**（0.1.5-rc 线、0.1.7 线、0.2.0 线与 0.2.1 线） | ✅ 实测：本地门禁 8/8 PASS（install / build / coverage / typecheck / audit / hygiene / pack / commitlint）、1227 测试通过 / 9 跳过、构建出 618100 B 的 mobile bundle；**0.2.1-rc.2 容器矩阵实测 PASS**（2026-10-18，162s：install ok + boot yes + 11 契约全 ok + 真配对成功）；0.2.1-alpha.2 上放宽上界后探针 PASS | `dsh-palm` | **否** — 同上一行，升级后需重新扫码配对一次 | 本轮新增手机端步骤时间线与回合尾报告；peer 上界 `<0.2.1-0` → `<0.2.2-0`，运行时零改动 |
 | v1.7.0 | **0.2.1-rc.2 – 0.2.2-alpha.2**（推荐窗口）；**0.1.5-rc.2 – 0.2.2-alpha.2** 可编译可跑 | ✅ 实测：容器矩阵逐版本装 SDK 后跑 `tsc` + 全量单测（0.1.5-rc.2 / 0.1.7-rc.2 / 0.2.0-rc.1 / 0.2.1-alpha.1 / 0.2.1-rc.2 / 0.2.1-rc.4 / 0.2.2-alpha.2：**全部 0 错误、2109 测试通过**）；手机端验收 **41/41**（连续多轮稳定）；**0.2.2-alpha.2 金丝雀真跑 PASS**（独立 HOME + 3099：宿主启动、插件加载、手机端 5/5 接口、建会话后 readChat/turnOutline/turnState/inbox/pending 全通、日志零报错） | `dsh-palm` | **是** — 配对设备继续沿用 | 0.2.x 删了三个 API（`SessionControlBaseline.queues/jobs`、`SettingsController.canOpenAgentPresetDirectory`、`SettingsForms.installSection`），v1.7.0 已改造完毕：mux 只镜像 projections（排队/后台任务走手机端直读通道），设置页改用 `configure({auto})` + `settings/document-updated`，目录探测两代都试。**0.1.x 仍能编译能跑但有两处退化**：宿主侧设置表单注册不了、后台任务完成推送降级为轮询 —— 故 `dsh.engines.dsh` 与 peer 下界都定在 `0.2.1-rc.2`。旁注：宿主开头的插件版本门还会把不满足 `peerDependencies` 的包整块跳过，0.2.0-rc.x 想用需 `dsh plugin allow-version` |
-| **v2.0.0**（当前） | **0.2.1-rc.2 – 0.2.2-alpha.2**（沿用 v1.7.0 窗口，本轮未重跑容器矩阵） | ✅ 本地实测（2026-11-17）：`typecheck` 0 错、全量单测 **4262 通过 / 10 跳过**（370 文件）、渲染契约门禁 **6/6**（`chatViewLines 4386`、`layoutReads 50`、`scrollTopWrites 4`、`pxLiterals 1671`、`effects 25`、`cssLayers 0`）、行预算 19 文件 + 20 目录达标、`pnpm build` exit 0、`npm pack` **3.23 MB / 1401 文件**（无 sourcemap、无测试文件） | `dsh-palm` | **是** — 配对设备继续沿用（2026-11-11 撤销过的那台需重扫） | 2.0.0 只动 UI 与性能层（首屏一次成型、消息列表虚拟窗口、**24 套皮肤其中 16 套带独立素材层**、实时自愈），**未新增宿主 API 依赖**，与 v1.7.0 同一组 peer；缓存 `historyArchive` v2→v3，旧缓存首次进会话重拉；2026-11-17 渲染管线重构（阅读读数/交付相位/状态条收成纯投影、五项契约门禁、`pnpm verify:gate` 一条命令），**渲染行为无变化**；错误上报改为只写盘不推送（探测类告警默认只作证据，仅 send-no-echo / turn-duplicate 仍告警） |
+| **v2.0.0** | **0.2.1-rc.2 – 0.2.2-alpha.2**（沿用 v1.7.0 窗口，本轮未重跑容器矩阵） | ✅ 本地实测（2026-11-17）：`typecheck` 0 错、全量单测 **4262 通过 / 10 跳过**（370 文件）、渲染契约门禁 **6/6**（`chatViewLines 4386`、`layoutReads 50`、`scrollTopWrites 4`、`pxLiterals 1671`、`effects 25`、`cssLayers 0`）、行预算 19 文件 + 20 目录达标、`pnpm build` exit 0、`npm pack` **3.23 MB / 1401 文件**（无 sourcemap、无测试文件） | `dsh-palm` | **是** — 配对设备继续沿用（2026-11-11 撤销过的那台需重扫） | 2.0.0 只动 UI 与性能层（首屏一次成型、消息列表虚拟窗口、**24 套皮肤其中 16 套带独立素材层**、实时自愈），**未新增宿主 API 依赖**，与 v1.7.0 同一组 peer；缓存 `historyArchive` v2→v3，旧缓存首次进会话重拉；2026-11-17 渲染管线重构（阅读读数/交付相位/状态条收成纯投影、五项契约门禁、`pnpm verify:gate` 一条命令），**渲染行为无变化**；错误上报改为只写盘不推送（探测类告警默认只作证据，仅 send-no-echo / turn-duplicate 仍告警） |
+
+| **v2.1.0**（当前） | **0.2.1-rc.2 – 0.3.0-rc.2** | ✅ 实测（2026-12-14）：`tsc` 在 0.2.2-alpha.2 与 0.3.0-rc.2 上均 **0 错误**；**0.3.0-rc.2 宿主真跑**（独立 HOME + 3099）：palm 加载、依赖自检全 ok、`/m/` 200（无需宿主登录 Cookie）、配对 / 建会话 / `events.mux` 投影帧全通；本机 0.3.0-rc.2 生产宿主上 `mobile.sessionState` / `session.history` 实测 ok；2026-12-15 复跑：`typecheck` 0 错、全量单测 **4318 通过 / 10 跳过**、`pnpm build` exit 0、`pnpm verify --profile release` **20/20**（真机 8 层缺 `PALM_PAIR` 跳过）；同日 `verify:mobile` **67 条全绿（65 通过 / 2 数据条件跳过）**、SDK 适配容器矩阵 5 个版本（含 0.3.0-rc.2）`tsc` 0 错 / 单测 **4318 通过 / 10 跳过**、0.3.0-rc.2 独立金丝雀 probe-api 5/5 + probe-session 5/6（`sessionState` 空会话为已知行为） | `dsh-palm` | **是** — 配对设备沿用 | 2.1.0 = 0.3.0 兼容 + 6 套移植皮肤（Gruvbox 暗 / Nord / Dracula / Solarized 亮 / 玫瑰松 黎明 / 永恒森林，来自 math-lrz/dsh-theme-pack · MIT，共 30 套）。兼容层三处：`ModelCatalog` 读取双路（`modelController.catalog()` 优先，退回 `session.modelCatalog()`）、projection 帧 `changes[]` 与 `key/value` 双形状、路由 `auth: anonymous`（0.3 默认要求桌面登录 Cookie）。0.2.x 行为不变。注意：0.3.0 宿主对所有路由拒绝 `Sec-Fetch-Site: cross-site`——Android 已安装 PWA 冷启动首次导航即此形态（上游 discussion #5362），反向代理需只对 `GET+navigate+/m/` 归一化该头；多入口时 Host 要钉成各自入口的 authority（见远程访问手册）。 |
 
 （本表为权威版本对应，`package.json` 的 `peerDependencies` / `dsh.engines.dsh` 为机器可读声明。**同一版本带内、运行时契约未变的版本合并为一行**——契约命名或兼容版本带发生变化时才新增行。）
 
 ## 版本带说明
 
-| 声明 | v2.0.0 值 |
+| 声明 | v2.1.0 值 |
 |---|---|
-| `dsh.engines.dsh`（宿主加载门） | `>=0.2.1-rc.2 <0.3.0-0` |
+| `dsh.engines.dsh`（宿主加载门） | `>=0.2.1-rc.2 <0.4.0-0` |
 | peer `@deepseek-ai/cordis` | `>=4.0.5 <5` |
-| peer `@deepseek-ai/dsh-client-ui-slots` | `>=0.2.1-rc.2 <0.3.0-0`（仅类型） |
-| peer `@deepseek-ai/dsh-settings` | `>=0.2.1-rc.2 <0.3.0-0` |
+| peer `@deepseek-ai/dsh-client-ui-slots` | `>=0.2.1-rc.2 <0.4.0-0`（仅类型） |
+| peer `@deepseek-ai/dsh-settings` | `>=0.2.1-rc.2 <0.4.0-0` |
 | peer `react` / `react-dom` | `^18.2.0` |
-| devDeps（编译期） | 全部 `@deepseek-ai/dsh-*` @ `0.2.2-alpha.2`（`dsh-agent-presets` 停在 `0.1.6-alpha.2`，该包没有 0.2.2 发布物） |
+| devDeps（编译期） | 2.1.0 起全部 `@deepseek-ai/dsh-*` @ `0.3.0-rc.2`（`dsh-agent-presets` 停在 `0.1.6-alpha.2`，该包没有 0.3.0 发布物）；0.2.x 的编译兼容由容器矩阵逐版本验证 |
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
 
 > **为什么下界是 0.2.1-rc.2 而不是 0.1.5**：v1.7.0 把设置页注册与 control 流解析改到了 0.2.x 的 API 上。
 > 0.1.x 下编译与单测仍全绿（见矩阵），但宿主侧设置表单注册不了、后台任务完成推送退化为轮询，
 > 所以门与 peer 都收在 0.2.1-rc.2 起；0.1.x 想继续用请留在 v1.6.4。
 >
-> **为什么上界是 0.2.2-alpha.2**：这是当前最高发布版本，且已在金丝雀上真跑通过。
+> **为什么上界是 0.3.0-rc.2**：这是当前最高发布版本（npm `latest` 与 `next` 都是 0.3.0-rc.2），且已在临时 HOME 金丝雀与真实生产宿主上跑通。
 > 每次 DSH 发新版，先跑 `tools` 下的适配矩阵（见下）再决定是否放宽。
 
 ## 复现一次兼容结论
@@ -49,7 +51,7 @@ node tools\dsh-canary\probe-api.mjs
 node tools\dsh-canary\probe-session.mjs
 ```
 
-## 运行环境要求（v1.7.0）
+## 运行环境要求（v2.1.0）
 
 | 项 | 要求 | 说明 |
 |---|---|---|

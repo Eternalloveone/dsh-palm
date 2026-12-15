@@ -58,7 +58,6 @@ function viewOf(messages: readonly RenderMessage[]): ChatRowsView {
     liveClockTick: 0,
     settledOf: () => true,
     isRowRunning: () => false,
-    timeFlags: [],
     running: false,
     activeTurn: undefined,
     newestCardTurn: undefined,

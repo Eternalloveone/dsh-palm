@@ -246,6 +246,18 @@ export const mobileCss = `${designTokensCss()}
   --palm-skin-paper-ink: #8a5a2b;
   --palm-skin-nocturne-bg: #0f1520;
   --palm-skin-nocturne-ink: #22d3ee;
+  --palm-skin-everforest-bg: #2d353b;
+  --palm-skin-everforest-ink: #8da101;
+  --palm-skin-rose-pine-dawn-bg: #faf4ed;
+  --palm-skin-rose-pine-dawn-ink: #b4637a;
+  --palm-skin-solarized-light-bg: #fdf6e3;
+  --palm-skin-solarized-light-ink: #268bd2;
+  --palm-skin-dracula-bg: #282a36;
+  --palm-skin-dracula-ink: #bd93f9;
+  --palm-skin-nord-bg: #2e3440;
+  --palm-skin-nord-ink: #88c0d0;
+  --palm-skin-gruvbox-dark-bg: #282828;
+  --palm-skin-gruvbox-dark-ink: #fe8019;
   --palm-skin-blue-fantasy-bg: #0d1b3d;
   --palm-skin-blue-fantasy-ink: #88a2f3;
   --palm-skin-whale-mom-bg: #eef6fb;
@@ -1802,6 +1814,426 @@ html[data-skin='blue-fantasy'] {
   --palm-font-sans: var(--font-sans);
   color-scheme: dark;
 }
+/* ═══════════ 皮肤：gruvbox-dark ══════════════════════════════════════════════════
+ * 来自 math-lrz/dsh-theme-pack · MIT
+ * 由 scripts/port-skin.mjs 从桌面皮肤翻译：桌面令牌 → 手机端令牌，混色提前算成字面量。
+ * 对比度已按 WCAG AA 自检并自动压深（含语法高亮，压在自己的代码块底色上）。
+ * 圆角档位：8px / 12px / 18px（--radius 决定"直角还是圆润"）。
+ */
+html[data-skin='gruvbox-dark'] {
+  --palm-r-s: 8px;
+  --palm-r-m: 12px;
+  --palm-r-l: 18px;
+  --palm-bg: #282828;
+  --palm-sur-1: #32302f;
+  --palm-sur-2: #504945;
+  --palm-line: rgba(67, 65, 59, 0.5);
+  --palm-fg: #ebdbb2;
+  --palm-fg-2: #d5c4a1;
+  --palm-fg-3: #9f9184;
+  --palm-accent: #fe8019;
+  --palm-whale: #fe8019;
+  --palm-accent-2: #fe933c;
+  --palm-on-accent: #101015;
+  --palm-ok: #b8bb26;
+  --palm-warn: #e69641;
+  --palm-danger: #fb6e5d;
+  --palm-tint-warn: rgba(230, 150, 65, 0.1);
+  --palm-warn-band: rgba(230, 150, 65, 0.24);
+  --palm-search-mark: #674529;
+  --palm-press-bg: #302f2e;
+  --palm-danger-band: #41302e;
+  --palm-danger-line: #633a35;
+  --palm-ok-band: #393a28;
+  --palm-accent-line: #734723;
+  --palm-accent-16: #533d2b;
+  --palm-tint-ok: rgba(184, 187, 38, 0.1);
+  --palm-tint-danger: rgba(251, 103, 86, 0.1);
+  --palm-tint-accent: rgba(254, 128, 25, 0.1);
+  --palm-hi: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --palm-sh1: 0 1px 2px rgba(235, 219, 178, 0.08);
+  --palm-sh2: 0 6px 20px rgba(235, 219, 178, 0.12);
+  --palm-shadow: 0 0 0 1px rgba(235, 219, 178, 0.1), 0 10px 30px rgba(235, 219, 178, 0.14);
+  --palm-flow-card-bg: linear-gradient(180deg, rgba(184, 187, 38, 0.05), rgba(255, 255, 255, 0.96));
+  --palm-flow-rule: rgba(235, 219, 178, 0.08);
+  --palm-flow-card-line: rgba(184, 187, 38, 0.28);
+  --palm-flow-tag-ok: rgba(184, 187, 38, 0.12);
+  --palm-flow-tag-edit: rgba(254, 128, 25, 0.12);
+  --palm-scrim: rgba(235, 219, 178, 0.42);
+  --palm-on-scrim: #282828;
+  --palm-scrim-strong: rgba(235, 219, 178, 0.8);
+  --palm-scrim-soft: rgba(235, 219, 178, 0.12);
+  --palm-on-scrim-soft: rgba(40, 40, 40, 0.7);
+  --palm-strip-fg: #ebdbb2;
+  --palm-strip-detail-fg: #d5c4a1;
+  --palm-strip-right-fg: #9f9184;
+  --palm-strip-text-shadow: none;
+  --palm-dock-chip-bg: rgba(235, 219, 178, 0.05);
+  --palm-dock-chip-div-bg: rgba(235, 219, 178, 0.16);
+  --palm-dock-ring-track: rgba(254, 128, 25, 0.3);
+  --palm-dock-queue-bg: rgba(230, 150, 65, 0.09);
+  /* 语法高亮：从这套皮肤的强调色派生，否则代码块会沿用通用两套色板、和周围格格不入。 */
+  --tok-keyword: #e2a7f7;
+  --tok-string: #2dea4c;
+  --tok-comment: #bb9a80;
+  --tok-number: #eeb15b;
+  --tok-type: #f7a9a1;
+  --tok-func: #fea860;
+  --tok-prop: #2deada;
+  --palm-font-sans: var(--font-sans);
+  color-scheme: dark;
+}
+/* ═══════════ 皮肤：nord ══════════════════════════════════════════════════
+ * 来自 math-lrz/dsh-theme-pack · MIT
+ * 由 scripts/port-skin.mjs 从桌面皮肤翻译：桌面令牌 → 手机端令牌，混色提前算成字面量。
+ * 对比度已按 WCAG AA 自检并自动压深（含语法高亮，压在自己的代码块底色上）。
+ * 圆角档位：8px / 12px / 18px（--radius 决定"直角还是圆润"）。
+ */
+html[data-skin='nord'] {
+  --palm-r-s: 8px;
+  --palm-r-m: 12px;
+  --palm-r-l: 18px;
+  --palm-bg: #2e3440;
+  --palm-sur-1: #3b4252;
+  --palm-sur-2: #4c566a;
+  --palm-line: rgba(70, 76, 88, 0.5);
+  --palm-fg: #d8dee9;
+  --palm-fg-2: #cdd3de;
+  --palm-fg-3: #9aa0ab;
+  --palm-accent: #88c0d0;
+  --palm-whale: #88c0d0;
+  --palm-accent-2: #9ac9d7;
+  --palm-on-accent: #101015;
+  --palm-ok: #a3be8c;
+  --palm-warn: #e89c4c;
+  --palm-danger: #d79ca2;
+  --palm-tint-warn: rgba(232, 156, 76, 0.1);
+  --palm-warn-band: rgba(232, 156, 76, 0.24);
+  --palm-search-mark: #4f6373;
+  --palm-press-bg: #353b47;
+  --palm-danger-band: #42404b;
+  --palm-danger-line: #5d505b;
+  --palm-ok-band: #3c4549;
+  --palm-accent-line: #4e6572;
+  --palm-accent-16: #475666;
+  --palm-tint-ok: rgba(163, 190, 140, 0.1);
+  --palm-tint-danger: rgba(214, 152, 159, 0.1);
+  --palm-tint-accent: rgba(136, 192, 208, 0.1);
+  --palm-hi: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --palm-sh1: 0 1px 2px rgba(216, 222, 233, 0.08);
+  --palm-sh2: 0 6px 20px rgba(216, 222, 233, 0.12);
+  --palm-shadow: 0 0 0 1px rgba(216, 222, 233, 0.1), 0 10px 30px rgba(216, 222, 233, 0.14);
+  --palm-flow-card-bg: linear-gradient(180deg, rgba(163, 190, 140, 0.05), rgba(255, 255, 255, 0.96));
+  --palm-flow-rule: rgba(216, 222, 233, 0.08);
+  --palm-flow-card-line: rgba(163, 190, 140, 0.28);
+  --palm-flow-tag-ok: rgba(163, 190, 140, 0.12);
+  --palm-flow-tag-edit: rgba(136, 192, 208, 0.12);
+  --palm-scrim: rgba(216, 222, 233, 0.42);
+  --palm-on-scrim: #2e3440;
+  --palm-scrim-strong: rgba(216, 222, 233, 0.8);
+  --palm-scrim-soft: rgba(216, 222, 233, 0.12);
+  --palm-on-scrim-soft: rgba(46, 52, 64, 0.7);
+  --palm-strip-fg: #d8dee9;
+  --palm-strip-detail-fg: #cdd3de;
+  --palm-strip-right-fg: #9aa0ab;
+  --palm-strip-text-shadow: none;
+  --palm-dock-chip-bg: rgba(216, 222, 233, 0.05);
+  --palm-dock-chip-div-bg: rgba(216, 222, 233, 0.16);
+  --palm-dock-ring-track: rgba(136, 192, 208, 0.3);
+  --palm-dock-queue-bg: rgba(232, 156, 76, 0.09);
+  /* 语法高亮：从这套皮肤的强调色派生，否则代码块会沿用通用两套色板、和周围格格不入。 */
+  --tok-keyword: #dcc3e5;
+  --tok-string: #a2d7aa;
+  --tok-comment: #9eaeb8;
+  --tok-number: #dbc8ad;
+  --tok-type: #e5c6c3;
+  --tok-func: #a8d1dc;
+  --tok-prop: #a2d7d2;
+  --palm-font-sans: var(--font-sans);
+  color-scheme: dark;
+}
+/* ═══════════ 皮肤：dracula ══════════════════════════════════════════════════
+ * 来自 math-lrz/dsh-theme-pack · MIT
+ * 由 scripts/port-skin.mjs 从桌面皮肤翻译：桌面令牌 → 手机端令牌，混色提前算成字面量。
+ * 对比度已按 WCAG AA 自检并自动压深（含语法高亮，压在自己的代码块底色上）。
+ * 圆角档位：8px / 12px / 18px（--radius 决定"直角还是圆润"）。
+ */
+html[data-skin='dracula'] {
+  --palm-r-s: 8px;
+  --palm-r-m: 12px;
+  --palm-r-l: 18px;
+  --palm-bg: #282a36;
+  --palm-sur-1: #2f3241;
+  --palm-sur-2: #4e5266;
+  --palm-line: rgba(69, 71, 80, 0.5);
+  --palm-fg: #f8f8f2;
+  --palm-fg-2: #e2e2dc;
+  --palm-fg-3: #8491b8;
+  --palm-accent: #bd93f9;
+  --palm-whale: #bd93f9;
+  --palm-accent-2: #c7a3fa;
+  --palm-on-accent: #101015;
+  --palm-ok: #50fa7a;
+  --palm-warn: #e69641;
+  --palm-danger: #ff6e6e;
+  --palm-tint-warn: rgba(230, 150, 65, 0.1);
+  --palm-warn-band: rgba(230, 150, 65, 0.24);
+  --palm-search-mark: #544b71;
+  --palm-press-bg: #30323e;
+  --palm-danger-band: #42323c;
+  --palm-danger-line: #643c44;
+  --palm-ok-band: #2d433e;
+  --palm-accent-line: #5c4f7a;
+  --palm-accent-16: #46425e;
+  --palm-tint-ok: rgba(80, 250, 122, 0.1);
+  --palm-tint-danger: rgba(255, 105, 105, 0.1);
+  --palm-tint-accent: rgba(189, 147, 249, 0.1);
+  --palm-hi: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --palm-sh1: 0 1px 2px rgba(248, 248, 242, 0.08);
+  --palm-sh2: 0 6px 20px rgba(248, 248, 242, 0.12);
+  --palm-shadow: 0 0 0 1px rgba(248, 248, 242, 0.1), 0 10px 30px rgba(248, 248, 242, 0.14);
+  --palm-flow-card-bg: linear-gradient(180deg, rgba(80, 250, 122, 0.05), rgba(255, 255, 255, 0.96));
+  --palm-flow-rule: rgba(248, 248, 242, 0.08);
+  --palm-flow-card-line: rgba(80, 250, 122, 0.28);
+  --palm-flow-tag-ok: rgba(80, 250, 122, 0.12);
+  --palm-flow-tag-edit: rgba(189, 147, 249, 0.12);
+  --palm-scrim: rgba(248, 248, 242, 0.42);
+  --palm-on-scrim: #282a36;
+  --palm-scrim-strong: rgba(248, 248, 242, 0.8);
+  --palm-scrim-soft: rgba(248, 248, 242, 0.12);
+  --palm-on-scrim-soft: rgba(40, 42, 54, 0.7);
+  --palm-strip-fg: #f8f8f2;
+  --palm-strip-detail-fg: #e2e2dc;
+  --palm-strip-right-fg: #8491b8;
+  --palm-strip-text-shadow: none;
+  --palm-dock-chip-bg: rgba(248, 248, 242, 0.05);
+  --palm-dock-chip-div-bg: rgba(248, 248, 242, 0.16);
+  --palm-dock-ring-track: rgba(189, 147, 249, 0.3);
+  --palm-dock-queue-bg: rgba(230, 150, 65, 0.09);
+  /* 语法高亮：从这套皮肤的强调色派生，否则代码块会沿用通用两套色板、和周围格格不入。 */
+  --tok-keyword: #e7b5f7;
+  --tok-string: #50ec6a;
+  --tok-comment: #afa5c2;
+  --tok-number: #f1c17e;
+  --tok-type: #f7b8b0;
+  --tok-func: #d7bdf9;
+  --tok-prop: #50ecdf;
+  --palm-font-sans: var(--font-sans);
+  color-scheme: dark;
+}
+/* ═══════════ 皮肤：solarized-light ══════════════════════════════════════════════════
+ * 来自 math-lrz/dsh-theme-pack · MIT
+ * 由 scripts/port-skin.mjs 从桌面皮肤翻译：桌面令牌 → 手机端令牌，混色提前算成字面量。
+ * 对比度已按 WCAG AA 自检并自动压深（含语法高亮，压在自己的代码块底色上）。
+ * 圆角档位：8px / 12px / 18px（--radius 决定"直角还是圆润"）。
+ */
+html[data-skin='solarized-light'] {
+  --palm-r-s: 8px;
+  --palm-r-m: 12px;
+  --palm-r-l: 18px;
+  --palm-bg: #fdf6e3;
+  --palm-sur-1: #fffdf4;
+  --palm-sur-2: #f5f4ec;
+  --palm-line: rgba(233, 230, 214, 0.5);
+  --palm-fg: #586e75;
+  --palm-fg-2: #596d74;
+  --palm-fg-3: #666f6f;
+  --palm-accent: #268bd2;
+  --palm-whale: #268bd2;
+  --palm-accent-2: #479cd9;
+  --palm-on-accent: #101015;
+  --palm-ok: #606d00;
+  --palm-warn: #8a5f10;
+  --palm-danger: #c32c29;
+  --palm-tint-warn: rgba(138, 95, 16, 0.1);
+  --palm-warn-band: rgba(138, 95, 16, 0.24);
+  --palm-search-mark: #c7dfeb;
+  --palm-press-bg: #f6f1df;
+  --palm-danger-band: #f6decd;
+  --palm-danger-line: #edbdaf;
+  --palm-ok-band: #eae6c8;
+  --palm-accent-line: #b2d1dd;
+  --palm-accent-16: #dcebef;
+  --palm-tint-ok: rgba(98, 112, 0, 0.1);
+  --palm-tint-danger: rgba(195, 44, 41, 0.1);
+  --palm-tint-accent: rgba(38, 139, 210, 0.1);
+  --palm-hi: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --palm-sh1: 0 1px 2px rgba(88, 110, 117, 0.08);
+  --palm-sh2: 0 6px 20px rgba(88, 110, 117, 0.12);
+  --palm-shadow: 0 0 0 1px rgba(88, 110, 117, 0.1), 0 10px 30px rgba(88, 110, 117, 0.14);
+  --palm-flow-card-bg: linear-gradient(180deg, rgba(98, 112, 0, 0.05), rgba(255, 255, 255, 0.96));
+  --palm-flow-rule: rgba(88, 110, 117, 0.08);
+  --palm-flow-card-line: rgba(98, 112, 0, 0.28);
+  --palm-flow-tag-ok: rgba(98, 112, 0, 0.12);
+  --palm-flow-tag-edit: rgba(38, 139, 210, 0.12);
+  --palm-scrim: rgba(88, 110, 117, 0.42);
+  --palm-on-scrim: #fdf6e3;
+  --palm-scrim-strong: rgba(88, 110, 117, 0.8);
+  --palm-scrim-soft: rgba(88, 110, 117, 0.12);
+  --palm-on-scrim-soft: rgba(253, 246, 227, 0.7);
+  --palm-strip-fg: #586e75;
+  --palm-strip-detail-fg: #596d74;
+  --palm-strip-right-fg: #666f6f;
+  --palm-strip-text-shadow: none;
+  --palm-dock-chip-bg: rgba(88, 110, 117, 0.05);
+  --palm-dock-chip-div-bg: rgba(88, 110, 117, 0.16);
+  --palm-dock-ring-track: rgba(38, 139, 210, 0.3);
+  --palm-dock-queue-bg: rgba(138, 95, 16, 0.09);
+  /* 语法高亮：从这套皮肤的强调色派生，否则代码块会沿用通用两套色板、和周围格格不入。 */
+  --tok-keyword: #a32fc9;
+  --tok-string: #1d7b2c;
+  --tok-comment: #6c8997;
+  --tok-number: #946523;
+  --tok-type: #c93c2f;
+  --tok-func: #2074ae;
+  --tok-prop: #1d7b73;
+  --palm-font-sans: var(--font-sans);
+  color-scheme: light;
+}
+/* ═══════════ 皮肤：rose-pine-dawn ══════════════════════════════════════════════════
+ * 来自 math-lrz/dsh-theme-pack · MIT
+ * 由 scripts/port-skin.mjs 从桌面皮肤翻译：桌面令牌 → 手机端令牌，混色提前算成字面量。
+ * 对比度已按 WCAG AA 自检并自动压深（含语法高亮，压在自己的代码块底色上）。
+ * 圆角档位：8px / 12px / 18px（--radius 决定"直角还是圆润"）。
+ */
+html[data-skin='rose-pine-dawn'] {
+  --palm-r-s: 8px;
+  --palm-r-m: 12px;
+  --palm-r-l: 18px;
+  --palm-bg: #faf4ed;
+  --palm-sur-1: #fffaf3;
+  --palm-sur-2: #f5f0ec;
+  --palm-line: rgba(230, 225, 223, 0.5);
+  --palm-fg: #575279;
+  --palm-fg-2: #6f6a8a;
+  --palm-fg-3: #6f6c79;
+  --palm-accent: #b4637a;
+  --palm-whale: #b4637a;
+  --palm-accent-2: #bf7a8e;
+  --palm-on-accent: #101015;
+  --palm-ok: #3f6d75;
+  --palm-warn: #8a5f10;
+  --palm-danger: #955266;
+  --palm-tint-warn: rgba(138, 95, 16, 0.1);
+  --palm-warn-band: rgba(138, 95, 16, 0.24);
+  --palm-search-mark: #ecd3d4;
+  --palm-press-bg: #f3eee8;
+  --palm-danger-band: #eee1dd;
+  --palm-danger-line: #dec7c7;
+  --palm-ok-band: #e4e4df;
+  --palm-accent-line: #e2c1c5;
+  --palm-accent-16: #f3e2e0;
+  --palm-tint-ok: rgba(63, 109, 117, 0.1);
+  --palm-tint-danger: rgba(149, 82, 102, 0.1);
+  --palm-tint-accent: rgba(180, 99, 122, 0.1);
+  --palm-hi: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --palm-sh1: 0 1px 2px rgba(87, 82, 121, 0.08);
+  --palm-sh2: 0 6px 20px rgba(87, 82, 121, 0.12);
+  --palm-shadow: 0 0 0 1px rgba(87, 82, 121, 0.1), 0 10px 30px rgba(87, 82, 121, 0.14);
+  --palm-flow-card-bg: linear-gradient(180deg, rgba(63, 109, 117, 0.05), rgba(255, 255, 255, 0.96));
+  --palm-flow-rule: rgba(87, 82, 121, 0.08);
+  --palm-flow-card-line: rgba(63, 109, 117, 0.28);
+  --palm-flow-tag-ok: rgba(63, 109, 117, 0.12);
+  --palm-flow-tag-edit: rgba(180, 99, 122, 0.12);
+  --palm-scrim: rgba(87, 82, 121, 0.42);
+  --palm-on-scrim: #faf4ed;
+  --palm-scrim-strong: rgba(87, 82, 121, 0.8);
+  --palm-scrim-soft: rgba(87, 82, 121, 0.12);
+  --palm-on-scrim-soft: rgba(250, 244, 237, 0.7);
+  --palm-strip-fg: #575279;
+  --palm-strip-detail-fg: #6f6a8a;
+  --palm-strip-right-fg: #6f6c79;
+  --palm-strip-text-shadow: none;
+  --palm-dock-chip-bg: rgba(87, 82, 121, 0.05);
+  --palm-dock-chip-div-bg: rgba(87, 82, 121, 0.16);
+  --palm-dock-ring-track: rgba(180, 99, 122, 0.3);
+  --palm-dock-queue-bg: rgba(138, 95, 16, 0.09);
+  /* 语法高亮：从这套皮肤的强调色派生，否则代码块会沿用通用两套色板、和周围格格不入。 */
+  --tok-keyword: #8c5b9b;
+  --tok-string: #477950;
+  --tok-comment: #977c80;
+  --tok-number: #796547;
+  --tok-type: #925a56;
+  --tok-func: #9f576c;
+  --tok-prop: #43726f;
+  --palm-font-sans: var(--font-sans);
+  color-scheme: light;
+}
+/* ═══════════ 皮肤：everforest ══════════════════════════════════════════════════
+ * 来自 math-lrz/dsh-theme-pack · MIT
+ * 由 scripts/port-skin.mjs 从桌面皮肤翻译：桌面令牌 → 手机端令牌，混色提前算成字面量。
+ * 对比度已按 WCAG AA 自检并自动压深（含语法高亮，压在自己的代码块底色上）。
+ * 圆角档位：8px / 12px / 18px（--radius 决定"直角还是圆润"）。
+ */
+html[data-skin='everforest'] {
+  --palm-r-s: 8px;
+  --palm-r-m: 12px;
+  --palm-r-l: 18px;
+  --palm-bg: #2d353b;
+  --palm-sur-1: #343f44;
+  --palm-sur-2: #475258;
+  --palm-line: rgba(68, 73, 75, 0.5);
+  --palm-fg: #d3c6aa;
+  --palm-fg-2: #c1b498;
+  --palm-fg-3: #939f97;
+  --palm-accent: #8da101;
+  --palm-whale: #8da101;
+  --palm-accent-2: #9eaf27;
+  --palm-on-accent: #101015;
+  --palm-ok: #a7c080;
+  --palm-warn: #e89c4c;
+  --palm-danger: #ea9496;
+  --palm-tint-warn: rgba(232, 156, 76, 0.1);
+  --palm-warn-band: rgba(232, 156, 76, 0.24);
+  --palm-search-mark: #4b5833;
+  --palm-press-bg: #343b3f;
+  --palm-danger-band: #444046;
+  --palm-danger-line: #625054;
+  --palm-ok-band: #3c4643;
+  --palm-accent-line: #4f5b27;
+  --palm-accent-16: #424f39;
+  --palm-tint-ok: rgba(167, 192, 128, 0.1);
+  --palm-tint-danger: rgba(234, 148, 150, 0.1);
+  --palm-tint-accent: rgba(141, 161, 1, 0.1);
+  --palm-hi: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --palm-sh1: 0 1px 2px rgba(211, 198, 170, 0.08);
+  --palm-sh2: 0 6px 20px rgba(211, 198, 170, 0.12);
+  --palm-shadow: 0 0 0 1px rgba(211, 198, 170, 0.1), 0 10px 30px rgba(211, 198, 170, 0.14);
+  --palm-flow-card-bg: linear-gradient(180deg, rgba(167, 192, 128, 0.05), rgba(255, 255, 255, 0.96));
+  --palm-flow-rule: rgba(211, 198, 170, 0.08);
+  --palm-flow-card-line: rgba(167, 192, 128, 0.28);
+  --palm-flow-tag-ok: rgba(167, 192, 128, 0.12);
+  --palm-flow-tag-edit: rgba(141, 161, 1, 0.12);
+  --palm-scrim: rgba(211, 198, 170, 0.42);
+  --palm-on-scrim: #2d353b;
+  --palm-scrim-strong: rgba(211, 198, 170, 0.8);
+  --palm-scrim-soft: rgba(211, 198, 170, 0.12);
+  --palm-on-scrim-soft: rgba(45, 53, 59, 0.7);
+  --palm-strip-fg: #d3c6aa;
+  --palm-strip-detail-fg: #c1b498;
+  --palm-strip-right-fg: #939f97;
+  --palm-strip-text-shadow: none;
+  --palm-dock-chip-bg: rgba(211, 198, 170, 0.05);
+  --palm-dock-chip-div-bg: rgba(211, 198, 170, 0.16);
+  --palm-dock-ring-track: rgba(141, 161, 1, 0.3);
+  --palm-dock-queue-bg: rgba(232, 156, 76, 0.09);
+  /* 语法高亮：从这套皮肤的强调色派生，否则代码块会沿用通用两套色板、和周围格格不入。 */
+  --tok-keyword: #d7b9df;
+  --tok-string: #9ad1a4;
+  --tok-comment: #9fa880;
+  --tok-number: #d7c3a6;
+  --tok-type: #dfbcb9;
+  --tok-func: #c1cc76;
+  --tok-prop: #94ceca;
+  --palm-font-sans: var(--font-sans);
+  color-scheme: dark;
+}
+
+
+
+
+
+
 
 
 
@@ -1972,8 +2404,6 @@ html[data-skin='newsprint'] {
   --tok-prop: #0b736a;
   color-scheme: light;
 }
-
-
 /* ── 旧名桥接（一次性）：历史样式的 767 处引用改由上面的 --palm-* 驱动 ──
    designTokensCss() 先注入，这一段在它之后，因此这里的映射会覆盖旧字面值。
    下一步是把旧名逐批替换掉，届时删掉本段即可。 */
@@ -4741,6 +5171,14 @@ button.settings-row:focus-visible {
   border: 1px solid var(--border-default);
   padding: 6px 10px;
 }
+.chat-md-body .chat-md-cell {
+  /* 2026-12-15：窄屏表格的列下限。列被压到只有一两个字宽时「真机八层」会一字一行；
+     Chrome 忽略单元格上的 min-width，所以给单元格内容套一个 inline-block 载体来撑出最小列宽。
+     列宽下限 + table 的 overflow-x:auto ⇒ 宽表横向滚，而不是把字压成一列。 */
+  display: inline-block;
+  min-width: 4.5em;
+  vertical-align: top;
+}
 .chat-md-body th { background: var(--fill); font-weight: 500; text-align: left; }
 .chat-md-body a { color: var(--accent); }
 .chat-md-body hr { border: none; border-top: 1px solid var(--border-subtle); margin: 10px 0; }
@@ -6878,6 +7316,7 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
 }
 
 .chat-meta-ctx {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: var(--palm-s1);
@@ -6896,6 +7335,14 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
 /* 点按反馈：整块（环 + 数字）一起压暗一点，不做位移动画。 */
 .chat-meta-ctx:active {
   opacity: 0.62;
+}
+
+/* 环+数字只有 24×16；可点区扩到 40×40（命中区，视觉不变）。 */
+.chat-meta-ctx::after {
+  content: '';
+  position: absolute;
+  inset: calc(var(--palm-s3) * -1) calc(var(--palm-s2) * -1);
+  border-radius: inherit;
 }
 
 /* 用到 70% 变琥珀、90% 变红：环与数字同色，扫一眼就知道要不要处理。 */
@@ -7863,6 +8310,7 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
 .chat-mic {
   /* 2026-11-12 真机：「语音按钮太大了」。它原来按 44px 命中区画，在 48px 高的框里几乎顶满；
      改成 30px 的视觉圆（命中区靠 padding 撑，仍够手指点）。 */
+  position: relative;
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -7889,6 +8337,14 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
 
 .chat-mic:active {
   background: var(--palm-sur-2);
+}
+
+/* 视觉 30×30，可点区扩到 46×46（命中区，视觉不变）。 */
+.chat-mic::after {
+  content: '';
+  position: absolute;
+  inset: calc(var(--palm-s2) * -1);
+  border-radius: inherit;
 }
 
 /* 录音态：整条输入框换成录音条，边框变警示红。
@@ -8057,7 +8513,8 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
 
 .chat-voice-cancel:active {
   color: var(--palm-fg);
-}/* ── message long-press context menu ─────────────────────────────────── */
+}
+/* ── message long-press context menu ─────────────────────────────────── */
 
 .ctx-backdrop {
   position: fixed;
@@ -8191,7 +8648,14 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
      overflows the top of the screen while its bottom stays visible (the
      list's last item is never silently clipped). */
   max-height: 100vh;
-  display: block;
+  max-height: 100dvh;
+  /* Column flex: the body takes whatever the max-height leaves over and scrolls
+     there. The old fixed calc(100vh - 110px) was a second source of truth for
+     the same bound; on a phone browser with the address bar visible 100vh is
+     the larger (toolbar-hidden) viewport, so that cap let the panel bottom
+     drop behind the toolbar and the footer buttons become unreachable. */
+  display: flex;
+  flex-direction: column;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-bottom: none;
@@ -8206,6 +8670,7 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
 /* Expanded (pulled up past the expand threshold): full viewport height. */
 .sheet-full {
   max-height: 100vh;
+  max-height: 100dvh;
 }
 
 @keyframes sheet-up {
@@ -8252,19 +8717,15 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
 }
 
 .sheet-body {
-  /* Content-sized (height auto): an ordinary task list fits entirely and is
-     always fully visible with nothing to scroll. The generous max-height
-     only engages for extreme content, and the sheet above overflows the top
-     of the viewport before this cap is ever hit. */
+  /* Content-sized when it fits (flex-basis auto), shrinks to the space the
+     sheet's max-height leaves over and scrolls there. min-block-size: 0 is
+     what lets a flex child shrink below its content so overflow-y can engage. */
+  flex: 1 1 auto;
+  min-block-size: 0;
   height: auto;
-  max-height: calc(100vh - 110px);
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   padding: 0 12px 8px;
-}
-
-.sheet-full .sheet-body {
-  max-height: calc(100vh - 96px);
 }
 
 /* ── 会话抽屉（P6 第 3 步 · overview.html「1 · 会话抽屉」） ────────────
@@ -8335,6 +8796,9 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
 
 /* 工作区身份：方形头像 + 名称 + 路径。 */
 .palm-drawer-head {
+  /* 固定高度块不许被 flex 挤压：会话多的时候列表会占满，若不写 flex:none，
+     44px 的「新建会话」「搜索」会被按比例压到 24px（2026-12-15 实测 310x24）。 */
+  flex: none;
   display: flex;
   align-items: center;
   gap: var(--palm-s2);
@@ -8429,6 +8893,7 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
 
 /* 新建（满宽主按钮 40 高 / 圆角 12）与搜索（34 高 / 无边框）。 */
 .palm-drawer-new {
+  flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -8458,6 +8923,7 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
 }
 
 .palm-drawer-search {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: var(--palm-s2);
@@ -8835,6 +9301,7 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
  * 与列表之间靠「工具」小标题 + 一条发丝线分层，三行统一带右箭头。
  */
 .palm-drawer-foot {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: var(--palm-s1);
@@ -12178,6 +12645,7 @@ button.palm-delivery-row:focus-visible {
 }
 
 .palm-delivery-more {
+  position: relative;
   flex: none;
   margin-inline-start: auto;
   /* 视觉上只是文字；上下留 28px 的点击高度（比 44px 矮，仍在 24px 可用下限之上）。 */
@@ -12191,6 +12659,13 @@ button.palm-delivery-row:focus-visible {
   cursor: pointer;
 }
 .palm-delivery-more:active { opacity: 0.72; }
+
+.palm-delivery-more::after {
+  content: '';
+  position: absolute;
+  inset: calc(var(--palm-s2) * -1) calc(var(--palm-s1) * -1);
+  border-radius: var(--palm-r-s);
+}
 
 .palm-delivery-more:focus-visible {
   outline: none;
@@ -14923,10 +15398,18 @@ button.palm-spec-group-head:focus-visible {
 }
 
 .skin-store-foot {
+  /* 悬浮底栏：卡片会一直往下排（现在 30 套），动作按钮不能跟着沉到列表末尾。
+     贴在滚动区底边，网格内容从它下面滚过去；底色不透明，避免卡片文字透出来。 */
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
   display: flex;
   gap: var(--palm-s2);
   margin-block-start: var(--palm-s3);
-  padding-block-end: var(--palm-s2);
+  margin-inline: calc(-1 * var(--palm-s3));
+  padding: var(--palm-s2) var(--palm-s3);
+  border-block-start: var(--palm-hair) solid var(--palm-line);
+  background: var(--palm-sur-1);
 }
 
 .skin-store-foot > .mobile-button { flex: 1 1 0; }
@@ -14974,6 +15457,36 @@ button.palm-spec-group-head:focus-visible {
 .skin-card-shot[data-skin='blue-fantasy'] {
   --palm-skin-shot-bg: var(--palm-skin-blue-fantasy-bg);
   --palm-skin-shot-ink: var(--palm-skin-blue-fantasy-ink);
+}
+
+.skin-card-shot[data-skin='gruvbox-dark'] {
+  --palm-skin-shot-bg: var(--palm-skin-gruvbox-dark-bg);
+  --palm-skin-shot-ink: var(--palm-skin-gruvbox-dark-ink);
+}
+
+.skin-card-shot[data-skin='nord'] {
+  --palm-skin-shot-bg: var(--palm-skin-nord-bg);
+  --palm-skin-shot-ink: var(--palm-skin-nord-ink);
+}
+
+.skin-card-shot[data-skin='dracula'] {
+  --palm-skin-shot-bg: var(--palm-skin-dracula-bg);
+  --palm-skin-shot-ink: var(--palm-skin-dracula-ink);
+}
+
+.skin-card-shot[data-skin='everforest'] {
+  --palm-skin-shot-bg: var(--palm-skin-everforest-bg);
+  --palm-skin-shot-ink: var(--palm-skin-everforest-ink);
+}
+
+.skin-card-shot[data-skin='solarized-light'] {
+  --palm-skin-shot-bg: var(--palm-skin-solarized-light-bg);
+  --palm-skin-shot-ink: var(--palm-skin-solarized-light-ink);
+}
+
+.skin-card-shot[data-skin='rose-pine-dawn'] {
+  --palm-skin-shot-bg: var(--palm-skin-rose-pine-dawn-bg);
+  --palm-skin-shot-ink: var(--palm-skin-rose-pine-dawn-ink);
 }
 /* ── 子代理详情页（2026-11-11）────────────────────────────────────────
  *

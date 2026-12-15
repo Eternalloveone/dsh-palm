@@ -38,19 +38,6 @@ export const WINDOW_RENDER_ROWS = 18
 /** 少于这么多行就不窗口化：短会话本来不贵，也让既有行为保持不变。 */
 export const WINDOW_MIN_ROWS = 32
 
-/**
- * A/B 开关：`?win=0` 直接关掉窗口化（全部行都在 DOM 里）。
- *
- * 2026-11-18「空白屏」根治（R1）的对照臂：`.chat-msg` 已经加了 `content-visibility: auto`
- * （屏外行不布局不绘制，但仍在 DOM 里）。这里只负责把"第二套布局引擎"摘掉，好让真机
- * 同一提示词下 A/B 同一会话的滚动帧。跑完就删 —— 它只服务这一次判定。
- */
-export function windowingOff(): boolean {
-  if (typeof window === 'undefined') return false
-  const value = new URLSearchParams(window.location.search).get('win')
-  return value === '0' || value === 'off'
-}
-
 export interface RowWindowInput {
   /** 当前总行数。 */
   total: number
@@ -99,8 +86,6 @@ const NO_KEY = (): undefined => undefined
  */
 export function useRowWindow(input: RowWindowInput): RowWindow {
   const { total, focusIndex, sessionKey, estimate, scroller, keyOf, onGeometryShift } = input
-  /** `?win=0`：对照臂，整份渲染（见 {@link windowingOff}）。 */
-  const off = windowingOff()
 
   /** 从尾部往上数，这一帧挂多少行（首帧只挂一屏，其余在空闲里补齐）。 */
   const [mountedState, setMounted] = useState(WINDOW_MIN_ROWS)
@@ -126,16 +111,38 @@ export function useRowWindow(input: RowWindowInput): RowWindow {
   if (metricsRef.current === null) metricsRef.current = createRowMetrics(() => estimateRef.current)
   const metrics = metricsRef.current
 
-  /** 换会话：回到"贴尾部"状态，并把实测高度清空。 */
+  /*
+   * 换会话（2026-12-15 白盒复核）：窗口状态与实测账本必须**渲染期同步复位**。
+   * 以前放在 useEffect（paint 之后）：首帧还沿用上一场的 mounted（上一场补齐后 = total，
+   * 新会话首帧会把整份挂上）和上一场的实测高度（messageKey 的 t{turn}.{step} 跨会话
+   * 撞键），等 paint 后才掉回 32 行、再 120ms 一屏补回来 → 闪/跳。
+   */
   const sessionRef = useRef(sessionKey)
-  useEffect(() => {
-    if (off) return
-    if (sessionRef.current === sessionKey) return
+  const prevTotalRef = useRef(total)
+  const prevHeadRef = useRef<string | undefined>(total > 0 ? keyOfRef.current(0) : undefined)
+  const headKey = total > 0 ? keyOfRef.current(0) : undefined
+  if (sessionRef.current !== sessionKey) {
     sessionRef.current = sessionKey
+    prevTotalRef.current = total
+    prevHeadRef.current = headKey
     metrics.reset()
     setMounted(WINDOW_MIN_ROWS)
     setGeometryVersion(version => version + 1)
-  }, [sessionKey, metrics])
+  } else if (total > prevTotalRef.current && prevTotalRef.current > 0 && headKey === prevHeadRef.current) {
+    /*
+     * 尾部追加（首行身份不变）时窗口起点必须**原地不动**。以前 mounted 不变，
+     * start=total−mounted 每来一行就往后挪一格 → 顶部已挂行先被卸成占位、等 120ms
+     * 补齐才回来（读者正读到那儿就是「整行忽然没了」）。同步把 mounted 也涨 delta。
+     * 首屏加载（0→N）或前面补页（首行身份变了）**不**触发：那时仍从尾部一屏开始。
+     */
+    const delta = total - prevTotalRef.current
+    prevTotalRef.current = total
+    prevHeadRef.current = headKey
+    setMounted(current => Math.min(total, current + delta))
+  } else {
+    prevTotalRef.current = total
+    prevHeadRef.current = headKey
+  }
 
   // 账本按这次渲染的行序刷新（行数/首尾身份没变时是空转）。
   metrics.setRows(total, keyOfRef.current)
@@ -163,29 +170,43 @@ export function useRowWindow(input: RowWindowInput): RowWindow {
   /*
    * 补齐：一次只多挂一屏，然后让出主线程 —— 一次挂满会把进会话按住（真机就是卡）。
    * 这是后台行为：用户在看尾部，补上来的都是他看不见的历史。
+   *
+   * **链条自己续、不挂在渲染上**（2026-12-04 修）：`start`/`total` 在流式回合里
+   * 每一帧都在变，只要它们进了依赖，cleanup 就把上一拍的计时器清掉，补齐永远等不到
+   * 那 120ms —— 窗口冻在"尾部一屏"，更早的行（包括开这个回合的那条用户消息）整场
+   * 都不进 DOM，屏幕上就是「我的话没了，只剩回复和工具卡」。这里只在"是否还在补"
+   * 翻转时重建链条，行数用 ref 读。
    */
+  const filling = start > 0
   useEffect(() => {
-    if (off || scroller === null || start === 0) return
-    const timer = setTimeout(
-      () => setMounted(current => Math.min(total, current + WINDOW_RENDER_ROWS)),
-      120,
-    )
-    return () => clearTimeout(timer)
-  }, [off, scroller, start, total])
+    if (scroller === null || !filling) return
+    let cancelled = false
+    let timer = 0
+    const step = (): void => {
+      if (cancelled) return
+      setMounted(current => Math.min(totalRef.current, current + WINDOW_RENDER_ROWS))
+      timer = window.setTimeout(step, 120)
+    }
+    timer = window.setTimeout(step, 120)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [scroller, filling])
 
   /*
    * 读者往上滑到已挂载区间的上沿：**当场**再挂一屏，别等他滑进还没挂的那段。
    * 只读 `scrollTop/clientHeight`（滚动事件里本来就有），不做额外布局查询。
    */
   useEffect(() => {
-    if (off || scroller === null) return
+    if (scroller === null) return
     const onScroll = (): void => {
       if (scroller.scrollTop > scroller.clientHeight * 1.5) return
       setMounted(current => (current >= total ? current : Math.min(total, current + WINDOW_RENDER_ROWS)))
     }
     scroller.addEventListener('scroll', onScroll, { passive: true })
     return () => scroller.removeEventListener('scroll', onScroll)
-  }, [off, scroller, total])
+  }, [scroller, total])
 
   /*
    * 上方突然多出内容 → 把**浏览器刚算完的真实高差**交给滚动所有者补回去：读者眼中的
@@ -210,7 +231,7 @@ export function useRowWindow(input: RowWindowInput): RowWindow {
    * 依赖里带 `start/end`：新进窗口的行要补挂观察器。
    */
   useEffect(() => {
-    if (off || scroller === null || typeof ResizeObserver === 'undefined') return
+    if (scroller === null || typeof ResizeObserver === 'undefined') return
     let changed = false
     let shift = 0
     const flush = (): void => {
@@ -224,6 +245,12 @@ export function useRowWindow(input: RowWindowInput): RowWindow {
     const take = (node: Element): void => {
       const key = node.getAttribute('data-row-key')
       if (key === null || key === '') return
+      // content-visibility: auto 的屏外行，offsetHeight 是 contain-intrinsic-size 的
+      // 占位值（真 Chrome 实测：真内容 1376px 的行报 300px）—— 那不是「实测」，写进
+      // 账本会把占位当身高。只量当前在视口里的行；滚进来后 ResizeObserver 还会再叫。
+      const box = node.getBoundingClientRect()
+      const view = scroller.getBoundingClientRect()
+      if (box.bottom <= view.top || box.top >= view.bottom) return
       // 读一次布局属性是这一层被允许的成本：账本要靠它把"估"换成"实测"。
       const height = (node as HTMLElement).offsetHeight
       if (height <= 0) return
@@ -243,6 +270,6 @@ export function useRowWindow(input: RowWindowInput): RowWindow {
     return () => { observer.disconnect() }
   }, [scroller, metrics, start, end])
 
-  if (off || total < WINDOW_MIN_ROWS) return { start: 0, end: total, topSpacer: 0, bottomSpacer: 0 }
+  if (total < WINDOW_MIN_ROWS) return { start: 0, end: total, topSpacer: 0, bottomSpacer: 0 }
   return { start, end, topSpacer, bottomSpacer }
 }

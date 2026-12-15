@@ -544,7 +544,15 @@ function applyImpl(ctx: Context, config?: Config): void {
       notify?.engine.start()
       disposeRoutes = ctx.effect(
         () => {
-          const disposers = routes.map(route => ctx.webServer.register(route))
+          // 0.3.0 给每条 web 路由加了宿主级鉴权：不写 `auth` 默认 `required`，要浏览器
+          // 登录 cookie（`/?token=` 换来的 `dsh-auth-*`）。手机没有桌面登录，加上它
+          // `/m/` 和 `/api/pair/*` 全部 401。palm 的每条路由自己就有信任门（配对码、
+          // 设备 cookie、回环限定），所以对宿主标成 anonymous；0.2.x 的 WebRoute 没有
+          // auth 字段，多出来的属性被忽略。走变量传参，避开 0.2.x 多出的字面量属性检查。
+          const disposers = routes.map(route => {
+            const anonymousRoute = { ...route, auth: 'anonymous' as const }
+            return ctx.webServer.register(anonymousRoute)
+          })
           return () => { for (const dispose of disposers) dispose() }
         },
         'dsh-palm: pairing routes',

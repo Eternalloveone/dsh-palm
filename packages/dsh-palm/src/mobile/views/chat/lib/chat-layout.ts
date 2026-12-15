@@ -10,7 +10,7 @@
  * @module dsh-palm/mobile/views/chat/chat-layout
  */
 import { LONG_TEXT_LIMIT, LONG_TEXT_PREVIEW } from '../../../render/markdown-text.tsx'
-import type { RenderMessage } from '../../../render/messages.ts'
+import { isInvisibleUserRow, type RenderMessage } from '../../../render/messages.ts'
 
 /** Estimated line height of one rendered message row (px). */
 const ESTIMATE_LINE_HEIGHT = 22
@@ -40,6 +40,9 @@ export function messageKey(message: RenderMessage): string {
 
 /** Estimate one message row's rendered height in px (spacers use this). */
 export function estimateMessageHeight(message: RenderMessage): number {
+  // 不可见的注入 user 行不画（message-row 直接 return null）：占位高度必须是 0，
+  // 否则窗口化给一条不存在的“空气泡”留出高度，上方占位会多算、滚动会跳。
+  if (isInvisibleUserRow(message)) return 0
   if (message.kind === 'user') {
     /*
      * 长文在气泡里也是折叠的（`.chat-md-collapsed` = 45vh ≈ 12 行）；按全文估会把

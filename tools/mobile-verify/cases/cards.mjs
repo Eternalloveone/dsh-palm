@@ -35,61 +35,78 @@ export default [
     },
   },
   {
+    // 2026-11-13 交付卡改成「卡片 + 看全部改动 ›」：旧的 .chat-turn-tail-head（折叠头）已删除，
+    // 原用例找它 → 报「没有交付卡」跳过（2026-12-15 修正：卡片在，是选择器过时）。
     id: 'cards.delivery-head-tap-size',
     group: 'cards',
     surface: 'chat',
-    title: '交付卡头部热区 ≥ 30px',
+    title: '交付卡存在，卡片头有内容，「看全部改动」可点（热区达标）',
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
-      const box = await page.evaluate(() => {
-        const head = document.querySelector('.chat-turn-tail-head')
-        if (head === null) return null
-        const rect = head.getBoundingClientRect()
-        return { width: Math.round(rect.width), height: Math.round(rect.height) }
+      const state = await page.evaluate(() => {
+        const card = document.querySelector('.chat-turn-tail.palm-delivery')
+        if (card === null) return { found: false }
+        const head = card.querySelector('.palm-delivery-head')
+        const more = card.querySelector('.palm-delivery-foot .palm-delivery-more')
+        if (head === null || more === null) return { found: true, head: false }
+        more.scrollIntoView({ block: 'center' })
+        const h = head.getBoundingClientRect()
+        const m = more.getBoundingClientRect()
+        const after = getComputedStyle(more, '::after')
+        const padded = after.content !== 'none' && after.content !== '' && after.inset !== '' && after.inset !== 'auto'
+        const at = document.elementFromPoint(m.left + m.width / 2, m.top + m.height / 2)
+        return {
+          found: true,
+          head: true,
+          headH: Math.round(h.height),
+          w: Math.round(m.width),
+          h: Math.round(m.height),
+          padded,
+          hit: at !== null && (at === more || more.contains(at)),
+          label: (more.textContent ?? '').replace(/\s+/g, ' ').trim(),
+        }
       })
-      ctx.assert(box !== null, '没有交付卡')
-      ctx.atLeast(box.height, 30, `交付卡头部高度（${box.width}x${box.height}）`)
-      return `${box.width}x${box.height}`
+      ctx.assert(state.found === true, '当前会话没有交付卡（.chat-turn-tail.palm-delivery）')
+      ctx.assert(state.head === true, '交付卡缺少头部或「看全部改动」按钮')
+      ctx.atLeast(state.headH, 30, `交付卡头部高度（${state.headH}）`)
+      ctx.assert(state.label.includes('看全部改动'), `按钮文案不对：${state.label}`)
+      // 视觉高 24px，但 ::after 上下各扩 8px ⇒ 命中区 40px（见 370-v21.css）。
+      ctx.assert(state.padded === true || state.h >= 30, `「看全部改动」热区 ${state.w}x${state.h} 且没有 ::after 扩展`)
+      ctx.assert(state.hit === true, '「看全部改动」被别的元素压住，点不到')
+      return `${state.w}x${state.h}${state.padded ? ' + ::after 命中区' : ''}`
     },
   },
   {
+    // 旧用例点 .chat-turn-tail-head 折叠交付卡；新卡没有折叠，改成它真正的交互：
+    // 点「看全部改动」→ 交付详情页（.palm-dd-*）→ 返回。
     id: 'cards.delivery-toggle',
     group: 'cards',
     surface: 'chat',
-    title: '交付卡能折叠/展开',
+    title: '交付卡「看全部改动」能打开交付详情，返回后原会话还在',
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
-      // 盯「被点的那张卡自己」：全局计数会被别的卡干扰，也测不出 aria 是否真的翻转。
-      const result = await page.evaluate(async () => {
-        const heads = [...document.querySelectorAll('.chat-turn-tail-head')]
-        const head = heads[heads.length - 1]
-        if (head === undefined) return { error: '没有交付卡' }
-        head.scrollIntoView({ block: 'center' })
-        await new Promise(resolve => setTimeout(resolve, 200))
-        const card = head.closest('.chat-turn-tail')
-        const read = () => ({
-          aria: head.getAttribute('aria-expanded'),
-          sections: card === null ? -1 : card.querySelectorAll('.chat-turn-tail-section').length,
-          files: card === null ? -1 : card.querySelectorAll('.chat-turn-tail-file').length,
-        })
-        const before = read()
-        head.click()
-        await new Promise(resolve => setTimeout(resolve, 500))
-        const collapsed = read()
-        head.click()
-        await new Promise(resolve => setTimeout(resolve, 400))
-        return { before, collapsed, restored: read() }
-      })
-      ctx.assert(result.error === undefined, result.error ?? '未知错误')
-      ctx.assert(
-        result.before.aria !== result.collapsed.aria || result.before.sections !== result.collapsed.sections,
-        `折叠没有效果（${JSON.stringify(result.before)} → ${JSON.stringify(result.collapsed)}）`,
-      )
-      ctx.assert(
-        result.restored.aria === result.before.aria,
-        `再点一次没有恢复（${JSON.stringify(result.collapsed)} → ${JSON.stringify(result.restored)}）`,
-      )
-      return `${result.before.aria}/${result.before.files}文件 → ${result.collapsed.aria}/${result.collapsed.files}文件`
+      const more = page.locator('.chat-turn-tail.palm-delivery .palm-delivery-foot .palm-delivery-more').first()
+      ctx.assert((await more.count()) > 0, '当前会话没有交付卡')
+      await more.scrollIntoViewIfNeeded()
+      await more.click()
+      await page.waitForTimeout(900)
+      const opened = await page.evaluate(() => ({
+        title: (document.querySelector('h1.mobile-title')?.textContent ?? '').trim(),
+        groups: document.querySelectorAll('.palm-dd-group').length,
+        rows: document.querySelectorAll('.palm-dd-row').length,
+      }))
+      ctx.assert(opened.title.includes('交付详情'), `没打开交付详情（标题：${opened.title || '空'}）`)
+      ctx.atLeast(opened.groups, 1, '交付详情的分组数')
+      ctx.atLeast(opened.rows, 1, '交付详情的文件行数')
+      await page.locator('[aria-label="返回"]').first().click()
+      await page.waitForTimeout(900)
+      const back = await page.evaluate(() => ({
+        rows: document.querySelectorAll('[data-message-id]').length,
+        card: document.querySelectorAll('.chat-turn-tail.palm-delivery').length,
+      }))
+      ctx.atLeast(back.rows, 1, '返回后聊天行数')
+      ctx.atLeast(back.card, 1, '返回后交付卡还在')
+      return `交付详情 ${opened.groups} 组 / ${opened.rows} 行 → 返回 ${back.rows} 行`
     },
   },
   {

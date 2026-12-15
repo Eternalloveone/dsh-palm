@@ -380,13 +380,18 @@ const ROSTER_SNAPSHOT_MAX_BYTES = 16_000_000
 /** 从花名册缓存里取一条会话的标题（取不到就空串，客户端会兜底）。 */
 function titleForSession(sessionId: string): string {
   const items = rosterTtlCache()?.rawItems
-  if (items === undefined) return ''
-  for (const item of items) {
-    if (String(item.sessionId) !== sessionId) continue
-    const title = item.projections?.values?.title
-    return typeof title === 'string' ? title : ''
+  if (items !== undefined) {
+    for (const item of items) {
+      if (String(item.sessionId) !== sessionId) continue
+      const title = item.projections?.values?.title
+      if (typeof title === 'string' && title.trim() !== '') return title
+      break
+    }
   }
-  return ''
+  // TTL 缓存被一次手机端 mutation 清掉、或还没枚举到的空窗期：上一次枚举留下的投影快照
+  // 里通常还有标题，别写空串让客户端只能退到「会话短号」。
+  const snapshot = processState.sessionProjectionSnapshots.get(sessionId)?.block.values?.title
+  return typeof snapshot === 'string' ? snapshot : ''
 }
 
 setFinishedRunNotifier(noteHostFinishedRun)

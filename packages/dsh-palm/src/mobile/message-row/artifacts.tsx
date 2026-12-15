@@ -42,7 +42,7 @@ export function AssistantBody({ message, showToolCalls, forceOpen, focusedQuery,
   focusExpand?: boolean
   sessionId?: string
   /** 宿主时间取数函数（引用恒定）；给了就优先于 `hostNowMs`。 */
-  hostNow?: () => number
+  hostNow?: () => number | undefined
   hostNowMs?: number
   liveTurnStartAt?: number
   liveTurn?: number
@@ -83,7 +83,9 @@ export function AssistantBody({ message, showToolCalls, forceOpen, focusedQuery,
   // 过程组只在**真有过程行**时出现（2026-11-10 整屏实拍）：纯问答回合以前也会画一个
   // 静态头，卡面只剩一个「—」，等于在正文上方多留一行空壳。计时与状态词本来就在
   // 任务头的状态条里，不靠这一行表达。
-  const now = hostNow?.() ?? hostNowMs ?? Date.now()
+  const nowHost = hostNow?.() ?? hostNowMs
+  // 只有宿主时间域里的 now 才能减宿主锚点；拿不到就**不算**（不拿手机墙钟顶）。
+  const now = nowHost ?? Date.now()
   const running = authority ? isRowRunning(message, liveTurn, settled) : undefined
   // 过程组只在**有内容或还没收工**时出现（2026-11-10 整屏实拍）：收工后的纯问答回合
   // 以前也会画一个静态头，卡面只剩一个「—」，等于在正文上方多留一行空壳。运行中与
@@ -108,8 +110,8 @@ export function AssistantBody({ message, showToolCalls, forceOpen, focusedQuery,
    * 数据层读数 → 屏幕上的读数（`turn-clock.ts`）：锚点修正与时钟收敛都在这里被抹平，
    * 数字只进不退、追涨按倍速。收工时用 settleElapsed 定格，行卸载才清记录。
    */
-  const liveElapsed = running === true && anchor !== undefined
-    ? shownElapsed(anchorKey, Math.max(0, now - anchor), now, message.turnStartAt !== undefined || liveTurnStartAt !== undefined, anchor)
+  const liveElapsed = running === true && anchor !== undefined && nowHost !== undefined
+    ? shownElapsed(anchorKey, Math.max(0, nowHost - anchor), nowHost, message.turnStartAt !== undefined || liveTurnStartAt !== undefined, anchor)
     : undefined
   // 行卸载时清掉这一轮的显示记录（回合结束的定格还要用它，不能在这里提前清）。
   useEffect(() => () => { forgetElapsed(anchorKey) }, [anchorKey])
@@ -138,7 +140,7 @@ export function AssistantBody({ message, showToolCalls, forceOpen, focusedQuery,
     ? liveElapsed
     : (message.durationMs === undefined
       // 没有权威时长（老数据/快照没到）：继续按锚点走，但同样走"只进不退"那一层。
-      ? (authority === false && anchor !== undefined ? shownElapsed(anchorKey, Math.max(0, now - anchor), now, message.turnStartAt !== undefined || liveTurnStartAt !== undefined, anchor) : undefined)
+      ? (authority === false && anchor !== undefined && nowHost !== undefined ? shownElapsed(anchorKey, Math.max(0, nowHost - anchor), nowHost, message.turnStartAt !== undefined || liveTurnStartAt !== undefined, anchor) : undefined)
       // 收工定格：与屏幕上的最后值对齐，差 5 秒以内不往回缩（`settleElapsed`）。
       : settleElapsed(anchorKey, message.durationMs))
   const answer = model.answer

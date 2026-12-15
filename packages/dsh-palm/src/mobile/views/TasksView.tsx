@@ -14,8 +14,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { HostFinishedRun } from '../mobile-types.ts'
 import { cwdTail, toSessionView, type SessionView } from '../shared/session-view.ts'
-import { loadCwdIndex, loadTaskFeed } from '../session/task-feed.ts'
+import { loadSessionMetaIndex, loadTaskFeed, type SessionMeta } from '../session/task-feed.ts'
 import { clearHostFinishedRuns, fetchFinishedRuns } from '../data/usage.ts'
+import { finishedRuns } from '../session/recent-finished.ts'
 import { errorText } from '../shared/error-text.ts'
 import { settingsLayout } from '../layouts/screens.ts'
 import { SlotLayout } from '../ui/slot-layout.tsx'
@@ -107,6 +108,8 @@ export function TasksView(props: TasksViewProps) {
    * 用 ref 而不是 state：查过一次就该一直复用，轮询时不必再翻页，也不需要额外一次重渲染。
    */
   const cwdCache = useRef(new Map<string, string>())
+  /** 会话 id → 真标题（session.list 的 projections.title）；账本标题为空时兜底。 */
+  const titleCache = useRef(new Map<string, string>())
 
   /** 拉一次：在跑的 id + 刚完成的记录 + 会话标题。 */
   const load = useCallback(async (): Promise<void> => {
@@ -129,16 +132,24 @@ export function TasksView(props: TasksViewProps) {
       const live = runningIds.sessionIds.map(id => byId.get(id) ?? {
         sessionId: id, title: '新会话', updatedAt: 0, running: true, blank: false,
       })
-      // 首页带 cwd 的行直接进缓存；账本里那些不在首页的 id 补一次翻页索引（只补缺的）。
+      // 首页带 cwd / 标题的行直接进缓存；账本里那些不在首页的 id 补一次翻页索引（只补缺的）。
       for (const session of sessionRows) {
         if (session.cwd !== undefined && session.cwd !== '') cwdCache.current.set(session.sessionId, session.cwd)
       }
+      const rawItems = Array.isArray(page) ? [] : (page.items ?? [])
+      for (const item of rawItems) {
+        const title = item.projections?.values?.title
+        if (typeof title === 'string' && title.trim() !== '') titleCache.current.set(String(item.sessionId), title)
+      }
       const missing = finished
         .map(run => String(run.sessionId))
-        .filter(id => !cwdCache.current.has(id))
+        .filter(id => !cwdCache.current.has(id) || !titleCache.current.has(id))
       if (missing.length > 0) {
-        const extra = await loadCwdIndex(missing).catch(() => new Map<string, string>())
-        for (const [id, cwd] of extra) cwdCache.current.set(id, cwd)
+        const extra = await loadSessionMetaIndex(missing).catch(() => new Map<string, SessionMeta>())
+        for (const [id, meta] of extra) {
+          if (meta.cwd !== undefined) cwdCache.current.set(id, meta.cwd)
+          if (meta.title !== undefined) titleCache.current.set(id, meta.title)
+        }
       }
       setRunning(live)
       // 已经结束的不再算「进行中」（宿主两边都记着的时候以 running 为准）。
@@ -171,12 +182,24 @@ export function TasksView(props: TasksViewProps) {
     )
   }
 
+  /** 「刚完成」的标题兜底：账本标题 → session.list 真标题 → 本地收工标题 → 短 id。 */
+  const localFinished = finishedRuns()
+  const doneTitle = (run: HostFinishedRun): string => {
+    const ledger = run.title.trim()
+    if (ledger !== '') return ledger
+    const listed = titleCache.current.get(String(run.sessionId))
+    if (listed !== undefined && listed.trim() !== '') return listed
+    const short = shortId(run.sessionId)
+    const local = localFinished.find(item => item.sessionId === run.sessionId)?.title.trim()
+    if (local !== undefined && local !== '' && local !== short && local !== `会话 ${short}`) return local
+    return short
+  }
   /** 进行中在前、刚完成按结束时间倒序。 */
   const rows: TaskRow[] = [
     ...running.map(session => ({ sessionId: session.sessionId, title: session.title, status: '运行中', where: cwdTail(session.cwd), running: true })),
     ...done.map(run => ({
       sessionId: run.sessionId,
-      title: run.title.trim() === '' ? shortId(run.sessionId) : run.title,
+      title: doneTitle(run),
       status: `${statusWord(run.status)}${run.durationMs === undefined ? '' : ` · ${formatDuration(run.durationMs)}`}`,
       where: cwdTail(cwdCache.current.get(run.sessionId)),
       running: false,
@@ -196,7 +219,7 @@ export function TasksView(props: TasksViewProps) {
     const cwd = cwdCache.current.get(run.sessionId)
     openable.set(run.sessionId, {
       sessionId: run.sessionId,
-      title: run.title.trim() === '' ? shortId(run.sessionId) : run.title,
+      title: doneTitle(run),
       ...(cwd === undefined || cwd === '' ? {} : { cwd }),
       updatedAt: run.finishedAt,
       running: false,

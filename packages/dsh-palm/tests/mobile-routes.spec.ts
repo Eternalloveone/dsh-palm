@@ -176,7 +176,10 @@ describe('mobile routes', () => {
       const page = await get(server.port, '/m/')
       expect(page.status).toBe(200)
       expect(page.type).toContain('text/html')
-      expect(page.body).toContain('<div id="root"></div>')
+      // The shell carries a boot placeholder so a slow bundle shows "正在打开会话..."
+      // instead of a blank white page (entry.loading-skeleton-visible).
+      expect(page.body).toContain('<div id="root"><main class="mobile mobile-empty" role="status">')
+      expect(page.body).toContain('正在打开会话...')
       // The bundle URL carries the content hash (versioned caching by the PWA
       // worker); the hash is 8 hex chars.
       expect(page.body).toMatch(/src="\/m\/mobile\.js\?v=[0-9a-f]{8}"/)

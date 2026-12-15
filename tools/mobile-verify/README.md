@@ -21,11 +21,11 @@
 > 本机常用长会话：`session-628d1093-…`（114 行）。
 
 1. 宿主在跑：`http://127.0.0.1:3080`（`apps/cli/lib/bin.js web`）；
-2. 已配对：脚本用 `dsh_pair` cookie，默认值写在 `lib/config.mjs`，可用 `PALM_PAIR` 覆盖；
+2. 已配对：**必须显式提供 `PALM_PAIR`** —— 已配对浏览器里 `dsh_pair` cookie 的值（可带 `dsh_pair=` 前缀）。2026-11-11 起真实设备 id 不再入库，`lib/config.mjs` 没有默认值；缺了它脚本直接报错退出；
 3. Playwright 已在本机（默认取自 `~/.dsh/skills/feishu-report/node_modules/playwright`，可用 `PALM_PLAYWRIGHT` 覆盖）；
 4. 测试会话可指定：`PALM_WORKSPACE` / `PALM_SESSION`，不指定则自动挑（见下）。
 
-## 3. 它测什么（41 条用例 / 8 组）
+## 3. 它测什么（67 条用例 / 10 组）
 
 | 分组 | 覆盖 | 典型断言 |
 |---|---|---|
@@ -34,9 +34,11 @@
 | `cards` | 过程卡/交付卡/长按 | 过程条可展开、交付卡头部 ≥30px 且能折叠恢复、长按出菜单（复制/引用/分享…）、用时文案无 NaN |
 | `composer` | 输入区 | 「+」面板四项、模型面板有行、权限 pill 可开、输入/发送/麦克风都在、上下文环有百分比 |
 | `search` | 搜索 | 首页命中高亮 ≥1、会话内搜索出高亮 |
-| `roster` | 首页/会话列表 | 能出工作区、列表有内容、无过小控件 |
-| `runs` | 运行中页 | 能打开、卡片数 ≥ 宿主在跑数、子代理页只读（无输入框） |
-| `settings` | 设置 | 分区齐全、开关热区 ≥30px、开关能切且切回、用量行有真值、无过小控件 |
+| `roster` | 会话抽屉 | 抽屉能开、工作区名/会话列表有内容、无过小控件（旧首页/列表页 2026-11-08 已删） |
+| `runs` | 任务页与子代理 | 抽屉「任务」能打开、进行中行数 ≥ 1、运行详情里的子代理页只读（无输入框） |
+| `settings` | 设置 | 分区齐全、开关热区 ≥30px、开关能切且切回、抽屉用量入口有真值、无过小控件 |
+| `overlay` | 浮层叠加 | toast 不压输入栏/排队条、层级变量、sheet 关闭无残留、长按菜单/会话动作面板命中与 Esc |
+| `coherence` | 帧序/切换 | 进会话、切会话、新建会话的渲染一致性与无重复帧 |
 
 ## 4. 怎么读结果
 
@@ -64,7 +66,7 @@
 {
   id: 'entry.xxx',        // 分组.行为
   group: 'entry',
-  surface: 'chat',        // 'chat' | 'roster' | 'sessions'
+  surface: 'chat',        // 'chat'。'roster'/'sessions' 是旧首页/列表页路径（现在也落到最近会话）；抽屉用 harness 的 openDrawer()
   title: '一句话说明这条在防什么',
   async run(ctx, { page }) {
     const m = await chatMetrics(page)     // 或用 page.evaluate 自己量
@@ -111,26 +113,27 @@ tools/mobile-verify/
 
 ## 9. 当前未收敛的问题（失败用例 = 待办，别静默放宽）
 
-**当前没有已知未收敛项**（2026-10-29 全部 41 条通过，连续多轮稳定）。
+**当前没有已知未收敛项**（2026-12-15 全量 67 条：65 通过 / 2 数据条件跳过 / 0 失败，`PALM_SESSION=session-7a739939-…` 固定到长会话）。2 条跳过都是 fixture 数据条件（上下文环、子代理只读），不是产品缺陷。
+
+> 2026-12-15 提示：不指定 PALM_SESSION 时自动挑会话会换到新会话（正文短、可翻页内容少），`scroll.load-older-appends` / 搜索类用例可能误红或跳过——要全绿请把 PALM_SESSION 指到上面那条长会话。
 
 另外，SDK 适配有独立门禁：`docker-adapt-check.sh` 会在容器里按目标 DSH 版本重装 SDK 再跑
-`tsc` + `vitest`。当前实测矩阵（全部 0 错误 / 2109 通过）：
+`tsc` + `vitest`，两步任一失败即退出非零（2026-12-15 修了只 echo 不 exit 的假绿）。
+当前实测矩阵（2026-12-15，`node packages/dsh-palm/scripts/adapt-matrix.mjs`）：
 
 | DSH 版本 | 编译 | 单测 | 结论 |
 |---|---|---|---|
-| 0.2.2-alpha.2（最高发布） | 0 | 2109 | 推荐 |
-| 0.2.1-rc.1 / rc.2 / rc.3 / rc.4 | 0 | 2109 | 推荐（rc.2 = 当前宿主，真机 41/41） |
-| 0.2.1-alpha.1 ~ alpha.5 | 0 | 2109 | 可用 |
-| 0.2.0-rc.1 / rc.2 | 0 | 2109 | 可用 |
-| 0.1.7-rc.2 / 0.1.5-rc.2 | 0 | 2109 | 能跑，但两处退化（见下） |
-| 0.1.3 及更早 | 未测 | — | 不支持 |
+| 0.3.0-rc.2（最高发布，2.1.0 目标） | 0 错 | 4318 通过 / 10 跳过 | 推荐 |
+| 0.2.2-alpha.2 | 0 错 | 4318 / 10 | 推荐（2.1.0 窗口边界） |
+| 0.2.1-rc.4 | 0 错 | 4318 / 10 | 可用 |
+| 0.2.1-rc.2 | 0 错 | 4318 / 10 | 可用（peer 下界） |
+| 0.1.5-rc.2 | 0 错 | 4318 / 10 | 能跑，但两处退化（见下） |
 
 0.1.x 上的两处退化：①宿主没有 `SettingsForms.configure`，注册不了宿主侧设置表单
 （手机端自绘设置不受影响）；②0.1.x 的 control 流本来会发 queue/jobs 帧，插件已不再消费，
-后台任务完成推送降级为轮询。`peerDependencies` 因此声明为 `>=0.2.1-rc.2 <0.3.0-0`。
+后台任务完成推送降级为轮询。`peerDependencies` 因此声明为 `>=0.2.1-rc.2 <0.4.0-0`（2.1.0 放宽了上界，`dsh.engines.dsh` 同步）。
 
-宿主每次发版先跑 `docker-adapt-matrix.sh`（边界版本一次跑完）。
-
+宿主每次发版先跑 `node packages/dsh-palm/scripts/adapt-matrix.mjs`（默认矩阵已含 0.3.0-rc.2）。
 一条历史用例的修法值得记住（`scroll.load-older-keeps-anchor`）：①`up` 判据在覆盖
 `scrollTopRef` 之后才比较，永远为 false；②触摸监听挂在容器上，加载态时容器还不存在 → 挂不上。
 现在先取旧位置再判方向、监听改挂 `window` 并用 `closest('.chat-scroll')` 过滤、翻页锚点

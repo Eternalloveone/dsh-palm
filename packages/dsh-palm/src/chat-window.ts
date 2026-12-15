@@ -114,6 +114,11 @@ export interface ChatPage {
    *  an "open" boundary whose newest event is old is a finished turn whose end
    *  frame never arrived. Absent on pages whose events carry no time. */
   lastEventAt?: number
+  /** Host wall-clock time (epoch ms) at the moment this response is built.
+   *  Lets the phone calibrate its host clock without waiting for a live frame
+   *  (event timestamps are write times and carry network delay; this one is
+   *  compensated on the client with the measured RTT). */
+  serverNow?: number
   /** 这一轮到底还开着吗：true=最后一条边界是 turn/start，false=turn/end。
    *
    *  必须与 turnStartAt 分开说。turnStartAt 缺席有两种完全不同的意思——"收工了"
@@ -627,4 +632,3 @@ function pageOf(window: Window, maxRows: number): ChatPage {
     ...(window.lastEventAt === undefined ? {} : { lastEventAt: window.lastEventAt }),
   }
 }
-

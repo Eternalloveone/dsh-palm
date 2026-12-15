@@ -32,7 +32,6 @@ function viewOf(over: Partial<ChatRowsView> = {}): ChatRowsView {
     liveClockTick: 0,
     settledOf: () => true,
     isRowRunning: () => false,
-    timeFlags: [],
     running: false,
     activeTurn: undefined,
     newestCardTurn: undefined,

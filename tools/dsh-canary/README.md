@@ -38,6 +38,20 @@ node tools\dsh-canary\probe-api.mjs       # 5 个手机端接口
 node tools\dsh-canary\probe-session.mjs   # 建会话 + 读聊天/回合/收件箱
 ```
 
+## 2026-12-15 实测（DSH 0.3.0-rc.2 + dsh-palm 2.1.0）
+
+| 检查 | 结果 |
+|---|---|
+| 宿主启动 | ✅ 独立 HOME + 3099，约 4 秒 READY |
+| 插件加载 | ✅ `[dsh-palm] device store: 1 device(s)`、依赖自检全 ok |
+| `mobile.preferences` / `runningSessions` / `finishedRuns` / `workspace.list` / `session.list` | ✅ 5/5 |
+| 新建会话后 `readChat` / `turnOutline` / `turnState` / `inbox` / `pending` | ✅ 5/5 |
+| `mobile.sessionState` | ⚠️ 空会话返回 `unavailable`（与版本无关，原因同上） |
+| 日志里的 settings / mux 报错 | 无 |
+
+`start.ps1` 的 profile 依赖已按 2.1.0 目标固定到 `0.3.0-rc.2`；换目标版本时同步改
+`start.ps1` 里的 `@deepseek-ai/dsh-settings` 与 `D:\dsh-canary` 里装的 `@deepseek-ai/dsh`。
+
 ## 2026-10-29 实测（DSH 0.2.2-alpha.2 + dsh-palm 1.7.0）
 
 | 检查 | 结果 |

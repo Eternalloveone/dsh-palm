@@ -47,9 +47,20 @@ export function useDrawerWindow(keepIndex: number): DrawerWindow {
   // 依赖 `limit` 是有意的：变大后哨兵被推到更下面，要重新观察才会在"下一次滚到底"再触发。
   useEffect(() => {
     if (sentinel === null) return
-    // jsdom / 老内核没有 IntersectionObserver：退化成"只画首屏 + 当前会话"，不报错。
-    if (typeof IntersectionObserver === 'undefined') return
     const root = listRef.current
+    // jsdom / 老内核没有 IntersectionObserver：用 scroll 兜底 —— 滚动时节流地追加一页
+    // （不读几何：布局读取是受契约限额的）。以前直接 return → 只能看前 20 行 + 当前会话。
+    if (typeof IntersectionObserver === 'undefined') {
+      let lastGrow = 0
+      const onScrollFallback = (): void => {
+        const now = Date.now()
+        if (now - lastGrow < 300) return
+        lastGrow = now
+        setLimit(current => current + DRAWER_NEXT_PAGE)
+      }
+      root?.addEventListener('scroll', onScrollFallback, { passive: true })
+      return () => { root?.removeEventListener('scroll', onScrollFallback) }
+    }
     let pending = false
     let timer: ReturnType<typeof setTimeout> | undefined
     const grow = (): void => {

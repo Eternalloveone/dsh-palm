@@ -216,6 +216,28 @@ tail -20 C:/Users/你/.dsh/frp/frpc.log
 
 ---
 
+## 0.3.0 宿主的 Host / Origin 围栏（页面 403 / Android PWA 冷启动 forbidden 看这里）
+
+DSH 0.3.0 起宿主在 `/m/` 也查 Host / Origin / `Sec-Fetch-Site`（`dsh-client-connection` 的 `isTrustedApiRequest`），表现是手机端出 `forbidden` 而浏览器标签页/桌面正常。两条实测过的坑：
+
+- **Host 必须与页面 Origin 是同 authority（含端口）**。同一台机器有多个入口时（如 `https://主机:7001/m/` 与 `https://主机/m/`），每个 nginx server 块的 `/m/` 都要把 `proxy_set_header Host` 钉成**这个入口自己的 host[:port]**。钉错时的症状：页面壳能拿到，但 `mobile.js`（module script，CORS 模式会带 Origin）和接口 403，PWA 显示 `forbidden`。
+- **Android「安装到主屏幕」的 PWA 冷启动**：第一次顶层导航会被 Chrome 标成 `Sec-Fetch-Site: cross-site`（DSH 上游讨论 #5362），0.3.0 宿主对 cross-site 一律 403（即使路由是 `auth: anonymous`）。普通浏览器标签导航是 `same-origin`/`none`，所以网页端正常。反向代理只对这一种形态归一化，其它请求原样交给宿主：
+
+```nginx
+# http {} 里
+map "$request_method:$http_sec_fetch_site:$http_sec_fetch_mode:$uri" $palm_sec_fetch_site {
+    default $http_sec_fetch_site;
+    "~^GET:cross-site:navigate:/m(/|$)" "same-origin";
+}
+# 含 /m/ 的 location（7001 常见是 location /；443 是 location ^~ /m/）加一行：
+proxy_set_header Sec-Fetch-Site $palm_sec_fetch_site;
+```
+
+最小放行面：跨站 POST、`mode=cors` 的 GET 以及 `/api/` 等其它路径都保持原值，Host/Origin 校验不变。
+
+palm 自己的配对围栏（`/api/pair/*`）按 `publicBaseUrl` 的 authority 认入口——想让某个入口（如 443）也能配对，把它设成面板里的「公网地址」即可。
+
+
 ## 常见问题
 
 **Q：`https://服务器IP:7008` 为什么打不开？**

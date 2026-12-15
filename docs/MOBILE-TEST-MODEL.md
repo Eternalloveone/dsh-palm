@@ -1,5 +1,8 @@
 # 手机端测试模型：旅程 × 不变式
 
+> **DEPRECATED（2026-12-15）**：这套「旅程 × 不变式」场景（`tools/mobile-scenarios/`，含 model / scenarios / manual 三层）是按 11-08 之前的五屏架构写的；旧入口已删除，带 PALM_PAIR 实跑会红（首页/会话列表 0 行、22 条判据）。已从 `pnpm verify --profile release` 退役并停止维护；当前真机验收用 `tools/mobile-verify`（67 条）。本文留作方法学记录。
+
+
 > 这份文档回答一个问题：**"测试集漏了什么"能不能算出来**，而不是靠回忆。
 >
 > 相关代码：`tools/mobile-scenarios/model.mjs`（模型与登记表）、`coverage.mjs`（算覆盖）、`scenarios/*.mjs`（场景）。

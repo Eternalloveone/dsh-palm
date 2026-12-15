@@ -1342,6 +1342,7 @@ describe('mobile.readChat folded chat (v3)', () => {
       expect(envelope.result.value).toEqual({
         ...page,
         rows: [{ ...page.rows[0]!, searchText: '你好' }],
+        serverNow: expect.any(Number),
       })
       expect(windows.tail).toHaveBeenCalledWith('s-1', 25)
       expect(windows.before).not.toHaveBeenCalled()

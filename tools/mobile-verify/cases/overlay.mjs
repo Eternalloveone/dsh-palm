@@ -13,7 +13,7 @@
  * 只读约定：这里只点「更多 → 复制会话 ID」这种无副作用动作，不发消息、不改设置。
  */
 
-import { dragContent } from '../lib/harness.mjs'
+import { dragContent, longPressDrawerRow, openDrawer, toastViaCopy } from '../lib/harness.mjs'
 
 /** 两个矩形是否相交。 */
 function intersects(a, b) {
@@ -32,32 +32,8 @@ async function rectOf(page, selector) {
   }, selector)
 }
 
-/**
- * 通过「更多 → 复制会话 ID」制造一条 toast（只读：不写任何状态）。
- * @returns toast 的矩形与文本；没弹出来返回 null。
- */
-async function toastViaMoreMenu(page) {
-  await page.locator('[aria-label="更多"]').first().click()
-  await page.waitForTimeout(400)
-  const copy = page.getByRole('menuitem', { name: /复制会话 ID/ })
-  if ((await copy.count()) === 0) return null
-  await copy.first().click()
-  await page.waitForTimeout(250)
-  return await page.evaluate(() => {
-    const element = document.querySelector('.toast')
-    if (element === null) return null
-    const rect = element.getBoundingClientRect()
-    return {
-      left: rect.left,
-      top: rect.top,
-      right: rect.right,
-      bottom: rect.bottom,
-      width: rect.width,
-      height: rect.height,
-      text: (element.textContent ?? '').slice(0, 40),
-    }
-  })
-}
+/** 制造一条只读 toast：长按消息 → 「复制」（旧「更多 → 复制会话 ID」入口随 2026-11-08 重构删除）。 */
+const toastViaMoreMenu = (page) => toastViaCopy(page)
 
 export default [
   {
@@ -83,7 +59,7 @@ export default [
 
       // ToastHost 只在有 toast 时挂载；先造一条再断言宿主真的用层级表。
       const toast = await toastViaMoreMenu(page)
-      ctx.assert(toast !== null, '点「复制会话 ID」后没有出现 toast')
+      ctx.assert(toast !== null, '点「复制」后没有出现 toast')
       const hostZ = await page.evaluate(() => {
         const toastEl = document.querySelector('.toast')
         const host = toastEl?.parentElement ?? null
@@ -103,7 +79,7 @@ export default [
       const composer = await rectOf(page, '.chat-composer')
       ctx.assert(composer !== null, '找不到输入栏')
       const toast = await toastViaMoreMenu(page)
-      ctx.assert(toast !== null, '点「复制会话 ID」后没有出现 toast')
+      ctx.assert(toast !== null, '点「复制」后没有出现 toast')
       ctx.assert(!intersects(toast, composer), `toast 与输入栏相交（toast.bottom=${toast.bottom.toFixed(0)} composer.top=${composer.top.toFixed(0)}）`)
       const viewport = await page.evaluate(() => ({ height: window.innerHeight, width: window.innerWidth }))
       ctx.assert(toast.left >= 0 && toast.right <= viewport.width + 0.5, 'toast 横向超出视口')
@@ -121,7 +97,7 @@ export default [
       const dock = await rectOf(page, '[data-queue-dock]')
       if (dock === null) return '当前会话没有排队条（该组合这次不构成）'
       const toast = await toastViaMoreMenu(page)
-      ctx.assert(toast !== null, '点「复制会话 ID」后没有出现 toast')
+      ctx.assert(toast !== null, '点「复制」后没有出现 toast')
       ctx.assert(!intersects(toast, dock), `toast 与排队条相交（toast.bottom=${toast.bottom.toFixed(0)} dock.top=${dock.top.toFixed(0)}）`)
       return `toast.bottom=${toast.bottom.toFixed(0)} dock.top=${dock.top.toFixed(0)}`
     },
@@ -235,7 +211,7 @@ export default [
     id: 'overlay.back-button-hit-testable',
     group: 'overlay',
     surface: 'chat',
-    title: '关掉浮层后返回键可点（浮层没有在 DOM 里留隐形遮罩）',
+    title: '关掉浮层后会话抽屉按钮可点（浮层没有在 DOM 里留隐形遮罩）',
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
       await page.locator('[aria-label="更多"]').first().click()
@@ -246,7 +222,7 @@ export default [
       })
       await page.waitForTimeout(350)
       const hit = await page.evaluate(() => {
-        const back = document.querySelector('[aria-label="返回"]')
+        const back = document.querySelector('[aria-label="会话抽屉"]')
         if (back === null) return { found: false }
         const rect = back.getBoundingClientRect()
         const at = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
@@ -256,8 +232,8 @@ export default [
           tag: at?.className ?? '',
         }
       })
-      ctx.assert(hit.found === true, '找不到返回键')
-      ctx.assert(hit.inside === true, `返回键被压住：${hit.tag}`)
+      ctx.assert(hit.found === true, '找不到会话抽屉按钮')
+      ctx.assert(hit.inside === true, `会话抽屉按钮被压住：${hit.tag}`)
       return 'back hit-test ok'
     },
   },
@@ -300,18 +276,23 @@ export default [
     id: 'overlay.dialog-buttons-reachable',
     group: 'overlay',
     surface: 'chat',
-    title: '对话框按钮可点、Esc 关闭后无残留遮罩',
+    title: '会话动作对话框按钮可点、Esc 关闭后无残留遮罩',
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
-      await page.locator('[aria-label="更多"]').first().click()
-      await page.waitForTimeout(300)
-      await page.getByRole('menuitem', { name: /重命名会话/ }).first().click()
-      await page.waitForTimeout(350)
+      await openDrawer(page)
+      const pressed = await longPressDrawerRow(page)
+      ctx.assert(pressed === true, '抽屉里没有可长按的会话行')
+      // 动作面板里的三行按文案定位（置顶 / 重命名 / 删除）——它们没有独立的 aria-label；
+      // 点了「重命名」后同一块面板切到重命名表单（role=dialog、aria-label=重命名会话）。
+      const rename = page.locator('.palm-actions-item', { hasText: '重命名' }).first()
+      ctx.assert((await rename.count()) > 0, '长按会话行后没有出现「重命名」')
+      await rename.click()
+      await page.waitForTimeout(600)
       const opened = await page.evaluate(() => document.querySelectorAll('[role="dialog"]').length)
       ctx.assert(opened >= 1, '重命名对话框没有出现')
 
       const hit = await page.evaluate(() => {
-        const dialog = document.querySelector('[role="dialog"]')
+        const dialog = document.querySelector('[role="dialog"][aria-label="重命名会话"]')
         if (dialog === null) return { found: false }
         const confirm = [...dialog.querySelectorAll('button')]
           .find(button => /保存|确定|确认/.test(button.textContent ?? ''))
@@ -328,13 +309,14 @@ export default [
       ctx.assert(hit.inside === true, `保存按钮被压住：${hit.tag}`)
 
       await page.keyboard.press('Escape')
-      await page.waitForTimeout(350)
+      await page.waitForTimeout(700)
       const residue = await page.evaluate(() => ({
-        dialog: document.querySelectorAll('[role="dialog"]').length,
-        backdrop: document.querySelectorAll('.dialog-backdrop').length,
+        // 抽屉还开着：Esc 只关最上面那层（会话动作面板），抽屉（也是个 Overlay/role=dialog）留着是正确行为。
+        rename: document.querySelectorAll('[role="dialog"][aria-label="重命名会话"]').length,
+        actionScrim: document.querySelectorAll('.palm-actions-scrim').length,
       }))
-      ctx.assert(residue.dialog === 0, `Esc 关闭后仍残留 ${residue.dialog} 个 dialog`)
-      ctx.assert(residue.backdrop === 0, `Esc 关闭后仍残留 ${residue.backdrop} 个 dialog-backdrop`)
+      ctx.assert(residue.rename === 0, `Esc 关闭后仍残留 ${residue.rename} 个重命名面板`)
+      ctx.assert(residue.actionScrim === 0, `Esc 关闭后仍残留 ${residue.actionScrim} 个动作面板遮罩`)
       return 'dialog hit-test + Esc residue ok'
     },
   },

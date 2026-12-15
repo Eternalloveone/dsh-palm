@@ -9,6 +9,13 @@ WORK=/w
 copy_sources "$WORK"
 cd "$WORK"
 
+# 单测里有一批读仓库根（README 同步、tools/budget.json、architecture 守卫的
+# dep-cycles 脚本）。容器里只拷了 package 目录；这里补齐根布局，避免与 SDK 无关的假红。
+mkdir -p /tools /packages
+cp /repo/tools/budget.json /repo/tools/dep-cycles.mjs /tools/
+cp /repo/README.md /README.md
+ln -sfn /w /packages/dsh-palm
+
 echo "=== 目标：${TARGET:-(每包最高发布版)} ==="
 TARGET="$TARGET" node -e '
 const fs = require("fs");
@@ -70,3 +77,6 @@ tail -12 /tmp/adapt-vitest.plain.log
 echo "=== 结论 ==="
 [ $TSC_EXIT -eq 0 ] && echo "TYPECHECK_PASS" || echo "TYPECHECK_FAIL"
 [ $VITEST_EXIT -eq 0 ] && echo "TESTS_PASS" || echo "TESTS_FAIL"
+# 退出码才是 adapt-matrix 判通过的唯一依据：只 echo 不 exit，会让「测试挂了」
+# 也报「全部通过」（2026-12-15 预检发现的假绿门禁）。
+if [ $TSC_EXIT -ne 0 ] || [ $VITEST_EXIT -ne 0 ]; then exit 1; fi

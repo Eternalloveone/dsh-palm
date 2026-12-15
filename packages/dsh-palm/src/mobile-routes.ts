@@ -31,9 +31,9 @@ const MOBILE_CSS_URL = '/m/assets/app.css'
  *
  * 名单必须与 `platform/skin.ts` 的 `MobileSkin` 一致——`skin.test.ts` 有断言守着。
  */
-const MOBILE_SKIN_IDS = ['graphite', 'paper', 'nocturne', 'newsprint', 'endfield', 'claude', 'matrix', 'xp', 'deep-current', 'mint', 'pink-sakura', 'summer-liquid-glass', 'furina', 'minecraft', 'trading', 'cyber-night', 'wallpaper-exclusive', 'dragon-heir', 'whale-song', 'harbor', 'war-thunder', 'maid-atelier', 'whale-mom', 'blue-fantasy']
+const MOBILE_SKIN_IDS = ['graphite', 'paper', 'nocturne', 'newsprint', 'endfield', 'claude', 'matrix', 'xp', 'deep-current', 'mint', 'pink-sakura', 'summer-liquid-glass', 'furina', 'minecraft', 'trading', 'cyber-night', 'wallpaper-exclusive', 'dragon-heir', 'whale-song', 'harbor', 'war-thunder', 'maid-atelier', 'whale-mom', 'blue-fantasy', 'gruvbox-dark', 'nord', 'dracula', 'everforest', 'solarized-light', 'rose-pine-dawn']
 /** 浅色底的那几套（极性 = light）；其余是 dark。 */
-const MOBILE_LIGHT_SKIN_IDS = ['paper', 'newsprint', 'endfield', 'claude', 'xp', 'deep-current', 'mint', 'pink-sakura', 'summer-liquid-glass', 'furina', 'trading', 'wallpaper-exclusive', 'dragon-heir', 'maid-atelier', 'whale-mom']
+const MOBILE_LIGHT_SKIN_IDS = ['paper', 'newsprint', 'endfield', 'claude', 'xp', 'deep-current', 'mint', 'pink-sakura', 'summer-liquid-glass', 'furina', 'trading', 'wallpaper-exclusive', 'dragon-heir', 'maid-atelier', 'whale-mom', 'solarized-light', 'rose-pine-dawn']
 const MOBILE_BOOT_SKIN_URL = '/m/boot-skin.js'
 const MOBILE_BOOT_SKIN_KEY = 'dsh.palm.skin'
 
@@ -65,6 +65,12 @@ function bootSkinScript(): string {
     'maid-atelier': '#fdf3f5',
     'whale-mom': '#eef6fb',
     'blue-fantasy': '#0d1b3d',
+    'gruvbox-dark': '#282828',
+    'nord': '#2e3440',
+    'dracula': '#282a36',
+    'everforest': '#2d353b',
+    'solarized-light': '#fdf6e3',
+    'rose-pine-dawn': '#faf4ed',
   }
   return [
     '(function(){try{',
@@ -135,7 +141,7 @@ function pageHtml(bundleUrl: string, cssUrl?: string): string {
     '<title>远程访问</title>',
     '</head>',
     '<body>',
-    '<div id="root"></div>',
+    '<div id="root"><main class="mobile mobile-empty" role="status"><span class="boot-dot" aria-hidden="true"></span><p class="mobile-muted">正在打开会话...</p></main></div>',
     '<script type="module" src="' + bundleUrl + '"></script>',
     '</body>',
     '</html>',

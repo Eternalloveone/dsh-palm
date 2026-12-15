@@ -353,7 +353,20 @@ function controlFrameToMux(frame: SessionControlFrame, permissionOptions: Permis
     return out
   }
   if (frame.type === 'projection') {
-    return [{ type: 'session/projection', sessionId: frame.sessionId as string, key: frame.key, value: decorateProjectionValue(frame.key, frame.value, permissionOptions()), seq: frame.seq }]
+    // 0.2.x：一帧只带一个 `key`/`value`。0.3.0：一帧带 `changes[]`（一次可能发布多个键，
+    // 且值字段从 `value` 改名 `val`）。两种都摊成手机侧认的"一帧一键"，下游 fold 不用改。
+    const modern = frame as unknown as { changes?: readonly { key: string; val: unknown }[] }
+    if (Array.isArray(modern.changes)) {
+      return modern.changes.map(change => ({
+        type: 'session/projection' as const,
+        sessionId: frame.sessionId as string,
+        key: change.key,
+        value: decorateProjectionValue(change.key, change.val, permissionOptions()),
+        seq: frame.seq,
+      }))
+    }
+    const legacy = frame as unknown as { key: string; value: unknown }
+    return [{ type: 'session/projection', sessionId: frame.sessionId as string, key: legacy.key, value: decorateProjectionValue(legacy.key, legacy.value, permissionOptions()), seq: frame.seq }]
   }
   return []
 }

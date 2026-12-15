@@ -19,12 +19,13 @@ export interface HostClockHandle {
    * `Date.now() + 偏移 − 锚点` —— 两次读墙钟之间手机校时就会把误差带回来。
    * 现在直接把宿主时间交给渲染层做减法（W3-5）。
    *
-   * **没校准过时退回本机墙钟**：那时锚点也只可能来自本机推算，退回墙钟至少能给出
-   * 一个读数（老行为）；一旦收到第一帧宿主时间，之后读数完全由单调时钟推进，
-   * 墙钟再怎么跳都不再参与。
+   * **没校准过时返回 undefined（不猜）**：锚点是宿主时间域，拿手机墙钟来减就是
+   * 把「手机−宿主」的校时差直接叠到读数上（真机“有时偏几秒”的根因）。调用方在
+   * undefined 时不显示秒表数字，等页面响应里的 serverNow 校准（+RTT/2）或帧到来。
+   * 读数完全由单调时钟推进，手机墙钟怎么跳都不参与。
    */
-  hostNow: () => number
-  /** 换会话：丢掉基准，等新会话的帧重新校准。 */
+  hostNow: () => number | undefined
+  /** 丢掉基准（测试/重置用）；正常换会话**不**调用——宿主时钟是设备级的。 */
   reset: () => void
 }
 
@@ -37,7 +38,7 @@ export function useHostClock(): HostClockHandle {
     }
     return {
       sync: (hostMs: number) => { clock().sync(hostMs) },
-      hostNow: () => clock().now() ?? Date.now(),
+      hostNow: () => clock().now(),
       reset: () => { ref.current = undefined },
     }
   }, [])

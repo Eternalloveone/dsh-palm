@@ -23,6 +23,11 @@ describe('estimateMessageHeight：用户行', () => {
     expect(estimateMessageHeight(user('要'))).toBe(50)
   })
 
+  it('不可见的注入 user 行不占高度（不替空气泡留空）', () => {
+    expect(estimateMessageHeight(user('Time sampled ...', { sourceKind: 'time-context' }))).toBe(0)
+    expect(estimateMessageHeight(user('要', { sourceKind: 'user' }))).toBe(50)
+  })
+
   it('超过折叠阈值的长消息按预览行数估，不再按全文', () => {
     const long = 'x'.repeat(8_549)
     const height = estimateMessageHeight(user(long))

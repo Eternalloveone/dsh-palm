@@ -443,9 +443,9 @@ export function blockToHtml(block: MarkdownBlock): string {
     case 'list':
       return (block.ordered ? '<ol>' : '<ul>') + block.items.map(item => '<li>' + item + '</li>').join('') + (block.ordered ? '</ol>' : '</ul>')
     case 'table': {
-      const head = '<thead><tr>' + block.head.map(cell => '<th>' + cell + '</th>').join('') + '</tr></thead>'
+      const head = '<thead><tr>' + block.head.map(cell => '<th><span class="chat-md-cell">' + cell + '</span></th>').join('') + '</tr></thead>'
       const body = block.rows.length > 0
-        ? '<tbody>' + block.rows.map(row => '<tr>' + row.map(cell => '<td>' + cell + '</td>').join('') + '</tr>').join('') + '</tbody>'
+        ? '<tbody>' + block.rows.map(row => '<tr>' + row.map(cell => '<td><span class="chat-md-cell">' + cell + '</span></td>').join('') + '</tr>').join('') + '</tbody>'
         : ''
       return '<table>' + head + body + '</table>'
     }

@@ -130,7 +130,7 @@ export const MessageRow = memo(function MessageRow({ message, rowKey, sessionId,
   /** 宿主时间（毫秒，10 秒桶）：只用来算「几分钟前 / 快照是否新鲜」。 */
   hostNowMs?: number
   /** 宿主时间取数函数（引用恒定；传数值会让每行 memo 失效）。 */
-  hostNow?: () => number
+  hostNow?: () => number | undefined
   /**
    * 失败回合的「重试」（交付卡上的按钮，2026-11-10 接入）。
    *
@@ -277,4 +277,4 @@ export const MessageRow = memo(function MessageRow({ message, rowKey, sessionId,
     </div>
   )
 })
-
+

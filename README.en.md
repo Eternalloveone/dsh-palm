@@ -22,7 +22,7 @@ Then open the phone icon in the sidebar, and either scan the QR code or type the
 | Approve | Tool approvals and questions arrive in real time; answers bind to the requesting device |
 | Manage sessions | Long-press to pin / rename / delete; search jumps to the matched message |
 | Get notified | WeChat (WxPusher / ServerChan), iOS (Bark), Telegram, or Web Push |
-| Change the look | 19 skins, plus your own photo as wallpaper |
+| Change the look | 30 skins, plus your own photo as wallpaper |
 
 Full list: [capabilities](docs/capabilities.md).
 

@@ -1,53 +1,64 @@
 /**
- * 运行中页与子代理（runs 组）：卡片、真值对账、只读子会话。
+ * 任务页与子代理（runs 组）。
+ *
+ * 2026-11-08 架构收敛后旧的「运行中页」已删除：任务总览现在是抽屉底部「任务」入口
+ * 打开的 TasksView（进行中 / 刚完成），子代理详情在聊天页顶栏的运行徽标（`.chat-run-badge`）
+ * 打开的运行详情面板里，点子代理行进入只读的 SubagentView。
  */
+import { openTasks } from '../lib/harness.mjs'
+
 export default [
   {
     id: 'runs.page-opens',
     group: 'runs',
-    surface: 'roster',
-    title: '运行中页能打开并显示标题',
+    surface: 'chat',
+    title: '任务页能打开并显示标题',
     async run(ctx, { page }) {
-      await page.waitForTimeout(2_000)
-      const entry = page.locator('[aria-label*="运行"]').first()
-      ctx.assert((await entry.count()) > 0, '首页没有「运行中」入口')
-      await entry.click()
-      await page.waitForTimeout(2_800)
-      const text = await page.evaluate(() => (document.body.innerText ?? '').replace(/\s+/g, ' ').slice(0, 60))
-      ctx.assert(text.includes('运行中'), `页面标题不对：${text}`)
-      return text.slice(0, 30)
+      await ctx.waitForChatRows(page)
+      await openTasks(page)
+      await page.waitForTimeout(1200)
+      const state = await page.evaluate(() => ({
+        title: (document.querySelector('h1.mobile-title')?.textContent ?? '').replace(/\s+/g, ' ').trim(),
+        text: (document.body.innerText ?? '').replace(/\s+/g, ' ').slice(0, 60),
+      }))
+      ctx.assert(state.title.includes('任务'), `页面标题不对：${state.title || state.text}`)
+      return state.title
     },
   },
   {
     id: 'runs.count-matches-host',
     group: 'runs',
-    surface: 'roster',
-    title: '运行卡数量与宿主「在跑的会话」一致',
-    async run(ctx, { page, rpc }) {
-      await page.waitForTimeout(2_000)
-      await page.locator('[aria-label*="运行"]').first().click()
-      await page.waitForTimeout(3_000)
-      const cards = await page.evaluate(() => document.querySelectorAll('.runov-sess').length)
+    surface: 'chat',
+    title: '任务页「进行中」的行数与宿主在跑的会话一致',
+    async run(ctx, { page }) {
+      await ctx.waitForChatRows(page)
+      await openTasks(page)
+      await page.waitForTimeout(2000)
+      const cards = await page.evaluate(() =>
+        document.querySelectorAll('section[aria-label="进行中"] .tasks-row').length,
+      )
       const running = ctx.fixtures.running.length
-      // 宿主统计的「在跑会话」包含子代理会话，而运行中页只列**顶层聊天**，
-      // 所以口径是「至少 1 张卡」，不能直接等号比较（那会误报）。
-      ctx.atLeast(cards, Math.min(1, running), `运行卡数量（屏幕上 ${cards}，宿主在跑 ${running}）`)
+      // 宿主统计的「在跑会话」包含子代理会话，而任务页只列顶层聊天，
+      // 所以口径是「至少 1 行」，不能直接等号比较（那会误报）。
+      ctx.atLeast(cards, Math.min(1, running), `任务行数量（屏幕上 ${cards}，宿主在跑 ${running}）`)
       return `屏幕 ${cards} / 宿主 ${running}`
     },
   },
   {
     id: 'runs.subchat-readonly',
     group: 'runs',
-    surface: 'roster',
+    surface: 'chat',
     title: '子代理只读页可打开且没有输入框',
     async run(ctx, { page }) {
-      await page.waitForTimeout(2_000)
-      await page.locator('[aria-label*="运行"]').first().click()
-      await page.waitForTimeout(3_000)
-      const row = page.locator('.runov-sub, [aria-label*="子代理"]').first()
-      if ((await row.count()) === 0) ctx.skip('当前没有可点的子代理行')
+      await ctx.waitForChatRows(page)
+      const badge = page.locator('.chat-run-badge').first()
+      if ((await badge.count()) === 0) ctx.skip('当前会话没有运行徽标（没有子代理/任务）')
+      await badge.click()
+      await page.waitForTimeout(1200)
+      const row = page.locator('.chat-subagent-row-open').first()
+      if ((await row.count()) === 0) ctx.skip('当前会话没有可点的子代理行')
       await row.click()
-      await page.waitForTimeout(2_500)
+      await page.waitForTimeout(1500)
       const state = await page.evaluate(() => ({
         text: (document.body.innerText ?? '').replace(/\s+/g, ' ').slice(0, 40),
         inputs: document.querySelectorAll('textarea, input[placeholder*="说什么"]').length,

@@ -31,7 +31,7 @@ pnpm typecheck
 pnpm test
 pnpm build
 
-# ② 手机端验收（41 条，真宿主 + 真浏览器）
+# ② 手机端验收（67 条，真宿主 + 真浏览器）
 pnpm verify:mobile
 
 # ③ SDK 适配矩阵（容器里逐版本重装 SDK 再编译+单测）

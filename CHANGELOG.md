@@ -6,6 +6,42 @@ All notable changes to this project are documented here. The format is based on 
 
 暂无。
 
+## [2.1.0] - 2026-12-15
+
+### Added
+
+- **6 套移植皮肤：Gruvbox · 暗 / Nord / Dracula / Solarized · 亮 / 玫瑰松 · 黎明 / 永恒森林**（共 30 套）。全部来自开源主题包 `math-lrz/dsh-theme-pack`（MIT，每套 80 个 `--dsw-alias-*` 令牌），用仓库自带移植器 `scripts/port-skin.mjs` 翻译成手机端 `--palm-*` 色板：抽取 8/8 核心角色，三级文字对底色按 WCAG AA 实测 4.54–13.36:1；`skin.ts` / `skin-catalog.ts` / 首帧脚本名单 / 商店预览 / 两份测试矩阵同步登记。移植器新增 `--keep-accent`：保住主题标志色（Gruvbox 橙、Nord 霜蓝、Dracula 紫、Solarized 蓝…），不再为「强调色在同色淡底上当正文」把它提亮成淡彩。
+- **支持 dsh 0.3.0（含 0.3.0-rc.2）**：`dsh.engines.dsh` 与 `dsh-client-ui-slots` / `dsh-settings` 两个 peer 上界由 `<0.3.0-0` 放宽到 `<0.4.0-0`，0.2.x 与 0.3.x 同时可加载。
+
+### Changed
+
+- **模型目录改用宿主新服务**：0.3.0 把 `ModelCatalog` 类型搬到 `dsh-api-settings-controller/types`，读取入口从 `sessionController.modelCatalog()` 拆到新的 `modelController.catalog()`。适配层改成运行时双路：有 `modelController` 就用它，没有则退回 0.2 的 `session.modelCatalog()`；类型使用适配层内部的结构声明，不绑定任一宿主包。
+- **projection 帧兼容两种形状**：0.3.0 的 `SessionProjectionUpdate` 从单 `key/value` 改成 `changes[{ key, val }]`（一帧可发布多个键）。mux 把两种形状都摊成手机侧认的「一帧一键」，下游折叠逻辑不变。
+- **移植器新增 `--keep-accent`**：`port-skin.mjs` 默认把强调色压到两步 AA（底色 + 同色 10% 淡底），深色主题的橙/蓝/紫会被提亮成淡彩；这个开关只要求它压在页面底色上可辨（≥3.0），保留主题原色，`on-accent` 仍自动选黑/白过 4.5。
+- **移植器新增 `--source owner/name`**：`--file` 本地移植时用它写来源署名（色板块注释 + 商店卡片都是 `来自 … · MIT`）；不传沿用旧行为，但本机绝对路径会被 `pnpm verify` 的 repo hygiene 拦下。
+- **远程访问手册补 0.3.0 的 Host/Origin 围栏**：多入口时 `proxy_set_header Host` 要钉成各自入口的 authority（含端口）；Android 已安装 PWA 冷启动首次导航会被 Chrome 标成 `Sec-Fetch-Site: cross-site`，0.3.0 宿主一律 403（上游 discussion #5362），手册给出只对 `GET + navigate + cross-site + /m/` 归一化的 nginx 片段。
+- **适配 0.3.0 宿主鉴权**：0.3 给每条 web 路由默认 `auth: required`（要桌面登录 Cookie），手机没有桌面登录会被 401 拦下。palm 的路由注册时标 `auth: anonymous`，信任仍由 palm 自己的配对码 / 设备 Cookie / 回环门禁承担。
+
+
+### Fixed
+
+- **皮肤商店底部按钮够不着**：30 套皮肤把面板撑满，`.sheet-body` 又用 `100vh` 限高（手机浏览器地址栏可见时这是「工具栏收起」的大视口），面板底部落到浏览器工具栏后面，得滚到 30 张卡片末尾才看得见「取消 / 用这一套」。现在两个按钮改成悬浮底栏（`position: sticky`、不透明底 + 顶部分隔线），卡片网格从下面滚过去；`.sheet` 改用 flex 列布局 + `max-height: 100dvh`（保留 `100vh` 兜底），`.sheet-body` 吃掉剩余高度并自己滚动，旧的 `100vh - 110px/96px` 两处硬上限删掉。
+- **聊天里的宽 markdown 表格被压成竖排字**：窄屏下列宽被压到一两个字宽（「真机八层」一字一行）。原因：Chrome 忽略单元格上的 `min-width`，`display:block; overflow-x:auto` 的表格仍把列压进 358px。修法：表格单元格内容套 `span.chat-md-cell`（`inline-block; min-width:4.5em`）撑出列下限，宽表真正横向滚动；列宽回到 84px 起，5 列的表 `scrollWidth 421 > 358` 可横滚。
+- **`verify:mobile` 两条交付卡用例假 SKIP**：补丁前它们找的 `.chat-turn-tail-head`（折叠头）已随 11-13 交付卡重做删除，明明有卡却报「当前会话没有交付卡」。改为测新卡：`.palm-delivery-head` 头部高度、`.palm-delivery-foot .palm-delivery-more`「看全部改动」命中区（24px 视觉 + `::after` 40px），点它进交付详情（`.palm-dd-*`）再返回；两条都真跑并通过。
+- **显示类门禁过期修复**：`tools/mobile-render-audit/run.mjs` 改成当前四屏（聊天 / 会话抽屉 / 设置 / 任务），量到 0 个单元或入口找不到算 FAIL（原来算 PASS/SKIP 的假绿）；`tools/mobile-visual/run.mjs` 的入口改为当前抽屉/设置/外观/产物路径，人工看过五张新界面后 `--update` 重建基线（连跑两次差异 0–0.8% 通过）；`tools/mobile-scenarios/` 的旧五屏用户旅程实测 22 条判据红，已从 `verify --profile release` 退役并在文档里标 DEPRECATED。
+- **search 用例换 fixture 后误红**：候选词写死（会话 / 支付 / 编译 / …），自动挑到的新会话正文里一个都不够 2 次 → 误报「没有 2 处以上高亮的词」；高亮还是分批落的，`typeSearch` 第一次见 >0 就返回会读成 1 处。现在候选词从当前渲染正文动态取（出现 ≥2 次的二字词），并等高亮计数连续两拍不变再判。
+- **用户气泡整体消失（尾页里只有注入的 user 行时）**：`ensureUserRow` 只看 `kind === 'user'` —— time-context / dsh-mnemon / runtime-context / compact-checkpoint / skill-catalog 这些注入行的 kind 也是 user，屏幕不画气泡。实测 40 个会话里 10 个的 16 行尾页「真用户消息 0 条、带注入 user 行」→ 判据误以为页里已有用户行、不再向前补页。现在只认 `sourceKind === 'user'`（或缺失）为真用户行，仍最多补两页；新增 6 条 chat-page.entry-user-row 回归。
+- **注入的 user 行被当成真用户消息（同类）**：导出 `isInvisibleUserRow` 统一判据。`turn-outline` 不再把 time-context / mnemon 文本当成一轮的提问；`reading-projection` / `turn-anchor` 的「最后一条用户消息」不再被注入行顶掉（计时下界）；「重新生成」找上一句话不再抄到注入文本；聊天导出不再混入隐藏行；`chat-page.ensureUserRow` 也改用同一判据。 另修：进会话铺开循环里 `loaded` 的第二处计数又退回了未折叠的 `holder.snapshot().length`（会把 16 条宿主行数成 16 行、提前只补一页）→ 改回 `renderRows(holder.snapshot()).length`。
+- **收掉三处同类低风险（隐藏行仍被计为内容）**：空态 /「加载更早」改按 `hasVisibleChatRows` 判（turn 收尾行、不可见注入 user 行不算内容，空会话不再既无空态又挂按钮）；`normalizeTurnNumbers` 支持透明注入行，不再打断轮号沿用；`estimateMessageHeight` 对注入 user 行返回 0（不给空气泡留高度）。
+- **秒表「有时不准」根治**：计时只认宿主时间域。① 宿主 `readChat` / `sessionState` 响应新增 `serverNow`；② 客户端进入会话就用 `serverNow + RTT/2` 校准，不再等第一帧；③ `hostClock` 不再随换会话 `reset`（设备级）；④ 未校准时 `hostNow()` 返回 `undefined`，不再拿手机墙钟 `Date.now()` 冒充宿主时间（拿不到就不显示数字）。
+- **白盒复核的三处窗口问题**：① `useRowWindow` 换会话复位从 passive effect 挪到渲染期（不再沿用上一场 mounted/实测账本，`t{turn}.{step}` 跨会话撞键也不混）；② 屏外 `content-visibility:auto` 行的 `offsetHeight` 是占位高（真 Chrome 实测 1376px 的行报 300px）→ 不再当“实测”记进账本，只量视口内的行、滚进来由 ResizeObserver 补；③ 尾部追加行时 `mounted` 同步 +delta（`start` 不后退，顶部已挂行不再被卸成占位等 120ms 才回来）；首屏 0→N 与前面补页不触发。新增 3 条回归。
+- **白盒复核第二批**：① 交付卡可见性改用可见行判据（不再被隐藏注入行撑成“有内容”）；② `timeFlags` 改在 ChatRows 里按 dedupe 后的 rows 计算（不再用 messages 下标，杜绝去重后时间串行）；③ `useRowHydrated` 不再在宿主时钟未校准时用手机 `Date.now()` 兜底；④ 抽屉在没有 IntersectionObserver 的内核里不再只画前 20 行（scroll 兜底追加）；⑤ `row-metrics.setRows` 快路径改为逐行比较全部 key；⑥ 删掉 2026-11-18 A/B 的 `?win=0` 开关。
+- **任务页「已完成」标题显示成会话短号**：宿主收工账本在 roster TTL 缓存为空、或被手机端 mutation 清掉时把 `title` 写成 `''`；TasksView 空标题又用 `shortId(sessionId)` 兜底 → 显示成 8 位 hex。现在完成行按 `账本标题 → session.list 的 projections.title（含翻页回查）→ 本地收工标题 → 短号` 兜底；宿主 `titleForSession` 也回退到 `sessionProjectionSnapshots`。
+- **手机端热区与抽屉挤压**：`.chat-meta-ctx`（上下文环 24×16）、`.chat-mic`（语音 30×30）、`.palm-delivery-more`（看全部改动 24 高）补 `::after` 命中区；抽屉会话多时 `.palm-drawer-head/new/search/foot` 加 `flex: none`（之前「新建会话」「搜索」被按比例压到 24px）；首屏 HTML 壳加启动占位（「正在打开会话...」），不再白屏等 bundle。
+- **滚走的读者被补钉回底部（coverage 门禁偶发）**：`ChatView` 的「列表长高后再补底」effect 只看 `showJumpToLatest` 状态；滚动事件驱动的 setState 还没提交时新消息先到，会读到旧的 `false`，把停在历史的读者钉回底部（2026-12-15 偶发失败）。现在补底前再向状态机确认一次（`mayAutoPin`：手势已把 `stick` 关掉就不补）。
+- **verify 门禁自身修正**：mobile-verify 用例对齐 2026-11-08「单一会话页 + 抽屉」架构（roster→抽屉、runs→任务页/运行徽章、settings→抽屉设置入口、overlay toast 改长按「复制」、删除已下线的「Agent 模式」两例）；`PALM_PAIR` 必须显式提供；no-tiny 判据认 `::after` 命中区；`docker-adapt-check.sh` 按 typecheck/vitest 退出码返回（之前只 echo 会假绿），容器补齐根 README/tools 布局，默认矩阵加入 0.3.0-rc.2；金丝雀 `start.ps1` 的 profile 依赖升到 0.3.0-rc.2；工具 README 对齐。
+- **`pnpm verify` 两处门禁对齐**：`render-contract` 的 `pxLiterals` 改为只看组件样式（排除 `000-tokens.css` 令牌层与 `6XX-skin-*.css` 装饰层，与 `quality-budget` 同口径），按新口径重新标定为 **1228**；六套新皮肤色板块注释里的本机路径改成 `math-lrz/dsh-theme-pack · MIT`。
+
 ## [2.0.1] - 2026-11-25
 
 修两个"装上去就看得见"的问题：手机端整页没样式，以及长会话整屏空白。
@@ -1850,7 +1886,8 @@ First open-source release: the standalone mobile surface for the dsh web GUI, ex
 - Highlights rewritten with the full innovation list, Features expanded to the full feature set, innovations marked against upstream
 - Measured sync/stall/weak-network data in the Highlights
 
-[Unreleased]: https://github.com/Eternalloveone/dsh-palm/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/Eternalloveone/dsh-palm/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/Eternalloveone/dsh-palm/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/Eternalloveone/dsh-palm/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/Eternalloveone/dsh-palm/compare/v1.7.1...v2.0.0
 [1.7.1]: https://github.com/Eternalloveone/dsh-palm/releases/tag/v1.7.1

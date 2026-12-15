@@ -17,7 +17,15 @@ import type { WorkspaceController } from '@deepseek-ai/dsh-api-workspace-control
 import type { SettingsController } from '@deepseek-ai/dsh-api-settings-controller'
 import type { AgentPresets } from '@deepseek-ai/dsh-agent-presets'
 import type { SubagentRuntime } from '@deepseek-ai/dsh-subagent'
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
+// 宿主 ModelCatalog 的结构形状。0.2.x 它从 session-controller/types 导出，0.3.0 搬到
+// settings-controller/types，字段完全一致；单一静态 import 不可能两边都过，所以这里只
+// 声明本文件用到的形状，不绑定任何一个宿主包。真正传给手机前会经 toSessionModels 核对字段。
+interface ModelCatalog {
+  readonly default: unknown
+  readonly routableProviders: readonly string[]
+  readonly groups: readonly unknown[]
+  readonly failures: readonly unknown[]
+}
 // 加载 approval/question 事件的 cordis Events 模块增强（使 `keyof Events` 含这些事件）。
 import type {} from '@deepseek-ai/dsh-user-approval/types'
 import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions/types'
@@ -315,6 +323,17 @@ export function makeApiProxyAdapter(
   const agentPresets = ctx.get('agentPresets') as AgentPresets
   const subagents = ctx.get('subagents') as SubagentRuntime
 
+  // 0.3.0 把模型目录从 sessionController 搬到了独立的 `modelController` 服务
+  // （`catalog()`），0.2.x 只有 `session.modelCatalog()`。两种宿主都要能跑：调用时
+  // 现取一次，新服务在就优先用它，不在就退回旧方法（宿主只会提供其中一种）。
+  const readModelCatalog = (): Promise<ModelCatalog> => {
+    const models = ctx.get('modelController') as { catalog?: () => Promise<ModelCatalog> } | undefined
+    if (typeof models?.catalog === 'function') return models.catalog()
+    const legacy = (session as unknown as { modelCatalog?: () => Promise<ModelCatalog> }).modelCatalog
+    if (typeof legacy === 'function') return legacy.call(session) as Promise<ModelCatalog>
+    throw new Error('no model catalog source: neither modelController.catalog nor session.modelCatalog exists')
+  }
+
   // 依赖自检（setup 期能证的那部分）：四个 session 方法是否存在。总线订阅的登记
   // 在各自的 setup 里做，运行期帧数由 note() 统计。
   const methodChecks: Array<[string, DependencyCheck['kind']]> = [
@@ -517,7 +536,7 @@ export function makeApiProxyAdapter(
           new AbortController().signal,
         ))),
       models: (request) => call(request.rpcId, () =>
-        session.modelCatalog().then(toSessionModels)),
+        readModelCatalog().then(toSessionModels)),
       selectModel: (request) => call(request.rpcId, () =>
         cast<Promise<{ selected: { provider: string; model: string; reasoningEffort?: string } }>>(session.selectModel(request.payload as never))),
       rename: (request) => call(request.rpcId, () =>

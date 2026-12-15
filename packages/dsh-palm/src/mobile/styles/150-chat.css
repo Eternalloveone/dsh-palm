@@ -546,6 +546,14 @@
   border: 1px solid var(--border-default);
   padding: 6px 10px;
 }
+.chat-md-body .chat-md-cell {
+  /* 2026-12-15：窄屏表格的列下限。列被压到只有一两个字宽时「真机八层」会一字一行；
+     Chrome 忽略单元格上的 min-width，所以给单元格内容套一个 inline-block 载体来撑出最小列宽。
+     列宽下限 + table 的 overflow-x:auto ⇒ 宽表横向滚，而不是把字压成一列。 */
+  display: inline-block;
+  min-width: 4.5em;
+  vertical-align: top;
+}
 .chat-md-body th { background: var(--fill); font-weight: 500; text-align: left; }
 .chat-md-body a { color: var(--accent); }
 .chat-md-body hr { border: none; border-top: 1px solid var(--border-subtle); margin: 10px 0; }

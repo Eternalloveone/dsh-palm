@@ -40,7 +40,14 @@
      overflows the top of the screen while its bottom stays visible (the
      list's last item is never silently clipped). */
   max-height: 100vh;
-  display: block;
+  max-height: 100dvh;
+  /* Column flex: the body takes whatever the max-height leaves over and scrolls
+     there. The old fixed calc(100vh - 110px) was a second source of truth for
+     the same bound; on a phone browser with the address bar visible 100vh is
+     the larger (toolbar-hidden) viewport, so that cap let the panel bottom
+     drop behind the toolbar and the footer buttons become unreachable. */
+  display: flex;
+  flex-direction: column;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-bottom: none;
@@ -55,6 +62,7 @@
 /* Expanded (pulled up past the expand threshold): full viewport height. */
 .sheet-full {
   max-height: 100vh;
+  max-height: 100dvh;
 }
 
 @keyframes sheet-up {
@@ -101,19 +109,15 @@
 }
 
 .sheet-body {
-  /* Content-sized (height auto): an ordinary task list fits entirely and is
-     always fully visible with nothing to scroll. The generous max-height
-     only engages for extreme content, and the sheet above overflows the top
-     of the viewport before this cap is ever hit. */
+  /* Content-sized when it fits (flex-basis auto), shrinks to the space the
+     sheet's max-height leaves over and scrolls there. min-block-size: 0 is
+     what lets a flex child shrink below its content so overflow-y can engage. */
+  flex: 1 1 auto;
+  min-block-size: 0;
   height: auto;
-  max-height: calc(100vh - 110px);
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   padding: 0 12px 8px;
-}
-
-.sheet-full .sheet-body {
-  max-height: calc(100vh - 96px);
 }
 
 /* ── 会话抽屉（P6 第 3 步 · overview.html「1 · 会话抽屉」） ────────────
@@ -184,6 +188,9 @@
 
 /* 工作区身份：方形头像 + 名称 + 路径。 */
 .palm-drawer-head {
+  /* 固定高度块不许被 flex 挤压：会话多的时候列表会占满，若不写 flex:none，
+     44px 的「新建会话」「搜索」会被按比例压到 24px（2026-12-15 实测 310x24）。 */
+  flex: none;
   display: flex;
   align-items: center;
   gap: var(--palm-s2);
@@ -278,6 +285,7 @@
 
 /* 新建（满宽主按钮 40 高 / 圆角 12）与搜索（34 高 / 无边框）。 */
 .palm-drawer-new {
+  flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -307,6 +315,7 @@
 }
 
 .palm-drawer-search {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: var(--palm-s2);
@@ -684,6 +693,7 @@
  * 与列表之间靠「工具」小标题 + 一条发丝线分层，三行统一带右箭头。
  */
 .palm-drawer-foot {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: var(--palm-s1);

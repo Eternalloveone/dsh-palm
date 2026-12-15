@@ -71,12 +71,13 @@ const PROFILES = {
   // 自己跳过并说明原因，不会把"没开宿主"误判成"代码坏了"。
   release: [
     'install', 'build', 'coverage', 'typecheck', 'budget', 'contract', 'audit', 'hygiene', 'adr', 'secrets', 'pack', 'commitlint',
-    // 真机相关的六层（都需要一台在跑的宿主；不在就各自跳过）
-    'model', 'scenarios', 'render', 'stress', 'acceptance',
-    // 性能预算与视觉回归（2026-11-01 新增：前者管"顺不顺"，后者管"看着对不对"）
+    // 真机相关（需要一台在跑的宿主 + PALM_PAIR；缺就 SKIP）
+    'render', 'stress', 'acceptance',
+    // 性能预算与视觉回归（前者管"顺不顺"，后者管"看着对不对"）
     'perf', 'visual',
-    // 会发消息的用户旅程（自建专用测试会话，跑完归档）
-    'manual',
+    // 2026-12-15 退役：model / scenarios / manual 是按 11-08 前「首页 + 会话列表 + 运行中」
+    // 旧五屏架构写的用户旅程场景。旧入口已删，实测 22 条判据红、首页/列表量到 0 行，
+    // 不再作为发布门禁；真机验收以 tools/mobile-verify（67 条）为准。
   ],
 }
 
@@ -207,7 +208,7 @@ const STEPS = {
      * 逐页渲染审计（首页/列表/聊天/运行中/设置）：
      * 首帧完整率、行数回退、重复 key、离底。
      */
-    title: 'mobile render audit (5 pages)',
+    title: 'mobile render audit (4 screens)',
     run: () => {
       const base = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
       if (!hostIsUp(base)) {
@@ -241,7 +242,7 @@ const STEPS = {
      * 基线在 tools/mobile-visual/baseline/。确认是**预期改动**才 `--update` 重建基线，
      * 没基线就跳过（不制造假红）。
      */
-    title: 'mobile visual regression (4 surfaces)',
+    title: 'mobile visual regression (5 surfaces)',
     run: () => {
       const base = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
       if (!hostIsUp(base)) {
@@ -272,13 +273,13 @@ const STEPS = {
   },
   acceptance: {
     /**
-     * 41 条验收 SOP（mobile-verify）：只读交互断言，不发送任何消息。
+     * 验收 SOP（mobile-verify，67 条）：只读交互断言，不发送任何消息。
      *
      * fixture 会自动挑一条**具备所需内容形态**的会话（带交付卡、有更早分页、
      * 正文含「编译」），所以不再需要人工准备。实测 40 通过 / 1 跳过 / 0 失败。
      * 需要宿主；没开就跳过。
      */
-    title: 'mobile acceptance sop (41 cases)',
+    title: 'mobile acceptance sop (67 cases)',
     run: () => {
       const base = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
       if (!hostIsUp(base)) {
@@ -340,7 +341,7 @@ if (options.list) {
 }
 
 // release profile 里需要一台配过对的手机的那几层（顺序与 PROFILES.release 一致）。
-const REAL_DEVICE_LAYERS = new Set(['model', 'scenarios', 'render', 'stress', 'acceptance', 'perf', 'visual', 'manual'])
+const REAL_DEVICE_LAYERS = new Set(['render', 'stress', 'acceptance', 'perf', 'visual'])
 
 const selected = selectSteps(options)
 const started = Date.now()

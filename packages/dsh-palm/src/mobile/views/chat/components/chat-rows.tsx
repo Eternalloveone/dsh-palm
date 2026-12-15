@@ -6,7 +6,8 @@
  * **纯搬运**：判定顺序与真机结论注释逐字保留。视图只装配一个 props 对象。
  */
 import { memo, useEffect, useState } from 'react'
-import { dedupeById, type RenderMessage } from '../../../render/messages.ts'
+import { dedupeById, hasVisibleChatRows, type RenderMessage } from '../../../render/messages.ts'
+import { timeVisibility } from '../../../render/ui-text.ts'
 import { MessageRow, type TurnDeliveryFacts } from '../../../render/message-row.tsx'
 import { cardVisible, type CardPhase, type DeliveryRecord } from '../../../session/deliveries.ts'
 import { DeliveryCard, type DeliveryState } from '../../../ui/delivery-card.tsx'
@@ -51,7 +52,7 @@ export interface ChatRowsView {
    * （毫秒值每次渲染都变）。传函数两头都占：引用不变，行内渲染时现取。
    * 刷新靠 `liveClockTick` —— 只有正在跑的那一行收到它。
    */
-  hostNow?: () => number
+  hostNow?: () => number | undefined
   /** 会话目标（任务头第二行「目标」）：只认宿主给的目标，不拿用户原话凑。 */
   goal?: string
   /** 秒表的真锚点（日志里的 turn/start）。 */
@@ -67,7 +68,6 @@ export interface ChatRowsView {
   settledOf: (message: RenderMessage) => boolean
   /** 这一行是否正在跑（决定要不要带 liveClockTick）。 */
   isRowRunning: (message: RenderMessage) => boolean
-  timeFlags: readonly boolean[]
   running: boolean
   /**
    * 这一场的 `running` 有没有**结论**。
@@ -151,6 +151,9 @@ export interface ChatRowsView {
  */
 export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactElement {
   const rows = dedupeRows(view.messages)
+  // 时间旗标按**去重后的 row 下标**算（ChatView 的 messages 里可能有 dedupeRows 会收掉的
+  // 重复行；按 messages 下标算再拿来索引 rows 会错位 —— 今天 timeVisibility 恒 true 看不出来）。
+  const timeFlags = timeVisibility(rows.map(row => row.time))
   /** 滚动容器：虚拟窗口要按 scrollTop 反推视口落在第几行。 */
   const [scroller, setScroller] = useState<HTMLElement | null>(null)
   useEffect(() => { setScroller(document.querySelector<HTMLElement>('.chat-scroll')) }, [])
@@ -191,7 +194,7 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
    * 相位 + 账本最新一条 + 屏上行数。跑着不画、没结论不画、空屏不画，
    * 三条规则全在函数里，这里不再各自为政地叠门。
    */
-  const deliveryVisible = cardVisible({ phase: phaseOf(view), delivery, rowCount: rows.length })
+  const deliveryVisible = cardVisible({ phase: phaseOf(view), delivery, rowCount: hasVisibleChatRows(rows) ? 1 : 0 })
   /**
    * 账本 → 卡面：`presented` 里带 `description` 的才是 `present` 声明过的交付物；
    * 其余按「改动」行显示（已有 diff 统计的以账本 `changes` 为准，带 +A −D）。
@@ -275,7 +278,7 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
             settled={view.settledOf(message)}
             hydrated={hydrated}
             rowRunning={rowRunning}
-            showTime={view.timeFlags[index] === true}
+            showTime={timeFlags[index] === true}
             focused={message.id === view.focusMsgId}
             // 会话内搜索期间**所有行**都渲染高亮：计数直接数屏幕上的 <mark>，
             // 不再"一行一处地推算"。只给焦点行高亮时，别的命中在屏幕上根本不存在，
@@ -381,7 +384,7 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
        * 空态判据保持单一来源。
        */}
       {/* 幽灵行 / 等待态在时也不许画空态：用户刚发过话，屏幕上却有"还没有消息"。 */}
-      {rows.length === 0 && view.outgoing === undefined && view.awaitingOutput !== true
+      {!hasVisibleChatRows(rows) && view.outgoing === undefined && view.awaitingOutput !== true
         && (view.entryAnswered === false || (view.entryAnswered === undefined && view.loading)
           ? <TurnHeadSkeleton />
           : <p className="chat-typing">还没有消息，发一句话开始吧</p>)}

@@ -279,6 +279,7 @@ export async function mobileSessionState(ctx: SessionStateContext): Promise<void
       ok: true,
       value: {
         sessionId,
+        serverNow: Date.now(),
         ...(wantsRows ? { rows: page.rows } : {}),
         maxSeq: page.maxSeq,
         hasMore: page.hasMore,

@@ -242,6 +242,7 @@
 }
 
 .chat-meta-ctx {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: var(--palm-s1);
@@ -260,6 +261,14 @@
 /* 点按反馈：整块（环 + 数字）一起压暗一点，不做位移动画。 */
 .chat-meta-ctx:active {
   opacity: 0.62;
+}
+
+/* 环+数字只有 24×16；可点区扩到 40×40（命中区，视觉不变）。 */
+.chat-meta-ctx::after {
+  content: '';
+  position: absolute;
+  inset: calc(var(--palm-s3) * -1) calc(var(--palm-s2) * -1);
+  border-radius: inherit;
 }
 
 /* 用到 70% 变琥珀、90% 变红：环与数字同色，扫一眼就知道要不要处理。 */

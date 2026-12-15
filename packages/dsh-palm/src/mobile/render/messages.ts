@@ -45,11 +45,15 @@
 
 // 身份规则搬进 Identity 内核（W2-1）。这是本模块**唯一**的 import，且只依赖
 // src/mobile 内部：不引入任何外部包，页面依旧是自洽的一坨。
-import { normalizeTurnNumbers as normalizeTranscriptRows, rowKey as rowIdentity } from '../kernels/identity.ts'
+import { normalizeTurnNumbers, rowKey as rowIdentity, type IdentifiableRow } from '../kernels/identity.ts'
 // 投影层（W3-3）：正文/附件解析搬去 projections/content.ts，这里只转手。
 import { isRecord, pickNumber, pickString } from '../projections/json.ts'
 export { rowIdentity }
-export { normalizeTranscriptRows }
+
+/** 入口补轮号：不可见的注入 user 行是透明的，不打断“沿用上一条助手行的 turn”。 */
+export function normalizeTranscriptRows<T extends IdentifiableRow>(rows: readonly T[]): readonly T[] {
+  return normalizeTurnNumbers(rows, row => isInvisibleUserRow(row as unknown as Pick<RenderMessage, 'kind' | 'sourceKind'>))
+}
 
 // 类型与 todo 折线搬进投影层（W3-3）：实现见 projections/types.ts 与 projections/todo.ts。
 // 这里只转手，调用点全部保持原样；本模块内部也要用它们，所以先 import 再 export。
@@ -1746,6 +1750,35 @@ export function preferRicherRows(
   const keptOlder = previous
     .filter(row => (row.startSeq ?? row.seq) < firstNextSeq)
     .slice(-MAX_KEPT_OLDER_ROWS)
+  /*
+   * **页是"这一轮的部分视图"还是"整轮替换"**（2026-12-04 根治）。
+   *
+   * 旧判据只看位置：比页首更早的行保留，**页覆盖范围内**、页里却没有的行一律丢掉。
+   * 于是页只要比屏幕略旧（宿主窗口缓存没被 push 最后一帧刷新、或窗口在轮边界截断），
+   * 屏幕上那一轮的最后一段正文就被静默抹掉 —— 真机表现是"过程卡还在，正文没了"，
+   * 而所有折叠/去重都正常（回放实测：单帧折叠链路一路留着它）。
+   *
+   * 判据换成覆盖关系：页里没有任何一行**覆盖**它的 seq（行的 `startSeq..seq` 就是它
+   * 覆盖的事件区间），说明这一段事件页根本没表达出来 → 它是漏帧，保留；反过来，页里有
+   * 一行覆盖它（同一轮已被并成一行，或同一行换了个身份），页已经表达过 → 不重复保留。
+   */
+  const pageTailSeq = next[next.length - 1]!.seq
+  const covered = (seq: number): boolean => next.some((row) => {
+    const start = row.startSeq ?? row.seq
+    return start <= seq && row.seq >= seq
+  })
+  const carried = previous.filter((row) => {
+    if (next.some(other => rowIdentity(other) === rowIdentity(row))) return false
+    // 页比屏幕还旧（尾页没吃到最后一帧）：屏上这几行是更新的真相，不能因为页里没有就丢。
+    if (row.seq > pageTailSeq) return true
+    if (row.seq < firstNextSeq) return false
+    // 在页覆盖范围内、页里却没有任何一行覆盖它 → 页把这段事件漏了（不是"替换"）。
+    return !covered(row.seq)
+  })
+  /** 按 seq 归位：补回来的行夹在页的行中间，不能整段塞到最前。 */
+  const seeded = carried.length === 0
+    ? keptOlder
+    : [...keptOlder, ...carried].sort((left, right) => (left.startSeq ?? left.seq) - (right.startSeq ?? right.seq))
   const merged: RenderMessage[] = []
   /** 身份 → 它在 merged 里的下标。同身份的行只出现一次，后来者就地合并。 */
   const slots = new Map<string, number>()
@@ -1767,7 +1800,7 @@ export function preferRicherRows(
     const mergedRow = mergeRows(merged[at]!, row)
     merged[at] = sameRenderedRow(merged[at]!, mergedRow) ? merged[at]! : mergedRow
   }
-  for (const older of keptOlder) pushOrMerge(older)
+  for (const older of seeded) pushOrMerge(older)
   for (const row of next) {
     // 真机（2026-10-29）：尾页每步一行（turn 98 step 3），实时流折出来的那段还没经历
     // `turn/start`、轮号是 undefined，id 又是另一套 —— 只按 id 找不到同一行，于是两行
@@ -2183,7 +2216,7 @@ export function lastOpenTurnStartTime(events: readonly WireEvent[]): number | un
  * never drift from what is actually on screen; a future injected kind is
  * transparent for free.
  */
-function isHiddenInjectedRow(message: RenderMessage): boolean {
+export function isInvisibleUserRow(message: Pick<RenderMessage, 'kind' | 'sourceKind'>): boolean {
   // 只有这四种**纯噪音**注入行是透明的：它们在屏幕上从不渲染（message-row 的守卫）。
   // 触发类唤醒消息（agent-message / subagent-settled / schedule / team-message / …）**不是**
   // 透明的 —— 它们要独立成行才能渲染成卡片；当成透明的话会被并进助手那一轮，正文被折进
@@ -2191,6 +2224,15 @@ function isHiddenInjectedRow(message: RenderMessage): boolean {
   // 这张表与 message-row.tsx 的 TRIGGER_TITLES 互补：那边出的卡 = 这边不透明的行。
   return message.kind === 'user' && message.sourceKind !== undefined && message.sourceKind !== 'user'
     && !isTriggerSourceKind(message.sourceKind)
+}
+
+/**
+ * 空态判据的「可见行」：`turn` 收尾行只给交付卡用（message-row 直接 return null）、
+ * 不可见的注入 user 行也 return null —— 它们不算屏幕上有内容。空态 / 「加载更早」
+ * 的判据要看这个，不能看 rows.length（隐藏行会让空会话既不显示空态、又挂着按钮）。
+ */
+export function hasVisibleChatRows(rows: readonly RenderMessage[]): boolean {
+  return rows.some(row => row.kind !== 'turn' && !isInvisibleUserRow(row))
 }
 
 /**
@@ -2216,7 +2258,7 @@ export function isTriggerSourceKind(sourceKind: string): boolean {
 /**
  * 卡片标题。文案与桌面端 locale 的 message.trigger.* 一致。
  * 这张表是**唯一真源**：判"是否出卡"（message-row.tsx）与判"是否透明"
- * （上面的 isHiddenInjectedRow）都读它，避免两份清单各自演化后漂移。
+ * （上面的 isInvisibleUserRow）都读它，避免两份清单各自演化后漂移。
  */
 const TRIGGER_TITLES: Record<string, string> = {
   'agent-message': '收到任务消息',
@@ -2293,7 +2335,7 @@ export function coalesceTurnMessages(
     // entirely (the show-system-messages switch is gone, so these rows can
     // never be displayed — dropping them is lossless). A REAL user message
     // (sourceKind 'user', or absent) still ends the turn.
-    if (isHiddenInjectedRow(message)) {
+    if (isInvisibleUserRow(message)) {
       if (previous !== undefined && previous.kind === 'assistant') continue
       out.push(message)
       continue

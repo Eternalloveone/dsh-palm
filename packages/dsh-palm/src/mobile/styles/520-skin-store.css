@@ -185,10 +185,18 @@
 }
 
 .skin-store-foot {
+  /* 悬浮底栏：卡片会一直往下排（现在 30 套），动作按钮不能跟着沉到列表末尾。
+     贴在滚动区底边，网格内容从它下面滚过去；底色不透明，避免卡片文字透出来。 */
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
   display: flex;
   gap: var(--palm-s2);
   margin-block-start: var(--palm-s3);
-  padding-block-end: var(--palm-s2);
+  margin-inline: calc(-1 * var(--palm-s3));
+  padding: var(--palm-s2) var(--palm-s3);
+  border-block-start: var(--palm-hair) solid var(--palm-line);
+  background: var(--palm-sur-1);
 }
 
 .skin-store-foot > .mobile-button { flex: 1 1 0; }
@@ -236,4 +244,34 @@
 .skin-card-shot[data-skin='blue-fantasy'] {
   --palm-skin-shot-bg: var(--palm-skin-blue-fantasy-bg);
   --palm-skin-shot-ink: var(--palm-skin-blue-fantasy-ink);
+}
+
+.skin-card-shot[data-skin='gruvbox-dark'] {
+  --palm-skin-shot-bg: var(--palm-skin-gruvbox-dark-bg);
+  --palm-skin-shot-ink: var(--palm-skin-gruvbox-dark-ink);
+}
+
+.skin-card-shot[data-skin='nord'] {
+  --palm-skin-shot-bg: var(--palm-skin-nord-bg);
+  --palm-skin-shot-ink: var(--palm-skin-nord-ink);
+}
+
+.skin-card-shot[data-skin='dracula'] {
+  --palm-skin-shot-bg: var(--palm-skin-dracula-bg);
+  --palm-skin-shot-ink: var(--palm-skin-dracula-ink);
+}
+
+.skin-card-shot[data-skin='everforest'] {
+  --palm-skin-shot-bg: var(--palm-skin-everforest-bg);
+  --palm-skin-shot-ink: var(--palm-skin-everforest-ink);
+}
+
+.skin-card-shot[data-skin='solarized-light'] {
+  --palm-skin-shot-bg: var(--palm-skin-solarized-light-bg);
+  --palm-skin-shot-ink: var(--palm-skin-solarized-light-ink);
+}
+
+.skin-card-shot[data-skin='rose-pine-dawn'] {
+  --palm-skin-shot-bg: var(--palm-skin-rose-pine-dawn-bg);
+  --palm-skin-shot-ink: var(--palm-skin-rose-pine-dawn-ink);
 }

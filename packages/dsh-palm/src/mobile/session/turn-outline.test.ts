@@ -126,6 +126,17 @@ describe('localTurnEntries', () => {
     ])
   })
 
+  it('注入的 user 行（sourceKind != user）不算是这一轮的提问', () => {
+    const list = [
+      user('u1', '真实提问', 1),
+      { ...user('inj', 'Time sampled...', 2), sourceKind: 'time-context' },
+      assistant('a1', 1, '回复', 6, 2),
+    ]
+    expect(localTurnEntries(list)).toEqual([
+      { turn: 1, seq: 2, prompt: '真实提问', response: '回复', at: 1_000, loaded: true },
+    ])
+  })
+
   it('skips assistant rows without a turn and user rows without a follow-up', () => {
     const noTurn: RenderMessage = { id: 'aNoTurn', kind: 'assistant', text: '无轮次', seq: 20, time: 20000 }
     const list = [

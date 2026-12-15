@@ -78,6 +78,16 @@ describe('normalizeTurnNumbers', () => {
     expect(filled[3]?.turn).toBeUndefined()
   })
 
+  it('透明注入的 user 行不打断沿用（isTransparentUser）', () => {
+    const rows = [
+      row({ id: 'a', turn: 5, step: 1 }),
+      { kind: 'user', id: 'u-inj', sourceKind: 'time-context', text: 'Time' } as RenderMessage,
+      row({ id: 'b', step: 2 }),
+    ]
+    const filled = normalizeTurnNumbers(rows, r => r.kind === 'user' && r.sourceKind === 'time-context')
+    expect(filled[2]?.turn).toBe(5)
+  })
+
   it('没有需要补的行时返回原数组（保住引用）', () => {
     const rows = [row({ id: 'a', turn: 1, step: 1 }), row({ id: 'b', turn: 1, step: 2 })]
     expect(normalizeTurnNumbers(rows)).toBe(rows)

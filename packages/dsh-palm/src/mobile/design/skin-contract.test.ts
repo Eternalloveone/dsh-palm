@@ -70,6 +70,12 @@ describe('皮肤契约：每套皮肤必须各自定义完整颜色令牌', () =
   const maidAtelier = defsOf("html[data-skin='maid-atelier']")
   const whaleMom = defsOf("html[data-skin='whale-mom']")
   const blueFantasy = defsOf("html[data-skin='blue-fantasy']")
+  const gruvboxDark = defsOf("html[data-skin='gruvbox-dark']")
+  const nord = defsOf("html[data-skin='nord']")
+  const dracula = defsOf("html[data-skin='dracula']")
+  const everforest = defsOf("html[data-skin='everforest']")
+  const solarizedLight = defsOf("html[data-skin='solarized-light']")
+  const rosePineDawn = defsOf("html[data-skin='rose-pine-dawn']")
   const colorKeys = [...dark.entries()].filter(([, v]) => COLOR_RX.test(v)).map(([k]) => k)
 
   it('基础色板确实解析到了（防止选择器改名后断言静默失效）', () => {
@@ -100,6 +106,12 @@ describe('皮肤契约：每套皮肤必须各自定义完整颜色令牌', () =
     ['maid-atelier', maidAtelier],
     ['whale-mom', whaleMom],
     ['blue-fantasy', blueFantasy],
+    ['gruvbox-dark', gruvboxDark],
+    ['nord', nord],
+    ['dracula', dracula],
+    ['everforest', everforest],
+    ['solarized-light', solarizedLight],
+    ['rose-pine-dawn', rosePineDawn],
   ])('%s 覆盖了基础色板的每一个颜色令牌', (name, skin) => {
     const missing = colorKeys.filter((key) => !SKIN_SWATCH.test(key) && !skin.has(key))
     expect({ skin: name, missing }).toEqual({ skin: name, missing: [] })

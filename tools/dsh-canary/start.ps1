@@ -1,4 +1,4 @@
-# 起 0.2.2-alpha.2 金丝雀宿主（独立 DSH_HOME + 独立端口 3099），验证 1.7.0 能不能在最新 SDK 上真跑起来。
+# 起 0.3.0-rc.2 金丝雀宿主（独立 DSH_HOME + 独立端口 3099），验证当前 dsh-palm 能不能在目标 SDK 上真跑起来。
 # 注意（PowerShell 5.1 两个坑，之前踩过）：
 #   · $HOME 是只读自动变量 —— 用 $CanaryHome，别用 $Home；
 #   · Set-Content -Encoding utf8 会写 BOM，JSON 读不了 —— 用 .NET 写无 BOM UTF-8。
@@ -37,7 +37,7 @@ $profileJson = '{
   "name": "dsh-profile-canary",
   "private": true,
   "dependencies": {
-    "@deepseek-ai/dsh-settings": "0.2.2-alpha.2",
+    "@deepseek-ai/dsh-settings": "0.3.0-rc.2",
     "@eternalloveone/dsh-palm": "link:C:/Users/Administrator/dsh-source/dsh-palm/packages/dsh-palm"
   },
   "dsh": {

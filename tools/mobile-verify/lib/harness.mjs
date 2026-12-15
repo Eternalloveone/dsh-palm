@@ -117,6 +117,12 @@ export const chatMetrics = page =>
       // 不是控件，没法也不能放大；把它算成「过小控件」只会制造假失败
       // （2026-10-30 实测：一条回复里的 `PR #8 · issue…` 链接被报 201x17）。
       if (el.tagName === 'A' && el.closest('.chat-md-body, .chat-msg-text, .chat-msg-plain') !== null) continue
+      // 与 touch-targets-40 同口径：`::after` 扩出来的命中区也算可点面积
+      // （.chat-meta-chip 视觉 24 高但上下各补 10，`.palm-delivery-more` / `.chat-meta-ctx`
+      //   同理）。只看视觉框会把「故意画小、命中区够大」的胶囊误报成过小控件。
+      const after = getComputedStyle(el, '::after')
+      const padded = after !== null && after.content !== 'none' && after.content !== '' && (after.inset ?? '') !== '' && after.inset !== 'auto'
+      if (padded) continue
       const rect = el.getBoundingClientRect()
       if (rect.height > 0 && (rect.height < 30 || rect.width < 30)) {
         tiny.push(`${Math.round(rect.width)}x${Math.round(rect.height)} ${(el.getAttribute('aria-label') ?? el.textContent ?? '').trim().slice(0, 12)}`)
@@ -174,6 +180,111 @@ export async function dragContent(page, deltaY, steps = 8) {
   }
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
   await page.waitForTimeout(320)
+}
+
+/** 打开会话抽屉（2026-11-08 起首页入口在聊天页左上角的 ☰）。 */
+export async function openDrawer(page) {
+  await page.locator('[aria-label="会话抽屉"]').first().click()
+  await page.waitForSelector('.palm-drawer', { timeout: 4000 }).catch(() => {})
+  await page.waitForTimeout(500)
+}
+
+/** 打开设置页：抽屉 → 「设置」（入口在抽屉底部工具栏，不是列表页上的独立按钮）。 */
+export async function openSettings(page) {
+  await openDrawer(page)
+  await page.locator('.palm-drawer-tool', { hasText: '设置' }).first().click()
+  await page.waitForTimeout(1800)
+}
+
+/** 打开任务页：抽屉 → 「任务」。 */
+export async function openTasks(page) {
+  await openDrawer(page)
+  await page.locator('.palm-drawer-tool', { hasText: '任务' }).first().click()
+  await page.waitForTimeout(1400)
+}
+
+/** 长按一条可见的消息正文（真手势）：给复制/菜单/toast 类用例共用。 */
+export async function longPressVisibleMessage(page) {
+  let spot = null
+  for (let attempt = 0; attempt < 10 && spot === null; attempt += 1) {
+    spot = await page.evaluate(() => {
+      const all = [...document.querySelectorAll('.chat-msg .chat-md-body')]
+      const bodies = all.filter(el => el.closest('.chat-proc') === null)
+      if (bodies.length === 0) bodies.push(...all)
+      const BAND_TOP = 140
+      const BAND_BOTTOM = 520
+      for (let i = bodies.length - 1; i >= 0; i -= 1) {
+        const rect = bodies[i].getBoundingClientRect()
+        if (rect.height < 24 || rect.width < 100) continue
+        if (!(rect.top < BAND_BOTTOM && rect.bottom > BAND_TOP)) continue
+        return {
+          x: Math.round(rect.x + 24),
+          y: Math.round(Math.min(BAND_BOTTOM, Math.max(BAND_TOP, rect.top + 60))),
+        }
+      }
+      return null
+    })
+    if (spot === null) await dragContent(page, 340)
+  }
+  if (spot === null) return false
+  const session = await page.context().newCDPSession(page)
+  await session.send('Input.dispatchTouchEvent', {
+    type: 'touchStart',
+    touchPoints: [{ x: spot.x, y: spot.y, id: 1, radiusX: 2, radiusY: 2, force: 1 }],
+  })
+  await page.waitForTimeout(800)
+  await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  await page.waitForTimeout(700)
+  return true
+}
+
+/**
+ * 长按消息 → 「复制」制造一条 toast（只读：不写任何状态）。
+ * 返回 toast 的矩形与文本；没弹出来返回 null。
+ */
+export async function toastViaCopy(page) {
+  const opened = await longPressVisibleMessage(page)
+  if (!opened) return null
+  const copy = page.getByRole('menuitem', { name: /^复制$/ }).first()
+  if ((await copy.count()) === 0) {
+    await page.keyboard.press('Escape')
+    return null
+  }
+  await copy.click()
+  await page.waitForTimeout(300)
+  return await page.evaluate(() => {
+    const element = document.querySelector('.toast')
+    if (element === null) return null
+    const rect = element.getBoundingClientRect()
+    return {
+      left: rect.left,
+      top: rect.top,
+      right: rect.right,
+      bottom: rect.bottom,
+      width: rect.width,
+      height: rect.height,
+      text: (element.textContent ?? '').slice(0, 40),
+    }
+  })
+}
+
+/** 长按抽屉里的第一行会话（打开会话动作面板：置顶/重命名/删除）。 */
+export async function longPressDrawerRow(page) {
+  const box = await page.evaluate(() => {
+    const row = document.querySelector('.palm-drawer-row')
+    if (row === null) return null
+    const rect = row.getBoundingClientRect()
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+  })
+  if (box === null) return false
+  // 抽屉行听的是 React 的 onPointerDown/Up（use/long-press.ts，500ms）；用 CDP 的
+  // 触摸事件在这套 harness 里不一定落到 pointerdown 上，改走鼠标指针（同样产生 pointer 事件）。
+  await page.mouse.move(box.x, box.y)
+  await page.mouse.down()
+  await page.waitForTimeout(800)
+  await page.mouse.up()
+  await page.waitForTimeout(500)
+  return true
 }
 
 export async function userScroll(page, targetTop) {

@@ -692,7 +692,7 @@ describe('ChatView message folds', () => {
   })
 
   it('renders the turn tail as a file report (the duration lives in the status strip) at the end of the turn', async () => {
-    loadChatPageMock.mockResolvedValue(rowPage([
+    loadChatPageMock.mockResolvedValue({ ...rowPage([
       makeEntry('user/message', { id: 'u-1', role: 'user', content: [{ type: 'text', text: '写报告' }] }, 0),
       makeEntry('turn/start', { turn: 1 }, 1),
       makeEntry('assistant/message', {
@@ -702,7 +702,7 @@ describe('ChatView message folds', () => {
       }, 2),
       makeEntry('deliverables/presented', { turn: 1, callId: 'c1', files: [{ path: 'report.md', description: '交付报告' }] }, 3),
       makeEntry('turn/end', { turn: 1, reason: { kind: 'done' } }, 4),
-    ]))
+    ]), serverNow: Date.now() })
     seedHostAuthority(false)
     const { container } = render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
 
@@ -2994,11 +2994,11 @@ describe('ChatView stop button (#1041)', () => {
     // 工具行还停在「运行中」——同一个框里前后矛盾。原因是行级判据挂在 running 这个
     // 启发式旗标上：它一翻假，settled 立刻把所有头改成已完成。日志里的锚点还开着，
     // 那这一轮就是开着的，工具行也就还活着。
-    loadChatPageMock.mockResolvedValue(rowPage([
+    loadChatPageMock.mockResolvedValue({ ...rowPage([
       { event: { type: 'turn/start', seq: 1, time: 1_700_000_000_000, data: { turn: 1 } } as WireEvent },
       { event: { type: 'user/message', seq: 2, time: 1_700_000_000_100, data: { id: 'u-1', role: 'user', content: [{ type: 'text', text: '跑一下' }] } } as WireEvent },
       { event: { type: 'tool/call', seq: 3, time: 1_700_000_000_200, data: { turn: 1, step: 0, callId: 'c1', name: 'bash', arguments: '{"cmd":"pnpm verify"}' } } as WireEvent },
-    ], { turnStartAt: 1_700_000_000_000 }))
+    ], { turnStartAt: 1_700_000_000_000 }), serverNow: Date.now() })
     const mux = new FakeMux()
     seedHostAuthority(false)
     render(<ChatView session={session} mux={mux as never} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
@@ -5186,7 +5186,7 @@ describe('ChatView turn clock（状态条唯一的秒表）', () => {
     try {
       vi.setSystemTime(T0)
       historyMock.mockResolvedValue({ events: [], hasMore: false } as HistoryPage)
-      loadChatPageMock.mockResolvedValue(runningTurnPage(T0 - 90_000))
+      loadChatPageMock.mockResolvedValue({ ...runningTurnPage(T0 - 90_000), serverNow: T0 })
       const mux = new FakeMux()
       seedHostAuthority(true)
       render(<ChatView session={{ ...session, running: true }} mux={mux as never} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
@@ -5227,9 +5227,9 @@ describe('ChatView turn clock（状态条唯一的秒表）', () => {
     try {
       vi.setSystemTime(T0)
       historyMock.mockResolvedValue({ events: [], hasMore: false } as HistoryPage)
-      loadChatPageMock.mockResolvedValue(rowPage([
+      loadChatPageMock.mockResolvedValue({ ...rowPage([
         makeEntryAt('tool/call', { turn: 0, step: 0, callId: 'c-89', name: 'bash', arguments: '{}' }, 2, T0 - 89_000),
-      ]))
+      ]), serverNow: T0 })
       const mux = new FakeMux()
       seedHostAuthority(true)
       render(<ChatView session={{ ...session, running: true }} mux={mux as never} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
@@ -5449,7 +5449,7 @@ describe('ChatView stale turn boundary', () => {
     // 宿主重启/断流打断的回合不会写 turn/end，打开会话时只能看到一条开着的边界。
     // 旧逻辑把这种「边界开着但名单说不跑」判成收工，卡片落在 ok 分支显示
     // 「已完成 ✅ 用时 X」，正文却是半句 —— 假成功。收尾词必须是「已中断」。
-    loadChatPageMock.mockResolvedValue(rowPage(turnEvents(), { turnStartAt: T0 - 50_000, lastEventAt: T0 - 50_000 }))
+    loadChatPageMock.mockResolvedValue({ ...rowPage(turnEvents(), { turnStartAt: T0 - 50_000, lastEventAt: T0 - 50_000 }), serverNow: Date.now() })
     seedHostAuthority(false)
     render(<ChatView session={{ ...session, running: false }} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
     await flushPageLoad()
@@ -5899,7 +5899,7 @@ it('does not start a turn from a stale open turn when the host says nothing runs
     vi.useFakeTimers()
     try {
       vi.setSystemTime(T0)
-      loadChatPageMock.mockResolvedValue(runningTurnPage(T0 - 60_000, T0 - 59_000))
+      loadChatPageMock.mockResolvedValue({ ...runningTurnPage(T0 - 60_000, T0 - 59_000), serverNow: T0 })
       historyMock.mockResolvedValue({ events: [], hasMore: false } as HistoryPage)
       const mux = new FakeMux()
       seedHostAuthority(true)
@@ -7468,4 +7468,3 @@ describe('ChatView 跨会话切换（实例复用）', () => {
     await waitFor(() => { expect(screen.queryByRole('menuitem', { name: /导出会话/ })).toBeNull() })
   }, 20_000)
 })
-

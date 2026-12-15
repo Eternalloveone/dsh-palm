@@ -20,7 +20,7 @@ import { useCallback, type MutableRefObject } from 'react'
 
 import { prompt, sendCommand } from '../../../data/session.ts'
 import { textParts } from './use-chat-composer.ts'
-import type { RenderMessage } from '../../../render/messages.ts'
+import { isInvisibleUserRow, type RenderMessage } from '../../../render/messages.ts'
 
 /** 重新生成发出后若这一轮没起来，到点复位按钮（别让它永远转圈）。 */
 export const REGENERATE_WATCHDOG_MS = 15_000
@@ -66,7 +66,7 @@ export function useChatActions(deps: ChatActionsDeps): {
     let question = ''
     for (let i = index - 1; i >= 0; i -= 1) {
       const row = rows[i]
-      if (row !== undefined && row.kind === 'user') {
+      if (row !== undefined && row.kind === 'user' && !isInvisibleUserRow(row)) {
         question = row.text
         break
       }

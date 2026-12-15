@@ -47,11 +47,23 @@ const localFile = arg('file')
 const skinId = arg('id')
 const apply = arg('apply', false) === true
 const preferDark = arg('dark', false) === true
+/**
+ * `--keep-accent`：保留主题自己的标志色，只压到页面底色上可辨（按钮/强调块级别 3.0）；
+ * 不再为「强调色还要在同色 10% 淡底上当正文」而把它提亮——那一步会把深色主题的
+ * 橙/蓝/紫推成淡彩，主题辨识度就没了。默认行为不变（两步都压到 AA 4.5）。
+ */
+const keepAccent = arg('keep-accent', false) === true
 const label = arg('label')
 /** 商店卡片上的一句话说明（不传就写「移植皮肤」）。 */
 const hint = arg('hint')
 /** 来源协议（写进商店卡片的署名行）。 */
 const license = arg('license', 'MIT')
+/**
+ * 来源署名（owner/name）：`--file` 本地移植时用它表明出处，避免把本机路径写进色板块注释
+ * 和商店卡片；不传时沿旧行为（--repo，或本地文件路径）。
+ */
+const source = arg('source')
+const sourceLabel = source ?? (repo ?? localFile)
 /**
  * 装饰层：颜色表达不了的那部分（衬线标题、报头线、玻璃、像素边框）。
  * 传一份 CSS 文件，会被复制成 `src/mobile/styles/6NN-skin-<id>.css`
@@ -557,12 +569,17 @@ function deriveTokens(roles) {
   // 强调色在手机端**当文字用**（链接、选中态）：先在底色上压到 AA，
   // 再在它自己的 10% 淡底上压一遍 —— 淡底比底色更浅/更深，两步都要过。
   let accent = roles.accent ?? (lightSkin ? '#8a5a2b' : '#7c8cff')
-  accent = tuneForContrast(accent, bg, 4.5)
-  for (let round = 0; round < 4; round += 1) {
-    const tint = mix(accent, surface2, 0.1)
-    const tuned = tuneForContrast(accent, tint, 4.5)
-    if (tuned === accent) break
-    accent = tuned
+  // --keep-accent：保住主题自己的标志色，只保证它压在**页面底色**上够看清（≥3.0，按钮/强调块
+  // 级别），不再要求它在同色 10% 淡底上还当正文用（那一步会把深色主题的橙/蓝/紫推成淡彩，
+  // 皮肤辨识度就没了）。默认行为不变：两步都压到 AA 4.5。
+  accent = tuneForContrast(accent, bg, keepAccent ? 3 : 4.5)
+  if (!keepAccent) {
+    for (let round = 0; round < 4; round += 1) {
+      const tint = mix(accent, surface2, 0.1)
+      const tuned = tuneForContrast(accent, tint, 4.5)
+      if (tuned === accent) break
+      accent = tuned
+    }
   }
   let ok = roles.ok ?? (lightSkin ? '#1f6f45' : '#4ade80')
   let warn = roles.warn ?? (lightSkin ? '#8a5f10' : '#e69641')
@@ -748,7 +765,7 @@ function applyToSources(id, block, derived) {
       `    id: '${id}',`,
       `    label: '${label ?? id}',`,
       `    hint: '${hint ?? '移植皮肤'}',`,
-      `    source: '来自 ${repo ?? localFile} · ${license}',`,
+      `    source: '来自 ${sourceLabel} · ${license}',`,
       '    builtin: false,',
       '  },',
     ].join('\n')
@@ -824,7 +841,9 @@ if (lacking.length > 0) {
 }
 
 const derived = deriveTokens(roles)
-const sourceNote = `来自 ${repo ?? localFile}（${commit ? commit.slice(0, 7) : '本地'}）`
+const sourceNote = source !== undefined
+  ? `来自 ${source} · ${license}`
+  : `来自 ${repo ?? localFile}（${commit ? commit.slice(0, 7) : '本地'}）`
 const block = cssBlock(skinId, derived, sourceNote)
 
 console.log('\n核心角色：')

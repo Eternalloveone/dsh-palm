@@ -12,7 +12,7 @@
  * strictly tolerant: malformed rows are dropped, never thrown.
  */
 
-import type { RenderMessage } from '../render/messages.ts'
+import { isInvisibleUserRow, type RenderMessage } from '../render/messages.ts'
 
 /** One row of the merged turn list. `loaded` distinguishes turns that are in
  *  the currently rendered window (jump = in-place scroll) from turns that must
@@ -134,6 +134,8 @@ export function localTurnEntries(messages: readonly RenderMessage[]): TurnEntry[
   let pendingPrompt: { text: string; seq: number; at: number } | undefined
   for (const message of messages) {
     if (message.kind === 'user' || message.kind === 'command') {
+      // 注入行不画气泡，也不能当这一轮的提问（否则大纲里 prompt 变成 time-context/mnemon 文本）。
+      if (isInvisibleUserRow(message)) continue
       pendingPrompt = {
         text: message.text,
         seq: message.startSeq ?? message.seq,

@@ -71,24 +71,24 @@ export function createRowMetrics(estimateOf: () => (index: number) => number): R
   let heights: Array<number | undefined> = []
   let prefix: number[] = [0]
   let dirty = true
-  let firstKey: string | undefined
-  let lastKey: string | undefined
+  /** 当前每一行的身份键（setRows 的快路径要比**全部** key，不能只比首尾）。 */
+  let keys: Array<string | undefined> = []
   const byKey = new Map<string, number>()
   const indexOfKey = new Map<string, number>()
 
   const rebuild = (count: number, keyOf: (index: number) => string | undefined): void => {
     total = count
     heights = new Array<number | undefined>(count)
+    keys = new Array<string | undefined>(count)
     indexOfKey.clear()
     for (let index = 0; index < count; index += 1) {
       const key = keyOf(index)
+      keys[index] = key
       if (key === undefined) continue
       indexOfKey.set(key, index)
       const measured = byKey.get(key)
       if (measured !== undefined) heights[index] = measured
     }
-    firstKey = count === 0 ? undefined : keyOf(0)
-    lastKey = count === 0 ? undefined : keyOf(count - 1)
     dirty = true
   }
 
@@ -106,8 +106,15 @@ export function createRowMetrics(estimateOf: () => (index: number) => number): R
 
   return {
     setRows(count, keyOf) {
-      // 行数没变、首尾身份也没变：绝大多数渲染走这条，一次 map 都不用碰。
-      if (count === total && count > 0 && keyOf(0) === firstKey && keyOf(count - 1) === lastKey) return
+      // 行数 + 每一行的 key 都没变才走快路径（一次 O(n) 比较，不重建 Map）。
+      // 以前只比首尾 key：中间行身份变了看不出来 → indexOfKey 还是旧的，record() 可能写错行。
+      if (count === total) {
+        let same = true
+        for (let index = 0; index < count; index += 1) {
+          if (keyOf(index) !== keys[index]) { same = false; break }
+        }
+        if (same) return
+      }
       rebuild(count, keyOf)
     },
     setAnchor(index) {
@@ -163,8 +170,7 @@ export function createRowMetrics(estimateOf: () => (index: number) => number): R
       prefix = [0]
       total = 0
       anchor = 0
-      firstKey = undefined
-      lastKey = undefined
+      keys = []
       dirty = true
     },
   }

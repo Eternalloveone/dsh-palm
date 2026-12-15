@@ -64,7 +64,7 @@ function contrast(fg: string, bg: string): number {
 /** 皮肤里"正文级"的自定义属性：这些值在任何皮肤上都必须读得清。 */
 const TEXT_TOKENS = ['--palm-fg', '--palm-fg-2', '--palm-fg-3'] as const
 
-describe.each(['graphite', 'paper', 'nocturne', 'newsprint', 'endfield', 'claude', 'matrix', 'xp', 'deep-current', 'mint', 'pink-sakura', 'summer-liquid-glass', 'furina', 'minecraft', 'trading', 'cyber-night', 'wallpaper-exclusive', 'dragon-heir', 'whale-song', 'harbor', 'war-thunder', 'maid-atelier', 'whale-mom', 'blue-fantasy'])('皮肤 %s 的对比度', (skin) => {
+describe.each(['graphite', 'paper', 'nocturne', 'newsprint', 'endfield', 'claude', 'matrix', 'xp', 'deep-current', 'mint', 'pink-sakura', 'summer-liquid-glass', 'furina', 'minecraft', 'trading', 'cyber-night', 'wallpaper-exclusive', 'dragon-heir', 'whale-song', 'harbor', 'war-thunder', 'maid-atelier', 'whale-mom', 'blue-fantasy', 'gruvbox-dark', 'nord', 'dracula', 'everforest', 'solarized-light', 'rose-pine-dawn'])('皮肤 %s 的对比度', (skin) => {
   const palette = skinPalette(skin)
   const bg = palette['--palm-bg']!
 

@@ -20,5 +20,7 @@ export function useRowHydrated(sessionId: string, loading: boolean, hostNowMs: n
   )
   const snapshot = useCallback(() => cachedSnapshot(sessionId), [sessionId])
   const cached = useSyncExternalStore(subscribe, snapshot, snapshot)
-  return !loading && taskAuthority(cached, hostNowMs ?? Date.now())
+  // 宿主时钟还没校准（hostNowMs undefined）时不拿手机墙钟顶：两个时钟域一比就可能把
+  // 刚拿到的快照误判成过期 / 过期当成新鲜。宁可先判 unknown，等 serverNow / 帧校准。
+  return !loading && hostNowMs !== undefined && taskAuthority(cached, hostNowMs)
 }

@@ -71,6 +71,6 @@ describe('皮肤商店', () => {
     const { container } = render(<SkinStoreSheet onClose={() => {}} />)
     const shots = [...container.querySelectorAll('.skin-card-shot')]
     // 顺序跟皮肤目录（platform/skin-catalog.ts）一致，2026-11-14 末两位换过次序。
-    expect(shots.map(shot => shot.getAttribute('data-skin'))).toEqual(['graphite', 'paper', 'nocturne', 'newsprint', 'endfield', 'claude', 'matrix', 'xp', 'deep-current', 'mint', 'pink-sakura', 'summer-liquid-glass', 'furina', 'minecraft', 'trading', 'cyber-night', 'wallpaper-exclusive', 'whale-song', 'harbor', 'war-thunder', 'blue-fantasy', 'dragon-heir', 'maid-atelier', 'whale-mom'])
+    expect(shots.map(shot => shot.getAttribute('data-skin'))).toEqual(['graphite', 'paper', 'nocturne', 'newsprint', 'endfield', 'claude', 'matrix', 'xp', 'deep-current', 'mint', 'pink-sakura', 'summer-liquid-glass', 'furina', 'minecraft', 'trading', 'cyber-night', 'wallpaper-exclusive', 'whale-song', 'harbor', 'war-thunder', 'blue-fantasy', 'dragon-heir', 'maid-atelier', 'whale-mom', 'gruvbox-dark', 'nord', 'dracula', 'everforest', 'solarized-light', 'rose-pine-dawn'])
   })
 })

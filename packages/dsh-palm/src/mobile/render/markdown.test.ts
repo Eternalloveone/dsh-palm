@@ -232,8 +232,8 @@ describe('renderMarkdown', () => {
     expect(html).toContain('<ul><li>a</li><li>b</li></ul>')
     expect(html).toContain('<ol><li>x</li><li>y</li></ol>')
     expect(html).toContain('<blockquote><p>quote</p></blockquote>')
-    expect(html).toContain('<thead><tr><th>h1</th><th>h2</th></tr></thead>')
-    expect(html).toContain('<td>c1</td><td>c2</td>')
+    expect(html).toContain('<thead><tr><th><span class="chat-md-cell">h1</span></th><th><span class="chat-md-cell">h2</span></th></tr></thead>')
+    expect(html).toContain('<td><span class="chat-md-cell">c1</span></td><td><span class="chat-md-cell">c2</span></td>')
   })
 
   it('normalizes CRLF and keeps user-visible text intact', () => {

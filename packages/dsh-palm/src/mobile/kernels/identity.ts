@@ -66,13 +66,17 @@ export function rowKey(row: IdentifiableRow): RowKey {
  *
  * 没有需要补的行时返回**原数组**（保持引用，避免多余重渲染）。
  */
-export function normalizeTurnNumbers<T extends IdentifiableRow>(rows: readonly T[]): readonly T[] {
+export function normalizeTurnNumbers<T extends IdentifiableRow>(
+  rows: readonly T[],
+  isTransparentUser?: (row: T) => boolean,
+): readonly T[] {
   let carried: number | undefined
   let out: T[] | undefined
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i]!
     if (row.kind === 'user') {
-      carried = undefined
+      // 不可见的注入 user 行（time-context / dsh-mnemon / …）屏幕不画，也不该打断沿用。
+      if (isTransparentUser?.(row) !== true) carried = undefined
       continue
     }
     if (row.kind !== 'assistant') continue

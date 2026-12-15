@@ -10,7 +10,7 @@
  *
  * @module dsh-palm/mobile/views/chat/lib/reading-projection
  */
-import type { RenderMessage } from '../../../render/messages.ts'
+import { isInvisibleUserRow, type RenderMessage } from '../../../render/messages.ts'
 import { localTurnEntries, mergeTurnEntries, parseTurnOutline, type TurnEntry } from '../../../session/turn-outline.ts'
 
 export interface ReadingProjectionInput {
@@ -72,6 +72,7 @@ export function projectReading(input: ReadingProjectionInput): ReadingProjection
     const message = messages[index]
     if (message === undefined) continue
     if (message.kind === 'user') {
+      if (isInvisibleUserRow(message)) continue
       lastUserIndex = index
       const at = message.time
       if (typeof at === 'number' && Number.isFinite(at) && (lastUserAt === undefined || at > lastUserAt)) lastUserAt = at

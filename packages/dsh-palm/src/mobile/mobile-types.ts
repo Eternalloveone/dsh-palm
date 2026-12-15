@@ -30,6 +30,9 @@ export interface ChatPage {
    *  events constantly, so an "open" boundary whose newest event is old belongs
    *  to a finished turn whose turn/end frame never arrived. */
   lastEventAt?: number
+  /** Host wall-clock time (epoch ms) when the host built this response.
+   *  Used to calibrate the phone's host clock immediately on page load. */
+  serverNow?: number
   /** 这一轮还开着吗：true＝最后一条边界是 turn/start，false＝turn/end，缺席＝这一页
    *  根本没见到边界（不知道）。**不能**把缺席当成 false：一轮工具跑二十几步时，几十帧
    *  的尾切里全是工具事件，边界还在更远处——那样会把正跑着的一轮判成已完成。 */

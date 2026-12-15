@@ -7,7 +7,7 @@
  */
 
 import { history as fetchHistory, logTail, readChat, sessionState, turnOutlineOf, type ChatOpenExtras, type ChatOpenInclude, type ChatPage } from '../api.ts'
-import { EventFolder, foldEvents, foldTodoSnapshot, lastOpenTurnStartTime, type RenderMessage, type TodoSnapshot } from '../render/messages.ts'
+import { EventFolder, dedupeById, foldEvents, foldTodoSnapshot, isInvisibleUserRow, lastOpenTurnStartTime, type RenderMessage, type TodoSnapshot } from '../render/messages.ts'
 import type { SessionProjectionsBlock } from '../../api-proxy-types'
 import { saveCachedHistory, loadCachedHistory } from '../session/history-cache.ts'
 import { canSkipEntryRead, noteChatSynced, bustChatSync } from '../session/chat-sync-ledger.ts'
@@ -43,6 +43,8 @@ export interface ChatPageResult {
   /** 日志里最后一条事件的宿主时间（尾页直读才有）。判「这一轮是不是被打断」要多一条
    *  静默证据：名单说不跑 + 日志彻底静默，才算死掉；只有名单说不跑可能只是名单滞后。 */
   lastEventAt?: number
+  /** 宿主构建响应时的墙上时间；若来自网络，已用 RTT/2 补到“本地收到这一刻”的估计。 */
+  serverNow?: number
 }
 
 /** The fallback fold of a raw history page (host lacks/refused readChat). */
@@ -89,7 +91,13 @@ function foldChatPage(page: ChatPage, isTail: boolean): ChatPageResult {
     ...(page.projections === undefined ? {} : { projections: page.projections }),
     ...(isTail && page.turnStartAt !== undefined ? { turnStartAt: page.turnStartAt } : {}),
     ...(page.extras === undefined ? {} : { extras: page.extras }),
+    ...(page.serverNow === undefined ? {} : { serverNow: page.serverNow }),
   }
+}
+
+/** 单调毫秒：给 RTT 估算用（没有 performance 的环境退回 Date.now）。 */
+function monoNow(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()
 }
 
 /** 尾部直读之后，多久才去宿主补权威页（避开首屏那段弱网带宽）。 */
@@ -171,7 +179,9 @@ async function entryOrTail(
     return foldChatPage(tail, true)
   }
   try {
+    const startedAt = monoNow()
     const entry = await sessionState(sessionId, { maxRows: rows, windowBytes })
+    const rttMs = monoNow() - startedAt
     const entryRows = entry.rows
     // 老宿主会忽略 maxRows 只回一页（25 行）：那不算"取够"，补一次 logTail 把行数拉回来。
     if (Array.isArray(entryRows) && entryRows.length > 0) {
@@ -198,6 +208,7 @@ async function entryOrTail(
           : { projections: entry.projections as SessionProjectionsBlock }),
         ...(entry.turn?.turnStartAt === undefined ? {} : { turnStartAt: entry.turn.turnStartAt }),
         ...(entry.turn?.lastEventAt === undefined ? {} : { lastEventAt: entry.turn.lastEventAt }),
+        ...(entry.serverNow === undefined ? {} : { serverNow: entry.serverNow + rttMs / 2 }),
         goal: entry.goal,
         ...(entry.goalActivation === undefined ? {} : { goalActivation: entry.goalActivation }),
         entrySnapshot: true,
@@ -247,6 +258,51 @@ async function historyOrFoldChat(
 }
 
 
+/** 首屏补页上限：最多再往前翻两页，就把手上这份交出去（首屏不能被补页拖住）。 */
+const ENTRY_USER_ROW_PAGES = 2
+
+/** 「用户自己说的话」＝可见的 user 行；注入行（time-context / dsh-mnemon / …）kind 也是 user 但不画气泡。 */
+const isRealUserRow = (row: RenderMessage): boolean => row.kind === 'user' && !isInvisibleUserRow(row)
+
+/**
+ * 首屏必须有用户自己的一句话（2026-12-04，用户第三次报「我发的话不见了」）。
+ *
+ * 宿主尾页是按**字节窗口**切的（512 KB，测速快时才 2 MB），切点不保证落在轮次开头。
+ * 切在某一轮中间时，页里只剩助手的回复与工具卡 —— 开启这一轮的那条用户消息**根本
+ * 不在数据里**，界面上就是「气泡整体消失」，而且不像滚动/样式问题那样能靠操作唤回。
+ *
+ * 这里最多往前补两页，直到页里出现一条 user 行；补不到（老宿主、日志坏了、页已到头）
+ * 就按原样返回 —— 宁可显示半轮，也不能让首屏卡在补页上。
+ */
+async function ensureUserRow(
+  sessionId: string,
+  page: ChatPageResult,
+  maxRows: number | undefined,
+  signal: AbortSignal | undefined,
+  include: readonly ChatOpenInclude[] | undefined,
+): Promise<ChatPageResult> {
+  if (page.rows.some(isRealUserRow)) return page
+  let current = page
+  for (let i = 0; i < ENTRY_USER_ROW_PAGES; i++) {
+    const first = current.rows[0]
+    if (first === undefined) return current
+    let older: ChatPageResult
+    try {
+      // 锚在页首之前：`startSeq` 是这一行覆盖的起点，用它翻页不会漏掉跨页的那一轮。
+      const before = first.startSeq ?? first.seq
+      older = foldChatPage(await readChat(sessionId, before, maxRows, signal, include), false)
+    } catch {
+      return current
+    }
+    if (older.rows.length === 0) return current
+    const merged = dedupeById([...older.rows, ...current.rows])
+    current = { ...current, rows: merged }
+    if (merged.some(isRealUserRow)) return current
+    if (older.hasMore === false) return current
+  }
+  return current
+}
+
 export async function loadChatPage(
   sessionId: string,
   beforeSeq?: number,
@@ -294,7 +350,7 @@ export async function loadChatPage(
       // fast 尾读按**字节窗口**切，常常只回来一行，而且它自报的 hasMore 不可信（实测 false）：
       // 于是 auto-extend 不会跑，入口页永远停在某一轮中间 —— 首屏一条用户消息都没有，
       // 用户看到的就是「我发的话不见了」（2026-11-16 真机）。这里按同一条规则补到一条。
-      const opening = fast
+      const opening = await ensureUserRow(sessionId, fast, maxRows, signal, include)
       // 快路径的结果先落缓存：下一次打开直接命中，不必再解日志。
       void saveCachedHistory(sessionId, opening)
       // 账本：这一场从网络同步过了（之后有没有新帧由 ChatView 的帧订阅记账）。
@@ -353,9 +409,14 @@ export async function loadChatPage(
       // 旧宿主没有这条通道，或者日志不在预期位置：走原来的路径。
       signal?.throwIfAborted()
       try {
-        return foldChatPage(await readChat(sessionId, undefined, maxRows, signal, include), true)
+        const startedAt = monoNow()
+        const raw = await readChat(sessionId, undefined, maxRows, signal, include)
+        const page = foldChatPage(raw, true)
+        const timed = raw.serverNow === undefined ? page : { ...page, serverNow: raw.serverNow + (monoNow() - startedAt) / 2 }
+        return await ensureUserRow(sessionId, timed, maxRows, signal, include)
       } catch (error) {
-            return await historyOrFoldChat(sessionId, undefined, maxRows, signal, include, true)
+        const page = await historyOrFoldChat(sessionId, undefined, maxRows, signal, include, true)
+        return await ensureUserRow(sessionId, page, maxRows, signal, include)
       }
     }
   }

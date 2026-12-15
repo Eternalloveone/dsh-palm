@@ -29,19 +29,26 @@ export async function loadTaskFeed(): Promise<TaskFeed> {
   return { sessions: sessions as TaskFeed['sessions'], running: running as TaskFeed['running'] }
 }
 
+/** 按 id 回查出来的一条会话元信息（有哪项填哪项）。 */
+export interface SessionMeta {
+  cwd?: string
+  title?: string
+}
+
 /**
- * 按会话 id 补一份「工作目录索引」（只补首页里没有的那些）。
+ * 按会话 id 补「工作目录 + 标题」索引（只补首页里没有的那些）。
  *
- * 「刚完成」的行来自宿主的收工账本：它只有 id / 标题 / 耗时 / 结果，**没有 cwd**。
- * 而工作区名只在 session.list 里，所以要按 id 回查。翻页上限 3 页 —— 任务页每 5 秒
+ * 「刚完成」的行来自宿主的收工账本：它只有 id / 耗时 / 结果 —— cwd 与标题都可能缺
+ * （宿主记账时 roster 缓存不在就写空标题，见 mobile-api 的 titleForSession）。
+ * 而工作区名与真标题都在 session.list 里，所以要按 id 回查。翻页上限 3 页 —— 任务页每 5 秒
  * 刷一次，翻页必须有界；调用方也会把已经查到的 id 缓存住，正常情况这里一次都不翻。
  *
- * @param ids - 要查 cwd 的会话 id
- * @returns id → cwd（查不到的不会出现在 map 里）
+ * @param ids - 要查 cwd / 标题的会话 id
+ * @returns id → { cwd?, title? }（查不到的不会出现在 map 里）
  */
-export async function loadCwdIndex(ids: readonly string[]): Promise<Map<string, string>> {
+export async function loadSessionMetaIndex(ids: readonly string[]): Promise<Map<string, SessionMeta>> {
   const want = new Set(ids.map(id => String(id)))
-  const found = new Map<string, string>()
+  const found = new Map<string, SessionMeta>()
   let cursor: string | undefined
   for (let round = 0; round < 3 && want.size > 0; round += 1) {
     const page = await listSessions(cursor).catch(() => undefined)
@@ -49,10 +56,12 @@ export async function loadCwdIndex(ids: readonly string[]): Promise<Map<string, 
     for (const item of page.items ?? []) {
       const id = String(item.sessionId)
       if (!want.has(id)) continue
-      const cwd = item.cwd
-      if (typeof cwd !== 'string' || cwd === '') continue
-      found.set(id, cwd)
-      want.delete(id)
+      const meta: SessionMeta = found.get(id) ?? {}
+      if (typeof item.cwd === 'string' && item.cwd !== '') meta.cwd = item.cwd
+      const title = item.projections?.values?.title
+      if (typeof title === 'string' && title.trim() !== '') meta.title = title
+      found.set(id, meta)
+      if (meta.cwd !== undefined || meta.title !== undefined) want.delete(id)
     }
     if (page.hasMore !== true || page.nextCursor === undefined) break
     cursor = page.nextCursor

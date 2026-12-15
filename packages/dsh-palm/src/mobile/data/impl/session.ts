@@ -90,6 +90,8 @@ export async function sessionState(
   /** 目标投影（与 mobile.goal 同一个形状），同一切面下发。 */
   goal?: unknown
   goalActivation?: 'armed' | 'disarmed'
+  /** 宿主构建这份响应时的墙上时间（epoch ms）—— 手机端拿它（+ RTT/2）校准宿主时钟。 */
+  serverNow?: number
   /** 最新一份 todo/write 快照（宿主折叠窗口里最新的那条）。 */
   todo?: { seq: number; items: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> }
   asOf: number

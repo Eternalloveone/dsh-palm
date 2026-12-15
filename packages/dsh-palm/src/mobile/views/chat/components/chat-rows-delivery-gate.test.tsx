@@ -23,7 +23,6 @@ function viewOf(over: Partial<ChatRowsView> = {}): ChatRowsView {
     liveClockTick: 0,
     settledOf: () => true,
     isRowRunning: () => false,
-    timeFlags: [],
     running: false,
     activeTurn: undefined,
     newestCardTurn: undefined,
@@ -162,5 +161,14 @@ describe('画面自洽', () => {
       <ChatRows {...viewOf({ messages: [assistant(1)], delivery: delivery(1), running: false, runningKnown: true })} />,
     )
     expect(container.querySelectorAll('.chat-turn-tail')).toHaveLength(1)
+  })
+})
+
+describe('隐藏注入行不算内容（2026-12-15 白盒复核）', () => {
+  it('屏幕上只有隐藏注入行：不画交付卡，照常显示空态', () => {
+    const injected = { id: 'inj-1', kind: 'user', text: 'Time sampled', seq: 1, time: AT, sourceKind: 'time-context' } as never
+    const { container } = render(<ChatRows {...viewOf({ messages: [injected], delivery: delivery(1) })} />)
+    expect(container.querySelectorAll('.chat-turn-tail')).toHaveLength(0)
+    expect(container.querySelector('.chat-typing')).not.toBeNull()
   })
 })

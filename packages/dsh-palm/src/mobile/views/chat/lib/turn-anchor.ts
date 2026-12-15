@@ -6,7 +6,7 @@
  *
  * @module dsh-palm/mobile/views/chat/lib/turn-anchor
  */
-import type { RenderMessage } from '../../../render/messages.ts'
+import { isInvisibleUserRow, type RenderMessage } from '../../../render/messages.ts'
 import { newestFoldTurn } from '../state/stream-state.ts'
 
 /**
@@ -32,6 +32,7 @@ export function newestTurnAnchor(messages: readonly RenderMessage[]): number | u
   let lastUser: number | undefined
   for (const message of messages) {
     if (message.kind === 'user') {
+      if (isInvisibleUserRow(message)) continue
       // 用户行不带 turn 字段（见 newestFoldTurn 的注释），所以只能拿"最后一条"。
       const at = typeof message.time === 'number' && Number.isFinite(message.time) ? message.time : undefined
       if (at !== undefined && (lastUser === undefined || at > lastUser)) lastUser = at
@@ -68,6 +69,7 @@ export function lastUserMessageAt(messages: readonly RenderMessage[]): number | 
   let at: number | undefined
   for (const message of messages) {
     if (message.kind !== 'user') continue
+    if (isInvisibleUserRow(message)) continue
     if (typeof message.time !== 'number' || !Number.isFinite(message.time)) continue
     if (at === undefined || message.time > at) at = message.time
   }
