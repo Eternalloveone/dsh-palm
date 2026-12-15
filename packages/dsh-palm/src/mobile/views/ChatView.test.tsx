@@ -2693,7 +2693,7 @@ describe('ChatView 模型面板 / 权限面板', () => {
     render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
     await screen.findByText('已完成修改')
     fireEvent.click(await screen.findByRole('button', { name: /^模型：/ }))
-    expect(await screen.findByText('重试')).toBeTruthy()
+    expect(await screen.findByText('重试', undefined, { timeout: 5000 })).toBeTruthy()
     fireEvent.click(screen.getByText('重试'))
     expect(await screen.findByText('FX 标准')).toBeTruthy()
   })

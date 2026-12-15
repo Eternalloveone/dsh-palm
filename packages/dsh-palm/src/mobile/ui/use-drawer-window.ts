@@ -27,7 +27,7 @@ export interface DrawerWindow {
   /** 这一次要画多少行（已经保证包含当前会话那一行）。 */
   limit: number
   /** 列表滚动容器；交给 IntersectionObserver 当 root。 */
-  listRef: React.RefObject<HTMLDivElement>
+  listRef: React.RefObject<HTMLDivElement | null>
   /** 挂在列表末尾的哨兵：滚到它附近就补一页。 */
   sentinelRef: (node: HTMLDivElement | null) => void
 }

@@ -12,7 +12,7 @@
  * @module dsh-palm/mobile/run-status
  */
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type JSX } from 'react'
 import type { JobView } from '../../api-proxy-types'
 import { formatRunDuration } from '../session/run-detail.ts'
 import { Sheet } from '../ui/sheet.tsx'

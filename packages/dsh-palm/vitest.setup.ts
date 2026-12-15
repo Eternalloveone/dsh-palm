@@ -57,3 +57,10 @@ if (typeof window !== 'undefined' && window.localStorage === undefined) {
     configurable: true,
   })
 }
+
+// jsdom 31 added window.matchMedia; suites written on jsdom 29 assume it is
+// absent (they assert the static/no-animation path). Drop it so those paths
+// stay testable; tests that want a MediaQueryList define their own stub.
+if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+  Reflect.deleteProperty(window, 'matchMedia')
+}
