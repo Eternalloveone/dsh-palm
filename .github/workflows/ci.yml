@@ -14,7 +14,14 @@ jobs:
     # Mirrored locally by `pnpm verify` (packages/dsh-palm/scripts/verify.mjs),
     # which runs these same steps before a commit instead of after a push.
     steps:
+      # Full history: the `commitlint` step in `pnpm verify` resolves a base
+      # (`origin/main` or `HEAD~1`); a depth-1 PR checkout has neither, so
+      # `git rev-list HEAD~1..HEAD` dies with "unknown revision" (PR #15,
+      # 2026-12-15). `release-preflight` already fetches full history for the
+      # same reason.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: pnpm/action-setup@v6
         with:
           version: 11.7.0
