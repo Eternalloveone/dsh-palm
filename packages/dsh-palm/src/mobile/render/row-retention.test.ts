@@ -13,6 +13,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { preferRicherRows, type RenderMessage } from './messages.ts'
+import { processModel } from './process-rows.ts'
 
 const row = (part: Partial<RenderMessage> & { id: string; seq: number }): RenderMessage => ({
   kind: 'assistant',
@@ -84,5 +85,86 @@ describe('换页保留判据', () => {
     const merged = preferRicherRows([same], [row({ id: 'x', seq: 10, turn: 1, step: 1, text: '一样的内容' })])
 
     expect(merged).toHaveLength(1)
+  })
+
+  it('正文与步骤数组必须同侧：不许拼出 text 完整、stepTexts 末项为空的坏行', () => {
+    // 截图现场：多条用户气泡挤在一起、助手行消失。根因是 mergeRows 只护住更长的 text，
+    // 却让另一侧的 stepTexts 覆盖 → processModel 的 answer=undefined。
+    const flow = [
+      { kind: 'text' as const, text: '先看结构', seq: 10 },
+      { kind: 'text' as const, text: '过程', seq: 20 },
+      { kind: 'text' as const, text: '改完了', seq: 30 },
+    ]
+    const before = row({
+      id: 'a', seq: 30, turn: 5, step: 2, text: '先看结构\n\n改完了',
+      stepSeqs: [10, 20, 30], stepTexts: ['先看结构', '过程', '改完了'], flow,
+    })
+    const after = row({
+      id: 'a', seq: 30, turn: 5, step: 2, text: '先看结构\n\n改完',
+      stepSeqs: [10, 20, 30], stepTexts: ['先看结构', '过程', ''], flow,
+    })
+
+    const merged = preferRicherRows([before], [after])
+    expect(merged[0]?.text).toBe('先看结构\n\n改完了')
+    expect(merged[0]?.stepTexts).toEqual(['先看结构', '过程', '改完了'])
+    expect(processModel(merged[0]!).answer).toBe('改完了')
+  })
+
+  it('步骤更多的版本就是更完整的内容，不被另一侧更长的 text 拼坏', () => {
+    const before = row({
+      id: 'a', seq: 30, turn: 5, step: 2, text: '短\n\n答案',
+      stepSeqs: [10, 30], stepTexts: ['短', '答案'],
+    })
+    const after = row({
+      id: 'a', seq: 30, turn: 5, step: 2, text: '只有一步但很长的文字',
+      stepSeqs: [10], stepTexts: ['只有一步但很长的文字'],
+    })
+    const merged = preferRicherRows([before], [after])
+    expect(merged[0]?.stepTexts).toEqual(['短', '答案'])
+    expect(processModel(merged[0]!).answer).toBe('答案')
+  })
+
+  it('空数组不清空交付/计划；更完整的 reasoning / searchText 保留；failed/maxTokens 取 OR', () => {
+    const before = row({
+      id: 'a', seq: 10, turn: 1, text: '答案', reasoning: '想了很久', searchText: '答案 想了很久',
+      deliverables: [{ path: 'report.md', description: '报告' }], produced: ['x.ts'],
+      plan: { items: [{ content: '做', status: 'completed' }] }, failed: true, maxTokens: true,
+    })
+    const after = row({
+      id: 'a', seq: 10, turn: 1, text: '答案', reasoning: '', searchText: '答案',
+      deliverables: [], produced: [], plan: { items: [] }, failed: false,
+    })
+    const merged = preferRicherRows([before], [after])[0]!
+    expect(merged.reasoning).toBe('想了很久')
+    expect(merged.searchText).toBe('答案 想了很久')
+    expect(merged.deliverables).toEqual(before.deliverables)
+    expect(merged.produced).toEqual(['x.ts'])
+    expect(merged.plan?.items).toHaveLength(1)
+    expect(merged.failed).toBe(true)
+    expect(merged.maxTokens).toBe(true)
+  })
+
+  it('同 id 不同身份走 heavierRow：内容必须整侧来自 heavy，不能残留 light 的 stepTexts', () => {
+    const heavy = row({ id: 'same', seq: 10, turn: 1, step: 1, text: '答案', stepSeqs: [10, 11] })
+    const light = row({ id: 'same', seq: 20, turn: 2, step: 1, text: '其他', stepSeqs: [20], stepTexts: ['别的'] })
+    const merged = preferRicherRows([heavy], [light])
+    expect(merged).toHaveLength(1)
+    expect(merged[0]?.stepSeqs).toEqual([10, 11])
+    expect(merged[0]?.stepTexts).toBeUndefined()
+    expect(processModel(merged[0]!).answer).toBe('答案')
+  })
+
+  it('同长但内容不同（flow 文案 / tool arguments）也必须生成新行，不能复用旧对象', () => {
+    const before = row({
+      id: 'a', seq: 1, text: '答案', flow: [{ kind: 'text', text: '旧文案', seq: 2 }],
+      tools: [{ callId: 'c1', name: 'bash', state: 'ok', arguments: '"aa"' }],
+    })
+    const after = row({
+      id: 'a', seq: 1, text: '答案', flow: [{ kind: 'text', text: '新文案', seq: 2 }],
+      tools: [{ callId: 'c1', name: 'bash', state: 'ok', arguments: '"bb"' }],
+    })
+    const merged = preferRicherRows([before], [after])
+    expect(merged[0]?.flow?.[0]).toMatchObject({ kind: 'text', text: '新文案' })
+    expect(merged[0]?.tools?.[0]?.arguments).toBe('"bb"')
   })
 })

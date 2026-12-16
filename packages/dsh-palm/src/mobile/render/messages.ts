@@ -1846,6 +1846,27 @@ function mergeRows(before: RenderMessage, row: RenderMessage): RenderMessage {
       ...tools,
       ...(before.tools ?? []).filter(old => !tools.some(tool => tool.callId === old.callId)),
     ]
+  /*
+   * 正文、stepTexts、stepSeqs、flow 是**同一份内容的四个视图**，必须来自同一侧。
+   *
+   * 2026-12-16 真机：截图里多条用户气泡挤在一起，助手行不见了。日志里正文都在；
+   * 原因是 mergeRows 以前只护住「更长的 text」，却让 `...row` 把另一侧的
+   * stepTexts/stepSeqs 盖过来 → text 完整、stepTexts 末项是空串 →
+   * processModel 判 answer=undefined；旧轮的过程卡又被 hideHistoricalProcessCards
+   * 隐藏 → 整条助手行渲染成空，只剩用户气泡。
+   *
+   * 步骤数组更多的那一侧是更完整的内容；两份步数相同（或都没有步骤数组）时，
+   * 才沿用“页说新内容用页、截断前缀留旧正文”的旧规则。选好一侧后四个字段
+   * 一起取/一起不要，跨侧拼接会再造出“text 与 stepTexts 对不上”的坏行。
+   */
+  const beforeSteps = before.stepSeqs?.length ?? 0
+  const rowSteps = row.stepSeqs?.length ?? 0
+  const keepBeforeText = row.text === ''
+    || (before.text !== '' && row.text !== '' && row.text.length < before.text.length
+      && before.text.startsWith(row.text))
+  const contentSource = beforeSteps !== rowSteps
+    ? (beforeSteps > rowSteps ? before : row)
+    : (keepBeforeText ? before : row)
   const richer: RenderMessage = {
     ...before,
     ...row,
@@ -1856,28 +1877,44 @@ function mergeRows(before: RenderMessage, row: RenderMessage): RenderMessage {
     // 不补的话下游认不出「这一行属于正在跑的第 98 轮」，过程卡的状态与秒表都会丢。
     ...(row.turn === undefined && before.turn !== undefined ? { turn: before.turn } : {}),
     ...(row.step === undefined && before.step !== undefined ? { step: before.step } : {}),
-    // 正文只增不减：页常常是**重叠窗口**，同一行会给一份截断版（比如只到这一页的
-    // 边界），拿它覆盖屏幕上的完整版 = 正文「往回缩」闪一下。前缀关系时保留长的。
-    ...(row.text === '' && before.text !== '' ? { text: before.text } : {}),
-    ...(row.text !== '' && before.text !== '' && row.text.length < before.text.length
-      && before.text.startsWith(row.text)
-      ? { text: before.text }
-      : {}),
     ...(unionTools !== undefined && unionTools.length > 0 ? { tools: unionTools } : {}),
-    ...(row.reasoning === undefined && before.reasoning !== undefined ? { reasoning: before.reasoning } : {}),
-    ...(row.flow === undefined && before.flow !== undefined ? { flow: before.flow } : {}),
-    ...(row.deliverables === undefined && before.deliverables !== undefined ? { deliverables: before.deliverables } : {}),
-    ...(row.produced === undefined && before.produced !== undefined ? { produced: before.produced } : {}),
+    ...(row.deliverables === undefined || row.deliverables.length === 0
+      ? (before.deliverables !== undefined && before.deliverables.length > 0 ? { deliverables: before.deliverables } : {})
+      : {}),
+    ...(row.produced === undefined || row.produced.length === 0
+      ? (before.produced !== undefined && before.produced.length > 0 ? { produced: before.produced } : {})
+      : {}),
     // 计划是客户端折叠时才挂上去的（宿主的页窗口里常常没有 todo/write）：页那份缺了
     // 就留屏幕上这份，否则一换页胶囊就没了。
-    ...(row.plan === undefined && before.plan !== undefined ? { plan: before.plan } : {}),
+    ...((row.plan === undefined || row.plan.items.length === 0)
+      ? (before.plan !== undefined && before.plan.items.length > 0 ? { plan: before.plan } : {})
+      : {}),
     ...(row.durationMs === undefined && before.durationMs !== undefined ? { durationMs: before.durationMs } : {}),
+    ...(before.failed === true || row.failed === true ? { failed: true } : {}),
+    ...(before.maxTokens === true || row.maxTokens === true ? { maxTokens: true } : {}),
     // 跨度取并集：页把一轮切在中间时，两版各覆盖半截（半截行 1136 起、整回合行
     // 1137 起）。只让页那份说话会把起点的更早半截丢掉，搜索命中就落到一段没画的正文上。
     ...(Math.min(before.startSeq ?? before.seq, row.startSeq ?? row.seq) === (row.startSeq ?? row.seq)
       ? {}
       : { startSeq: Math.min(before.startSeq ?? before.seq, row.startSeq ?? row.seq) }),
     ...(Math.max(before.seq, row.seq) === row.seq ? {} : { seq: Math.max(before.seq, row.seq) }),
+  }
+  const content = richer as unknown as Record<string, unknown>
+  for (const key of ['text', 'stepSeqs', 'stepTexts', 'flow'] as const) {
+    if (contentSource[key] === undefined) delete content[key]
+    else content[key] = contentSource[key]
+  }
+  // 思考与搜索索引是附属展示/索引信息：选中的内容侧缺了就用另一侧的，不能因
+  // “选了更完整正文”把原有思考/搜索文本清空；但内容侧有值时必须整份跟随它。
+  const fallbackSource = contentSource === before ? row : before
+  for (const key of ['reasoning', 'searchText'] as const) {
+    const primary = contentSource[key]
+    const secondary = fallbackSource[key]
+    const value = primary === undefined || (secondary !== undefined && secondary.length > primary.length)
+      ? secondary
+      : primary
+    if (value === undefined) delete content[key]
+    else content[key] = value
   }
   // 内容没变就复用屏幕上那个对象：React 的 memo 挡住整行重绘。
   return sameRowContent(before, richer) ? before : richer
@@ -1895,13 +1932,17 @@ function heavierRow(left: RenderMessage, right: RenderMessage): RenderMessage {
     const flowLen = (row.flow ?? []).reduce((sum, part) => sum + ((part as { text?: string }).text ?? '').length, 0)
     return (row.stepSeqs?.length ?? 0) * 1_000_000 + flowLen + row.text.length + (row.reasoning ?? '').length
   }
-  const heavy = weight(right) > weight(left) ? right : left
+  const leftSteps = left.stepSeqs?.length ?? 0
+  const rightSteps = right.stepSeqs?.length ?? 0
+  const heavy = leftSteps !== rightSteps
+    ? (leftSteps > rightSteps ? left : right)
+    : (weight(right) > weight(left) ? right : left)
   const light = heavy === left ? right : left
   const heavyTools = heavy.tools
   const tools = heavyTools === undefined
     ? light.tools
     : [...heavyTools, ...(light.tools ?? []).filter(old => !heavyTools.some(tool => tool.callId === old.callId))]
-  return {
+  const combined: RenderMessage = {
     ...light,
     ...heavy,
     seq: Math.max(left.seq, right.seq),
@@ -1912,6 +1953,23 @@ function heavierRow(left: RenderMessage, right: RenderMessage): RenderMessage {
     ...(left.failed === true || right.failed === true ? { failed: true } : {}),
     ...(left.maxTokens === true || right.maxTokens === true ? { maxTokens: true } : {}),
   }
+  // 与 mergeRows 同一不变量：内容字段必须整侧来自 heavy（步骤更多的版本），
+  // 不能留下 light 的残片（旧的 `{...light,...heavy}` 会在 heavy 缺字段时混拼）。
+  const merged = combined as unknown as Record<string, unknown>
+  for (const key of ['text', 'stepSeqs', 'stepTexts', 'flow'] as const) {
+    if (heavy[key] === undefined) delete merged[key]
+    else merged[key] = heavy[key]
+  }
+  for (const key of ['reasoning', 'searchText'] as const) {
+    const primary = heavy[key]
+    const secondary = light[key]
+    const value = primary === undefined || (secondary !== undefined && secondary.length > primary.length)
+      ? secondary
+      : primary
+    if (value === undefined) delete merged[key]
+    else merged[key] = value
+  }
+  return combined
 }
 
 /**
@@ -1921,7 +1979,10 @@ function heavierRow(left: RenderMessage, right: RenderMessage): RenderMessage {
  */
 function sameRowContent(left: RenderMessage, right: RenderMessage): boolean {
   const toolKey = (row: RenderMessage): string => (row.tools ?? [])
-    .map(tool => `${tool.callId}\u0002${tool.name}\u0002${tool.state}\u0002${(tool.arguments ?? '').length}\u0002${tool.view === undefined ? 0 : 1}`)
+    .map(tool => `${tool.callId}\u0002${tool.name}\u0002${tool.state}\u0002${tool.arguments ?? ''}\u0002${tool.view === undefined ? '' : JSON.stringify(tool.view)}`)
+    .join('\u0002')
+  const flowKey = (row: RenderMessage): string => (row.flow ?? [])
+    .map(part => part.kind === 'tool' ? `c:${part.callId}` : `${part.kind}:${part.seq ?? ''}:${part.text}`)
     .join('\u0002')
   return left.id === right.id
     && left.kind === right.kind
@@ -1938,12 +1999,17 @@ function sameRowContent(left: RenderMessage, right: RenderMessage): boolean {
     && left.turnStartAt === right.turnStartAt
     && left.firstSeenAt === right.firstSeenAt
     && left.startSeq === right.startSeq
-    && (left.flow?.length ?? 0) === (right.flow?.length ?? 0)
+    && flowKey(left) === flowKey(right)
     && toolKey(left) === toolKey(right)
-    && (left.deliverables ?? []).map(item => item.path).join('\u0002') === (right.deliverables ?? []).map(item => item.path).join('\u0002')
+    && JSON.stringify(left.deliverables ?? null) === JSON.stringify(right.deliverables ?? null)
     && (left.produced ?? []).join('\u0002') === (right.produced ?? []).join('\u0002')
-    && (left.images ?? []).map(image => image.attachmentId).join('\u0002') === (right.images ?? []).map(image => image.attachmentId).join('\u0002')
-    && (left.stepTexts ?? []).length === (right.stepTexts ?? []).length
+    && JSON.stringify(left.images ?? null) === JSON.stringify(right.images ?? null)
+    && JSON.stringify(left.files ?? null) === JSON.stringify(right.files ?? null)
+    && JSON.stringify(left.plan ?? null) === JSON.stringify(right.plan ?? null)
+    && JSON.stringify(left.usage ?? null) === JSON.stringify(right.usage ?? null)
+    && left.toolSummary === right.toolSummary
+    && left.searchText === right.searchText
+    && (left.stepTexts ?? []).join('\u0002') === (right.stepTexts ?? []).join('\u0002')
     && (left.stepSeqs ?? []).join(',') === (right.stepSeqs ?? []).join(',')
 }
 
