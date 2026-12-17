@@ -14,7 +14,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { HostFinishedRun } from '../mobile-types.ts'
 import { cwdTail, toSessionView, type SessionView } from '../shared/session-view.ts'
-import { loadSessionMetaIndex, loadTaskFeed, type SessionMeta } from '../session/task-feed.ts'
+import { loadSessionMetaFromLog, loadSessionMetaIndex, loadTaskFeed, type SessionMeta } from '../session/task-feed.ts'
 import { clearHostFinishedRuns, fetchFinishedRuns } from '../data/usage.ts'
 import { finishedRuns } from '../session/recent-finished.ts'
 import { errorText } from '../shared/error-text.ts'
@@ -110,6 +110,8 @@ export function TasksView(props: TasksViewProps) {
   const cwdCache = useRef(new Map<string, string>())
   /** 会话 id → 真标题（session.list 的 projections.title）；账本标题为空时兜底。 */
   const titleCache = useRef(new Map<string, string>())
+  /** 已经用 readChat 查过日志投影的会话（归档/已删除的 id 不再每 5s 重查一次）。 */
+  const logMetaTried = useRef(new Set<string>())
 
   /** 拉一次：在跑的 id + 刚完成的记录 + 会话标题。 */
   const load = useCallback(async (): Promise<void> => {
@@ -147,6 +149,20 @@ export function TasksView(props: TasksViewProps) {
       if (missing.length > 0) {
         const extra = await loadSessionMetaIndex(missing).catch(() => new Map<string, SessionMeta>())
         for (const [id, meta] of extra) {
+          if (meta.cwd !== undefined) cwdCache.current.set(id, meta.cwd)
+          if (meta.title !== undefined) titleCache.current.set(id, meta.title)
+        }
+      }
+      // `session.list` 有意隐藏已归档会话 → 上面查不到。日志还在的话仍能读到
+      // projections.title / workingDirectory（只取 1 行）；否则「刚完成」只能落到短号。
+      const stillMissing = finished
+        .map(run => String(run.sessionId))
+        .filter(id => !titleCache.current.has(id) || !cwdCache.current.has(id))
+        .filter(id => !logMetaTried.current.has(id))
+      if (stillMissing.length > 0) {
+        for (const id of stillMissing) logMetaTried.current.add(id)
+        const fromLog = await loadSessionMetaFromLog(stillMissing).catch(() => new Map<string, SessionMeta>())
+        for (const [id, meta] of fromLog) {
           if (meta.cwd !== undefined) cwdCache.current.set(id, meta.cwd)
           if (meta.title !== undefined) titleCache.current.set(id, meta.title)
         }

@@ -7,7 +7,7 @@
  *
  * @module dsh-palm/mobile/session/task-feed
  */
-import { listSessions, runningSessions } from '../api.ts'
+import { listSessions, readChat, runningSessions } from '../api.ts'
 
 /** 任务页要的原料：一页会话 + 在跑的会话 id。 */
 export interface TaskFeed {
@@ -66,5 +66,35 @@ export async function loadSessionMetaIndex(ids: readonly string[]): Promise<Map<
     if (page.hasMore !== true || page.nextCursor === undefined) break
     cursor = page.nextCursor
   }
+  return found
+}
+
+/**
+ * 归档会话的「标题 + 工作目录」回查。
+ *
+ * `session.list` 有意隐藏已归档会话（[{@link loadSessionMetaIndex}] 因此查不到它们），
+ * 但「刚完成」账本还保留着这些会话 24 小时内的收工记录 → 标题回退到会话短号（如 `3a0b380f`）。
+ * 归档会话的日志还在：`mobile.readChat` 仍可读，它的 projections 里同时有 title 与
+ * workingDirectory。读 1 行只是顺带，首屏之外不额外占带宽。
+ *
+ * @param ids - 已归档/不在 session.list 里的会话 id
+ * @returns id → { cwd?, title? }（读不到的不放进 map）
+ */
+export async function loadSessionMetaFromLog(ids: readonly string[]): Promise<Map<string, SessionMeta>> {
+  const found = new Map<string, SessionMeta>()
+  await Promise.all(ids.map(async (rawId) => {
+    const id = String(rawId)
+    try {
+      const page = await readChat(id, undefined, 1)
+      const values = (page as { projections?: { values?: Record<string, unknown> } }).projections?.values
+      if (values === undefined) return
+      const meta: SessionMeta = {}
+      if (typeof values.title === 'string' && values.title.trim() !== '') meta.title = values.title
+      if (typeof values.workingDirectory === 'string' && values.workingDirectory !== '') meta.cwd = values.workingDirectory
+      if (meta.title !== undefined || meta.cwd !== undefined) found.set(id, meta)
+    } catch {
+      // 会话日志已被删除/读不了：这一行退回短号，不打断其他已完成的标题。
+    }
+  }))
   return found
 }
