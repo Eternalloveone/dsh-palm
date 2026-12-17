@@ -166,3 +166,13 @@ describe('虚拟窗口：读者不会被拽走', () => {
     expect(scroller.scrollTop).toBe(scroller.scrollHeight - VIEWPORT)
   })
 })
+
+it('尾部追加和换会话都不能当成向上补齐', () => {
+  const scroller = fakeScroller()
+  const { rerender } = renderWindow({ total: 60, scroller })
+  scroller.scrollTop = 700
+  act(() => rerender({ total: 61, scroller }))
+  expect(scroller.scrollTop).toBe(700)
+  act(() => rerender({ total: 120, sessionKey: 'b', scroller }))
+  expect(scroller.scrollTop).toBe(700)
+})

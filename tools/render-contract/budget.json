@@ -1,8 +1,8 @@
 {
   "scrollTopWrites": 4,
-  "layoutReads": 50,
-  "pxLiterals": 1228,
-  "chatViewLines": 4386,
+  "layoutReads": 37,
+  "pxLiterals": 1220,
+  "chatViewLines": 4012,
   "chatViewEffects": 25,
-  "cssLayers": 0
+  "cssLayers": 4
 }

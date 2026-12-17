@@ -108,6 +108,22 @@ function walkCss(css: string): { problems: string[]; ruleCount: number; atCount:
 }
 
 describe('mobileCss 结构自检', () => {
+  it('聊天滚动容器关闭浏览器原生锚定，由滚动所有者统一补偿位移', () => {
+    const source = stripComments(mobileCss)
+    const chatScroll = source.match(/\.chat-scroll\s*\{([^}]*)\}/s)?.[1] ?? ''
+    expect(chatScroll).toMatch(/\boverflow-anchor\s*:\s*none\s*;/)
+  })
+
+  it('聊天行保留有效的块高度，紧凑段落在流式与收尾后使用同一间距', () => {
+    const css = stripComments(mobileCss)
+    expect(css).toContain('@layer reset, tokens, base, components, screens, skins;')
+    expect(css).toContain('contain-intrinsic-block-size: auto var(--palm-chat-row-size)')
+    expect(css).toMatch(/--palm-chat-row-size:\s*calc\(var\(--palm-lh-body\) \* 1em\)/)
+    for (const selector of ['.chat-md-body p + p', '.chat-md .md-html + .md-html', '.chat-flow-text + .chat-md']) {
+      expect(css).toContain(selector + ' { margin-top: var(--palm-chat-paragraph-gap, var(--palm-s4)); }')
+    }
+  })
+
   it('每一块都能正常收尾（少一个括号会让后面整段静默失效）', () => {
     const { problems, ruleCount } = walkCss(mobileCss)
     expect(problems).toEqual([])

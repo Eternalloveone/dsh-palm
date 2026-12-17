@@ -37,7 +37,7 @@
 
 | # | 成因 | 证据（可复核） | 现有补丁（同类多份） |
 |---|---|---|---|
-| **C1** | **几何没有单一所有者**：聊天容器的 `scrollTop` 曾有 2 处写（`use-stick-to-bottom.ts` 与 `ChatView.tsx` 的 fallback —— 后者已在 S1.1 收口），另有 3 处写的是别的滚动体（输入框、推理正文）；**散落布局读 62 次 / 12 个文件**（ChatView 独占 33），滚动所有者内部另 10 次（允许）；浏览器原生锚定也没关 | `node tools/render-contract/check.mjs --verbose`；`150-chat.css:17` 仍是 `overflow-anchor: auto` | `chat-scroll-anchor.ts` / `use-stick-to-bottom` / `use-chat-scroll-follow` / `scroll-machine` —— **一条不变量、四个主人** |
+| **C1** | **几何没有单一所有者**：聊天容器的 `scrollTop` 曾有 2 处写（`use-stick-to-bottom.ts` 与 `ChatView.tsx` 的 fallback —— 后者已在 S1.1 收口），另有 3 处写的是别的滚动体（输入框、推理正文）；本轮静态检查剩余 37 处布局读；浏览器原生锚定已关闭，真机交互复核待做 | `node tools/render-contract/check.mjs --verbose`；`150-chat.css` 的 `.chat-scroll` 使用 `overflow-anchor: none` | `chat-scroll-anchor.ts` / `use-stick-to-bottom` / `use-chat-scroll-follow` / `scroll-machine` —— **一条不变量、四个主人** |
 | **C2** | **高度靠估算而非实测**：虚拟窗口用 `estimate()` 前缀和当内容总高、每帧重建 O(n) 数组；`content-visibility` 的门槛是 `KEEP_BOTTOM=10000`，单会话不足 1 万行时该机制**一行都不生效** —— 却是总高的第三个来源（**S2 已收口**：总高改由行高账本给，该分支已删） | `row-metrics.ts`（账本，按身份记实测高）、`use-row-window.ts` 的 `ResizeObserver` 接线 | 现在只剩两条：账本（实测优先）+ 手工 prepend 补偿 |
 | **C3** | **样式无层序**：82 个 CSS 按文件名拼接，"顺序即优先级"，`v21` 覆盖层 50KB，25 套皮肤后置叠加，**1671** 个 px 字面量、0 个 `@layer`/`:where`/容器查询 | 规则体 336,873 B（原件 524,478 B，差值是注释）；`370-v21.css` 50,384 B | 每加一屏/一皮肤就再追加一个覆盖文件 |
 | **C4** | **提交时机分散**：4839 行的 `ChatView` 里 28 个 `useEffect` 各自 setState；每帧同步读布局、每帧写缓存快照 | `views/ChatView.tsx`（4839 行 / 28 effect / 39 处布局读） | `recordSpan('render:rows')` 只能事后发现"慢"，不能防止"闪" |
@@ -195,7 +195,7 @@ node tools/render-contract/check.mjs --write      # 确认改善后，把上限�
 | **S1.1** | ✅ 2026-11-17 | 认领抽成 `stream/scroll-claim.ts`（点/区间两种形状）+ 6 条单测；搜索定位不再自己写 `scrollTop`，改走 `scrollToTarget(target,{smooth:true})` | `scrollTopWrites` 5→4（聊天容器只剩 1 条语句）；`tsc -b` 通过；认领/接线用例 9/9 |
 | **S1.2** | ✅ 2026-11-17 | 核过补页补偿路径：`use-chat-history` 的 `restorePrependScrollTop` 返回值本来就经 `setScrollTopProgrammatically` 落地，**不需要改**；定位收口后聊天容器写点 = 1 模块 / 1 条语句 | 闸门 `scrollTopWrites` 明细：聊天容器 1、输入框 2、推理正文 1 |
 | **S2** | ✅ 2026-11-17 | 行高从"每帧估"改成"**测到就用测到的**"：新增 `views/chat/lib/row-metrics.ts`（按位置身份记账、视口上方不收新值、亚像素抖动不重算），`use-row-window` 挂 `ResizeObserver` 把量到的高度并进账本，`MessageRow` 增 `data-row-key` | 总高与占位来自同一份账本；ChatView 261 条用例与窗口 2 条用例全绿 |
-| **S1.3** | ⏸ 阻塞 | `overflow-anchor: none` + 注释证据链改写 | **缺证据**：本机 `/m/` 返回 200 但没有 `PALM_PAIR`，跑不了 `verify:render` / `verify:visual`；不做无真机 A/B 的翻转 |
+| **S1.3** | ⚠️ 代码已落地，真机复核待做 | `.chat-scroll` 设为 `overflow-anchor: none`，滚动位移只由滚动所有者补偿 | 静态样式回归通过；当前缺少 `PALM_PAIR`，尚未完成 `verify:render` / `verify:visual` 与真机 A/B |
 | **S3–S4** | ⬜ | 见 §5 | — |
 
 ### S1.1 的根因（可复核的代码路径）
@@ -228,6 +228,9 @@ node tools/render-contract/check.mjs --write      # 确认改善后，把上限�
 
 **没做到的**：`overflow-anchor` 的关闭（S1.3）。本机 `/m/` 虽然返回 200，但没有 `PALM_PAIR`，
 `verify:render` / `verify:visual` 跑不起来；没有真机 A/B 就不翻这个开关 —— 它是唯一一条"改了可能更好也可能更坏"的项。
+
+> **2026-12-16 更新**：按滚动所有者负责补偿位移的现行实现，`.chat-scroll` 已改为
+> `overflow-anchor: none`，并新增样式契约测试。这个状态不等于真机验收完成，仍需在配对设备上复核贴底、补页和内容高度变化。
 
 ### S2 做了什么（2026-11-17）
 
@@ -450,5 +453,10 @@ S5-3（把定位域抽成 `use-chat-locate`）试了三次：
 **结论**：行数已到当前架构的合理底部（4386）。`≤2500` 那一档要动的是**状态管理模型**（把 `messages /
 loading / toast / scroll / search` 收成一个显式容器），不是文件切分，属另一个量级的工程，本次不做。
 
-剩下的三件事都需要真机 `PALM_PAIR` 才能验收，本轮不动：`overflow-anchor: none`（S1.3）、
-CSS `@layer` 分层（S3）、定位 effect 里的 14 个布局读点。
+### 2026-12-16 手机聊天页修复
+
+- 搜索滚动交给 `use-locate-scroll.ts`。定位、次帧校验和后续校准共享生命周期，用户接管滚动或换会话会取消旧任务。ChatView 从 4377 行降至 4012 行，静态散落布局读点从 50 降至 37。
+- 关闭原生滚动锚定。窗口向上展开、历史补页、屏幕上方行高变化分别处理，尾部追加不再作为上方增高补偿。行和容器的尺寸变化共用一帧一次的贴底检查。
+- CSS 已声明六层顺序，先在聊天行预留高度上使用 tokens、components 和 screens。紧凑模式的流式、合并段落都取 10px，三项新增令牌已同步到皮肤基线。旧样式和皮肤尚未整体迁移。
+- 性能脚本读取显式预算，选择空闲会话，统计实际滚动帧。输入延迟从按键到 React 启用发送按钮，取五次中位数。首屏、帧率、输入延迟的初始限制分别为 2000ms、55fps、40ms。
+- 已用本地 Chrome 和模拟会话复核，配对宿主的真机滚动与视觉对比仍待验证。

@@ -69,6 +69,7 @@ export interface ChatScrollHandle {
    * 测量层自己去写 `scrollTop`（K4：写点只有这里）。
    */
   scrollBy(delta: number): void
+  scheduleResizePin(): void
   /**
    * 当前离底距离（px）。**实时读**，不用 scroll 事件里那份快照 ——
    * 贴底补钉要在"这一帧提交完"之后立刻判断，事件快照还停在上一帧。
@@ -99,7 +100,7 @@ export interface ChatScrollHandle {
  * Create the scroll layer for one chat view.
  * @returns refs and actions; stable for the lifetime of the component.
  */
-export function useStickToBottom(scope?: string): ChatScrollHandle {
+export function useStickToBottom(scope?: string, autoScroll = true): ChatScrollHandle {
   const scrollRef = useRef<HTMLDivElement | undefined>(undefined)
   const scrollTopRef = useRef(0)
   const programmaticScrollRef = useRef(false)
@@ -196,6 +197,8 @@ export function useStickToBottom(scope?: string): ChatScrollHandle {
   const scrollBy = useCallback((delta: number): void => {
     const el = scrollRef.current
     if (el === undefined || delta === 0) return
+    // Shrinking at the end already clamps the viewport to the new maximum.
+    if (delta < 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 1) return
     setScrollTopProgrammatically(el, el.scrollTop + delta)
   }, [setScrollTopProgrammatically])
 
@@ -326,42 +329,33 @@ export function useStickToBottom(scope?: string): ChatScrollHandle {
     }
   }, [scrollEvent])
 
-  // Viewport or content height changed: keep following only a bottom-pinned
-  // reader. Watching both the container and its content matters 鈥?content can
-  // grow without any message change (card expanded, image decoded, font wrap).
+  // The viewport observer and the row observer share one pin check per frame.
+  const resizePin = useRef<(() => void) | undefined>(undefined)
+  const scheduleResizePin = useCallback(() => resizePin.current?.(), [])
   useEffect(() => {
     const el = scrollRef.current
-    if (el === undefined) return
-    if (typeof ResizeObserver === 'undefined') return
-    /**
-     * ResizeObserver 一次布局会**连发很多条**（进会话时 40 行逐行上屏、图片解码、
-     * 卡片展开都算一次），而 `pin` 每次都读 `scrollHeight` —— 那是强制回流。
-     *
-     * 2026-11-14 真机采样（4x CPU）：切一次会话主线程在 `get scrollHeight` 上
-     * 花掉 213~470ms（同类问题里的第二个热点，第一个是 markdown 的 offsetHeight）。
-     * 合并到每帧一次：同一帧里十几次尺寸变化只算一次差值、最多写一次 scrollTop。
-     */
+    if (!el || typeof ResizeObserver === 'undefined' || !autoScroll) return
     let scheduled = 0
     const pin = (): void => {
       if (scheduled !== 0) return
       scheduled = requestAnimationFrame(() => {
         scheduled = 0
         if (!mayAutoPin(scrollStateRef.current, Date.now())) return
-        const gap = el.scrollHeight - el.scrollTop - el.clientHeight
-        if (gap <= 2) return
-        setScrollTopProgrammatically(el, el.scrollHeight)
-        lastScrollHeightRef.current = el.scrollHeight
+        const height = el.scrollHeight
+        if (height - el.scrollTop - el.clientHeight <= 2) return
+        setScrollTopProgrammatically(el, height)
+        lastScrollHeightRef.current = height
       })
     }
+    resizePin.current = pin
     const observer = new ResizeObserver(pin)
     observer.observe(el)
-    const content = el.firstElementChild
-    if (content !== null) observer.observe(content)
     return () => {
+      resizePin.current = undefined
       if (scheduled !== 0) cancelAnimationFrame(scheduled)
       observer.disconnect()
     }
-  }, [setScrollTopProgrammatically])
+  }, [setScrollTopProgrammatically, scope, autoScroll])
 
   settleBottomRef.current = settleBottomAfterCommit
 
@@ -377,7 +371,7 @@ export function useStickToBottom(scope?: string): ChatScrollHandle {
     scrollEvent,
     setScrollTopProgrammatically,
     scrollToTarget,
-    scrollBy,
+    scrollBy, scheduleResizePin,
     gapPx,
     noteContentHeight,
     firstRowIdAbove,

@@ -128,6 +128,9 @@ export interface ChatHistoryHandle {
 export function useChatHistory(options: ChatHistoryOptions): ChatHistoryHandle {
   const { sessionId, messages, getFirstRow, loadedRowCount, preparePage, adoptPage, getScroll, actions, onLoading, onError } = options
   const [hasOlder, setHasOlder] = useState(false)
+  // An overlapping page may reuse the row array but still change header/scroll geometry.
+  const [pageCommit, setPageCommit] = useState(0)
+  const calibration = useRef(0)
   const pendingRef = useRef(false)
   const queuedRef = useRef<{
     silent: boolean
@@ -289,6 +292,7 @@ export function useChatHistory(options: ChatHistoryOptions): ChatHistoryHandle {
             } else if (anchor !== undefined) {
               prependAnchorRef.current = anchor
             }
+            setPageCommit(current => current + 1)
           }
 
           // An empty page must not write `hasOlder`: a skewed cursor also
@@ -353,11 +357,16 @@ export function useChatHistory(options: ChatHistoryOptions): ChatHistoryHandle {
     if (scroll === undefined) return
     const { scrollRef, scrollStateRef, setScrollTopProgrammatically, lastScrollHeightRef } = scroll
     const pending = prependAnchorRef.current
+    if (pending === undefined && !followAfterPrependRef.current) return
+    const token = ++calibration.current
     if (pending !== undefined) {
       prependAnchorRef.current = undefined
       const box = scrollRef.current
       if (box !== undefined) {
+        const isCurrent = captureSessionGuard()
+        const touch = scroll.lastTouchAtRef?.current
         const restore = (): void => {
+          if (!isCurrent() || token !== calibration.current || touch !== scroll.lastTouchAtRef?.current) return
           const scroller = scrollRef.current
           if (scroller === undefined) return
           const target = restorePrependScrollTop(scroller, pending)
@@ -391,7 +400,7 @@ export function useChatHistory(options: ChatHistoryOptions): ChatHistoryHandle {
     const box = scrollRef.current
     if (box !== undefined) lastScrollHeightRef.current = box.scrollHeight
     actionsRef.current.settleBottomAfterCommit()
-  }, [messages])
+  }, [messages, pageCommit, captureSessionGuard])
 
   const recallSnapshot = useCallback(() => recallChatSnapshot(sessionId), [sessionId])
 

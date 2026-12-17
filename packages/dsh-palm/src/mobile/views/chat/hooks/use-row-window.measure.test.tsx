@@ -170,3 +170,23 @@ it('占位高度来自账本：估 100 量到 600 后，顶部占位跟着变', 
   })
   expect(result.current.topSpacer).toBe(before + 500)
 })
+
+it('已挂载的屏上方行变高或变矮只补真实差值，每批只读一次容器', () => {
+  const scroller = scrollerWith([{ key: 'k0', height: ROW }, { key: 'k1', height: ROW }])
+  const node = scroller.firstElementChild!
+  let height = ROW
+  Object.defineProperty(node, 'getBoundingClientRect', { value: () => ({ top: -400, bottom: -400 + height, height }) })
+  const view = vi.spyOn(scroller, 'getBoundingClientRect')
+  const onGeometryShift = vi.fn()
+  renderHook(() => useRowWindow({
+    total: 2, focusIndex: -1, sessionKey: 's', estimate: () => 20,
+    scroller, keyOf: i => `k${i}`, onGeometryShift,
+  }))
+  expect(onGeometryShift).not.toHaveBeenCalled()
+  view.mockClear()
+  for (height of [160, 160, 120]) {
+    act(() => FakeResizeObserver.instances.at(-1)!.fire())
+  }
+  expect(onGeometryShift.mock.calls).toEqual([[60], [-40]])
+  expect(view).toHaveBeenCalledTimes(3)
+})

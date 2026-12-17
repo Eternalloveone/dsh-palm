@@ -1,28 +1,4 @@
-/**
- * Identity 内核：一行的**逻辑身份**（W2-1）。
- *
- * 一条消息在手机上会从四个入口进来：实时帧、宿主历史页、本地缓存快照、重放/导出。
- * 四个入口给同一行东西的 `id`、`seq` 往往不一样（缓存页与网络页各算各的），
- * 只要身份按 id/seq 算，同一行就会被当成两行——历史上的"每行出现两遍"
- * （16 个 id 各 2 份）、"同一轮两张过程卡"都是这个根因。
- *
- * 这里把身份收敛成一条规则（master plan W2-1 的四条不变量）：
- *
- * 1. 身份只由 `turn`、`step`、`occurrence` 决定，**与数组下标无关**；
- * 2. 四个入口的同一逻辑行 → 同一个 key；
- * 3. 缺轮号的助手行在**入口处**补轮号（{@link normalizeTurnNumbers}），之后才谈身份；
- * 4. 合并入口只有一个（`messages.ts` 的 `preferRicherRows`），组件不得自行去重。
- *
- * @module dsh-palm/mobile/kernels/identity
- */
-
-/**
- * 内核需要的**最小**行形状。
- *
- * 刻意不 import `RenderMessage`：那个类型住在 3,000 行的 messages.ts 里，一旦
- * import（哪怕只是 type），静态分析就会认定 `messages → kernels → messages` 成环，
- * 架构断言直接红。结构化声明反而更严格 —— 内核只认它真正读的字段。
- */
+/** Logical row identity shared by page, cache, stream and replay. */
 export interface IdentifiableRow {
   readonly kind: string
   readonly id: string
@@ -89,4 +65,28 @@ export function normalizeTurnNumbers<T extends IdentifiableRow>(
     out[i] = { ...row, turn: carried }
   }
   return out ?? rows
+}
+/** Ordered, disjoint event ranges and unique calls rule out every strong duplicate.
+ * Diagnostics also check repeated turns for their weaker same-text rule. */
+export function mayHaveDuplicates(
+  rows: readonly (IdentifiableRow & { seq: number; tools?: readonly { callId: string }[] })[],
+  checkTurns = false,
+): boolean {
+  const calls = new Set<string>()
+  const turns = checkTurns ? new Set<number>() : undefined
+  let end = -Infinity
+  for (const row of rows) {
+    if (row.kind !== 'assistant') continue
+    if ((row.startSeq ?? row.seq) <= end) return true
+    end = Math.max(end, row.seq)
+    if (turns && row.turn !== undefined) {
+      if (turns.has(row.turn)) return true
+      turns.add(row.turn)
+    }
+    for (const tool of row.tools ?? []) {
+      if (calls.has(tool.callId)) return true
+      calls.add(tool.callId)
+    }
+  }
+  return false
 }

@@ -157,3 +157,25 @@ describe('useStickToBottom', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 })
+
+it('整批行尺寸变化只检查一次贴底，读者滚走后不跟随', () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  const { unmount } = render(<Harness />)
+  const scroll = handle!
+  const el = scroll.scrollRef.current!
+  const measure = vi.fn(() => 900)
+  Object.defineProperties(el, { scrollHeight: { get: measure }, clientHeight: { value: 400 } })
+  scroll.scheduleResizePin()
+  scroll.scheduleResizePin()
+  vi.advanceTimersByTime(40)
+  expect(el.scrollTop).toBe(900)
+  expect(measure).toHaveBeenCalledTimes(1)
+  el.scrollTop = 100
+  scroll.scrollEvent({ type: 'gesture', at: Date.now(), gap: 400, up: true })
+  vi.advanceTimersByTime(500)
+  scroll.scheduleResizePin()
+  vi.advanceTimersByTime(40)
+  expect(el.scrollTop).toBe(100)
+  unmount()
+})

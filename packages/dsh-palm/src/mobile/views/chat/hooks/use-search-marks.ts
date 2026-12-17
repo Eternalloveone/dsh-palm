@@ -121,8 +121,8 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
       node.classList.add('chat-search-mark-active')
       // 不用 element.scrollIntoView：真机上它经常滚的是**外层文档**（或 smooth 被忽略），
       // 容器纹丝不动 —— 实测「点下一个高亮坐标一个像素都没变」。直接写容器的 scrollTop。
-      const delta = node.getBoundingClientRect().top - box.getBoundingClientRect().top
-        - box.clientHeight / 2 + node.offsetHeight / 2
+      const rect = node.getBoundingClientRect()
+      const delta = rect.top - box.getBoundingClientRect().top - box.clientHeight / 2 + rect.height / 2
       const target = Math.max(0, box.scrollTop + delta)
       scrollToTarget(target, { smooth: true })   // K4 唯一入口：平滑回声由它认领
     }
@@ -175,8 +175,9 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
   const jumpToRenderedMark = useCallback((): boolean => {
     const hits = chatSearchHits
     const scroller = scrollerRef.current
-    const anchor = scroller !== undefined && scroller.clientHeight > 0
-      ? scroller.getBoundingClientRect().top + scroller.clientHeight * 0.35
+    const height = scroller?.clientHeight ?? 0
+    const anchor = scroller !== undefined && height > 0
+      ? scroller.getBoundingClientRect().top + height * 0.35
       : undefined
     if (hits.length > 0) {
       const candidates = hits
@@ -185,10 +186,10 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
       // 一条都对不上（索引没给 messageId/seq 覆盖不到）：退回屏幕序，至少能落在一处。
       let pick = candidates[0]
       if (pick !== undefined && anchor !== undefined) {
-        const tops = candidates.map(item => Math.round(item.mark.mark.getBoundingClientRect().top))
+        const tops = candidates.map(item => item.mark.mark.getBoundingClientRect().top)
         // 几何退化（jsdom / 还没排版）：所有高亮同一纵坐标，硬挑只会落到最后一处。
-        if (new Set(tops).size > 1) {
-          const found = candidates.find(item => item.mark.mark.getBoundingClientRect().top >= anchor)
+        if (new Set(tops.map(Math.round)).size > 1) {
+          const found = candidates[tops.findIndex(top => top >= anchor)]
           pick = found ?? candidates[candidates.length - 1]!
         }
       }

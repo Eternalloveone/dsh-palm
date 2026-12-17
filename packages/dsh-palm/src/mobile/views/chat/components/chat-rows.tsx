@@ -108,6 +108,8 @@ export interface ChatRowsView {
    * 不传：实测值只记不用 —— 只走估值路径（单测/其它列表），不会把画面顶走。
    */
   onGeometryShift?: (delta: number) => void
+  scrollRef?: { current: HTMLDivElement | undefined }
+  onRowsResized?: () => void
   /**
    * 交付账本里**最新一条值得看**的交付（由 ChatView 持有、只追加不回退）。
    *
@@ -156,7 +158,7 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
   const timeFlags = timeVisibility(rows.map(row => row.time))
   /** 滚动容器：虚拟窗口要按 scrollTop 反推视口落在第几行。 */
   const [scroller, setScroller] = useState<HTMLElement | null>(null)
-  useEffect(() => { setScroller(document.querySelector<HTMLElement>('.chat-scroll')) }, [])
+  useEffect(() => { setScroller(view.scrollRef?.current ?? null) }, [view.scrollRef])
   /** 焦点行（搜索定位）必须留在窗口里。 */
   const focusIndex = view.focusMsgId === undefined
     ? -1
@@ -174,7 +176,7 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
       const row = rows[index]
       return row === undefined ? undefined : view.rowKeyOf(row)
     },
-    scroller,
+    scroller, onRowsResized: view.onRowsResized,
     ...(view.onGeometryShift === undefined ? {} : { onGeometryShift: view.onGeometryShift }),
   })
   /** 占位高度用 ref 写样式：JSX 内联 style 会撞质量预算（inlineStyles ≤ 8）。 */
@@ -258,13 +260,13 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
         //
         // 卡只在末尾那一个槽位画（`deliveryVisible`），行这里不再有第二套判定。
         const interrupted = view.rowOfInterrupted(message)
-        /** 只算一次：React key、`data-row-key`（实测高度账本键）共用。 */
+        /** 行身份只算一次：高度账本仍按 rowKey 记，React key 再加会话范围隔离行内 UI 状态。 */
         const rowKey = view.rowKeyOf(message)
         /** 只算一次：它同时决定秒表粒度（用哪个时间桶）和要不要带心跳。 */
         const rowRunning = view.isRowRunning(interrupted)
         return (
           <MessageRow
-            key={rowKey}
+            key={`${view.sessionId}:${rowKey}`}
             rowKey={rowKey}
             enter={animateIn}
             message={interrupted}
@@ -301,7 +303,7 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
       {win.bottomSpacer > 0 ? <div ref={bindSpacer(win.bottomSpacer)} className="chat-window-spacer" aria-hidden="true" /> : null}
       {view.stickyProcRow !== undefined && (
         <MessageRow
-          key={view.stickyProcRow.id}
+          key={`${view.sessionId}:${view.stickyProcRow.id}`}
           enter={false}
           message={view.stickyProcRow}
           sessionId={view.sessionId}

@@ -5,7 +5,17 @@
  * 排序：000 位于所有区块之前，只定义变量，不产生选择器冲突。
  */
 
+/* 逐项迁移。旧 WebView 会忽略层内声明，基础布局与阅读密度仍保留无层回退。 */
+@layer reset, tokens, base, components, screens, skins;
+@layer tokens {
+  :root {
+    --palm-chat-row-size: calc(var(--palm-lh-body) * 1em);
+  }
+}
+
 :root {
+  --palm-chat-compact-gap: 10px;
+  --palm-chat-compact-inline: 14px;
   /* ── 字号：只有 5 档 ── */
   --palm-t-s: 12px;
   --palm-t-m: 14px;

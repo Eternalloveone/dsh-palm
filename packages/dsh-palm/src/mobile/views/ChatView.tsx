@@ -45,14 +45,14 @@ import { useChatActions } from './chat/hooks/use-chat-actions.ts'
 import { useScrollFollow } from './chat/hooks/use-chat-scroll-follow.ts'
 // 测试直接从这个模块导入它；搬走后保持对外形状不变。
 export { loadTurnReportRows } from './chat/lib/chat-turn-report.ts'
-import { LOCATE_MAX_FIXES, LOCATE_TOLERANCE_PX, LOCATE_TOP_GAP, TURN_SCRUB_MOVE_PX, TURN_SCRUB_TRACK_INSET_PX, escapeAttr, offersRegenerate, quotePathForReference, scrubTrackRight } from './chat/state/chat-scroll.ts'
+import { TURN_SCRUB_MOVE_PX, TURN_SCRUB_TRACK_INSET_PX, escapeAttr, offersRegenerate, quotePathForReference, scrubTrackRight } from './chat/state/chat-scroll.ts'
 // 这两个原本从这里导出、被测试直接引用；搬走后保持对外形状不变（测试不该被迫改 import）。
 export { offersRegenerate, quotePathForReference } from './chat/state/chat-scroll.ts'
 import { estimateMessageHeight, messageKey } from './chat/lib/chat-layout.ts'
 // 定位决策（2026-11-12）：意图 → 锚点 → 状态机。纯函数，测试在 chat/lib 下。
 // 「数据还没到」不可能被它判成「找不到」，这条由状态机的不变量保证，不靠 if 拦。
 import { useSearchMarks } from './chat/hooks/use-search-marks.ts'
-import { judgeLanding } from './chat/lib/locate-landing.ts'
+import { useLocateScroll } from './chat/hooks/use-locate-scroll.ts'
 import { decideMiss } from './chat/lib/locate-machine.ts'
 import { useRowCallbacks } from './chat/hooks/use-row-callbacks.ts'
 import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
@@ -578,10 +578,10 @@ function ChatSessionView({
    */
   const searchLocate = useMemo(() => createSearchLocateStore(), [session.sessionId])
   const {
-    pendingTurnOccurrenceRef, pendingTurnPagesRef, locateVerifyTokenRef, pendingTurnStallsRef,
+    pendingTurnOccurrenceRef, pendingTurnPagesRef, pendingTurnStallsRef,
     pendingTurnRowCountRef, chatSearchComposingRef, chatSearchTermRef, indexPollCountRef,
     indexPollTermRef, focusOccurrenceRef, focusAttemptsRef, focusJumpedRef, focusRowFirstRef,
-    focusScrolledRef, locateSettleRef, openLocateDoneRef, titleOnlyToastRef, locatingRef,
+    focusScrolledRef, openLocateDoneRef, titleOnlyToastRef, locatingRef,
     searchPrefillRef, rawPageRef, pendingTurnSeqRef, pendingTurnNumberRef, pendingTurnPartIdRef,
     pendingTurnMessageIdRef, pendingTurnSnippetRef, pendingTurnAtRef, chatSearchAbortRef,
     lastChatLandingRef, forcedPageKeysRef, focusTargetRef,
@@ -589,8 +589,9 @@ function ChatSessionView({
   const messagesRef = useRef(messages)
   // 滚动机制（容器/程序化认领/状态机/补拍/手势/回钉）统一在 ui/hooks/use-stick-to-bottom 里；
   // ChatView 只保留业务判断（未读、翻页、定位）。
-  const scrollHandle = useStickToBottom(session.sessionId)
-  const { scrollRef, scrollTopRef, programmaticScrollRef, programmaticValueRef, programmaticAtRef, programmaticUntilRef, lastTouchAtRef, scrollStateRef, scrollEvent, setScrollTopProgrammatically, scrollToTarget, gapPx, noteContentHeight, firstRowIdAbove, pinToRealBottom, scrollToBottom, settleBottomRef, settleBottomAfterCommit, lastScrollHeightRef } = scrollHandle
+  const autoScroll = useSyncExternalStore(subscribeDisplayPrefs, getAutoScroll)
+  const scrollHandle = useStickToBottom(session.sessionId, autoScroll)
+  const { scrollRef, scrollTopRef, programmaticScrollRef, programmaticValueRef, programmaticAtRef, programmaticUntilRef, lastTouchAtRef, scrollStateRef, scrollEvent, scrollToTarget, gapPx, noteContentHeight, firstRowIdAbove, pinToRealBottom, scrollToBottom, settleBottomRef, settleBottomAfterCommit, lastScrollHeightRef } = scrollHandle
   /**
    * 会话状态机：三根条的**唯一判据**（不再是影子，渲染完全由它决定）。
    *
@@ -937,10 +938,6 @@ function ChatSessionView({
   const [ctxMenu, setCtxMenu] = useSessionState<MessageCtxMenuState | undefined>(session.sessionId, undefined)
   /** The user message being edited-and-resent (回填后重发为新 prompt). */
   const [editMessage, setEditMessage] = useSessionState<{ messageId: string; text: string } | undefined>(session.sessionId, undefined)
-  /** 自动滚动偏好（设置 → 自动滚动）。订阅而不是只在挂载时读一次：在设置里
-      关掉之后，当前这个会话当场就该停滚，不用退出去重进。 */
-  const autoScroll = useSyncExternalStore(subscribeDisplayPrefs, getAutoScroll)
-
   // 回车是发送还是换行：读宿主的移动端显示偏好，读失败保持默认（回车发送）。
   useMobilePreferences({ setMobileEnterToSend, fetchPreferences: fetchMobilePreferences })
 
@@ -1942,7 +1939,7 @@ function ChatSessionView({
     // 两边都认不到才不落地，交给翻页继续取。
     const exactIndex = messageId === undefined || messageId === '' ? -1 : list.findIndex(item => item.id === messageId)
     if (messageId !== undefined && messageId !== '' && exactIndex < 0 && typeof document !== 'undefined') {
-      const present = document.querySelector<HTMLElement>(`[data-message-id="${messageId.replace(/"/gu, '\\"')}"]`) !== null
+      const present = scrollRef.current?.querySelector(`[data-message-id="${escapeAttr(messageId)}"]`)
       if (!present) return
     }
     const found = turn === undefined || turn < 0 ? rowIndexOfHit(list, seq, messageId, snippet) : turnRowIndex(list, turn, seq)
@@ -1975,37 +1972,8 @@ function ChatSessionView({
     // 用提问行会让滑条上的"当前读数"停在上一轮。
     const rowTurn = list[found]?.turn
     if (rowTurn !== undefined) setCurrentTurn(rowTurn)
-    // 复核一次：这一发定位可能被排队中的翻页/提交时序盖掉（实测有一处命中被甩到
-    // 列表最顶端 scrollTop=20，可视区里一个高亮都没有）。命中行确实在 DOM 里、但
-    // 里面没有标记进视口，就直接把第一个标记滚到视口中央 —— 只做补救，不重排逻辑。
-    const verifyToken = (locateVerifyTokenRef.current += 1)
-    if (typeof document !== 'undefined' && typeof window !== 'undefined') {
-      const wantedId = messageId ?? focusId
-      // 三次复核：翻页、提交、滚动补偿都可能晚一拍，一次复核不够（实测仍有一处命中
-      // 被甩到列表顶端、可视区里没有高亮）。
-      window.setTimeout(() => {
-        if (locateVerifyTokenRef.current !== verifyToken) return
-        const node = document.querySelector<HTMLElement>(`[data-message-id="${wantedId.replace(/"/gu, '\\"')}"]`)
-        if (node === null) return
-        // 行已经载进来、但滚动没跟过去（实测目标行 top=-5193，视口还停在列表尾部）。
-        // 这一行此刻没有 <mark>——高亮只在焦点行里渲染——所以只能按行滚，别找标记。
-        const rowBox = node.getBoundingClientRect()
-        if (rowBox.bottom < 0 || rowBox.top > window.innerHeight) {
-          if (typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'center' })
-          return
-        }
-        const marks = Array.from(node.querySelectorAll<HTMLElement>('.chat-search-mark'))
-        const target = marks[occurrence ?? 0] ?? marks[0]
-        if (target === undefined) return
-        const box = target.getBoundingClientRect()
-        if (box.bottom > 0 && box.top < window.innerHeight && box.height > 0) return
-        if (typeof target.scrollIntoView !== 'function') return
-        target.scrollIntoView({ block: 'center' })
-      }, 320)
-    }
-  }, [])
+  }, [searchLocate])
 
-  // ---- 会话内搜索（期 3）----
   // ---- 会话内搜索（期 3）----
   // 走宿主的 mobile.search(sessionId)：索引里一个会话的命中是一次查询，
   // 不再把这个会话的历史翻到底。命中按 seq 升序，上一处/下一处就是数组下标。
@@ -2146,7 +2114,7 @@ function ChatSessionView({
     // 「1/11」亮了、屏上一条高亮都没有（真机：开场自动定位落在 44 行那版窗口上）。
     // 这时走下面那条翻页/软定位分支，等这一行真的铺出来再收口。
     const landedVisible = landed === undefined || typeof document === 'undefined'
-      || document.querySelector<HTMLElement>(`[data-message-id="${escapeAttr(landed.rowId)}"]`) !== null
+      || Boolean(scrollRef.current?.querySelector(`[data-message-id="${escapeAttr(landed.rowId)}"]`))
     // 行在列表里、DOM 还差一拍（刚翻完一页或列表正换）：照样先按索引落位，再在下一帧
     // 补一次定位。**不要**为了这一拍退回翻页分支 —— 那是白白多读一页历史，用户看到
     // 的就是「点一下要等半秒」。
@@ -3217,26 +3185,6 @@ function ChatSessionView({
   /** Whether the deep-history locate already jumped straight to the target's
    *  page (one RPC) instead of paging back one page at a time. */
   const [focusMsgId, setFocusMsgId] = useSessionState<string | undefined>(session.sessionId, undefined)
-  /** The located step seq, paired with focusMsgId for the post-render scroll. */
-  /** True when the locate anchor is the ROW itself, not a step/search mark inside
-   *  it (turn jumps): the row `data-message-id` is the prompt row, while the seq
-   *  we match by belongs to the answer row below it — resolving `[data-step-seq]`
-   *  would scroll to the answer and hide the question again. */
-  /** One-shot guard: scroll to the located step exactly once per open. */
-  /** 收尾校准的令牌：新的定位开始时作废上一次还在排队的校准。 */
-  /** 这次"带定位打开"已经处理完（落到了行，或确认翻不到）：它是一次性意图，
-   *  不能再跟着 `messages` 的每一次变化重跑。
-   *
-   *  以前这个 effect 没有一次性闸门，`focusMessageIdRef` 又永不清空，于是每次列表
-   *  变化（翻一页、会话内搜索跳一处）都把焦点和落点重新抢回"打开时那一条命中"。
-   *  会话内连按「下一个」时真机表现就是：pending 已经把焦点挪到新命中，下一拍又被
-   *  拽回开场那条（可视区里一个高亮都没有，focusId 永远是开场那条）。 */
-  /** True while a search-locate has resolved its target row but has not yet
-   *  scrolled the anchor into view. During this window the opening tail-pin /
-   *  windowed re-locate must stand down — otherwise they repurpose the render
-   *  window to the tail and window the located row OUT of the DOM, so the
-   *  anchor never surfaces and the locate silently fails (intermittent
-   *  "search shows it but I can't see it" on long, windowed sessions). */
   // 会话页实例跨会话复用（App 的渲染容器不按会话换 key）：定位状态除了随新的
   // 定位目标重臂，还必须随**会话**重臂 —— 否则 A 的 locating 锁/一次性闸门会挡下
   // B 的定位。所以会话 id 也在依赖里。
@@ -3481,323 +3429,10 @@ function ChatSessionView({
     focusScrolledRef.current = false
   }, [messages, hasOlder, loading, initialFocusSeq, initialFocusMessageId, initialFocusPartId, initialFocusQuery])
 
-  // Scroll to the located step AFTER the window renders it. setWin is async,
-  // so a same-frame querySelector would miss the freshly-windowed rows; this
-  // effect runs once the focused row is in the DOM. The one-shot guard keeps
-  // a later user scroll (which also changes `win`) from re-yanking the view.
-  // useLayoutEffect instead of useEffect: it runs synchronously AFTER the DOM
-  // commit but BEFORE the browser paints, so the windowed rows are laid out and
-  // getBoundingClientRect reports their current positions — no rAF deferral is
-  // needed to escape a stale (pre-windowed or pre-reflow) layout. That stale
-  // layout is exactly why the previous rAF-based scroll left the viewport at
-  // the tail ("keyword highlighted but never jumped").
-  useLayoutEffect(() => {
-    if (focusMsgId === undefined) return
-    if (focusScrolledRef.current) return
-    const target = focusTargetRef.current
-    if (target === undefined && initialFocusMessageId === undefined && initialFocusPartId === undefined) return
-    const el = scrollRef.current
-    if (el === undefined) return
-    const scrollTo = (): void => {
-      // 定位是**远离底部**的一次滚动：先把这个意图告诉状态机，免得同一次
-      // effect 里读到的还是「贴底」而把画面拽回尾部。
-      scrollEvent({ type: 'locate-start', at: Date.now(), holdMs: 2_000 })
-      // 定位执行器：照桌面的 use-chat-viewport 做 —— 量一次锚点、写一次 scrollTop、
-      // **读回**真实落点当权威结果；只有落点仍偏才补"还差的那几像素"。
-      // 以前是同一套估算盲写 12 次：越补越偏，真机就是"定位不到正确的位置上"。
-      let tries = 0
-      // 这一轮里已经替用户展开过的折叠开关：只点一次，别再关上/反复点。
-      const expandedToggles = new Set<HTMLElement>()
-      const run = (): void => {
-        const el2 = scrollRef.current
-        if (el2 === undefined) { console.debug('[locate] scroll container missing'); locatingRef.current = false; return }
-        // 转场里可能同时挂着两个聊天实例（旧的还没卸载）。离屏的那个跑定位会"成功"
-        // 滚到自己的位置，而用户看到的那一屏纹丝不动 —— 真机原话「数字在变，位置
-        // 一直不动」。排好版之前（高度 0）先让一帧，别把这次定位判死。
-        const boxRect = el2.getBoundingClientRect()
-        // jsdom（单测）里所有几何都是 0：别拿它当"没排版/离屏"，否则定位永远不执行。
-        const laidOut = boxRect.height > 0
-        if (laidOut && (boxRect.bottom <= 0 || boxRect.top >= window.innerHeight)) {
-          locatingRef.current = false
-          return
-        }
-        // 两个实例可能重叠在视口里：被盖住的那个不许再跑定位。用命中测试（谁在点
-        // 上面）判断，比比 z-index 更实际 —— 旧实例滚得再"成功"，用户看到的还是
-        // 新实例那一屏。
-        if (laidOut && typeof document.elementFromPoint === 'function') {
-          const px = Math.min(window.innerWidth - 1, Math.max(0, boxRect.left + boxRect.width / 2))
-          const py = Math.min(window.innerHeight - 1, Math.max(0, boxRect.top + boxRect.height / 2))
-          const onTop = document.elementFromPoint(px, py)
-          if (onTop !== null && !el2.contains(onTop)) {
-            locatingRef.current = false
-            return
-          }
-        }
-        const messageEl = el2.querySelector(`[data-message-id="${escapeAttr(focusMsgId)}"]`)
-        // The exact search keyword: the focused row renders it inside a
-        // <mark class="chat-search-mark"> wherever it sits in the text. Scrolling
-        // to the row/step TOP is not enough — on a long markdown (or a long
-        // coalesced turn) the matched word can be mid-bubble, off-viewport below
-        // the row root even though the root itself is in view. Scroll to the
-        // mark so the keyword is actually reached.
-        // 命中落在一个具体片段上时，先滚到那个片段、再滚到它里面的第一个 mark：
-        // 一行里多处命中时（focusMsgId 相同）全行第一个 mark 是别处的命中，看着就是"不准"。
-        const wantedPartId = focusAnchorRef.current.partId ?? initialFocusPartId
-        const partEl = wantedPartId === undefined ? null : messageEl?.querySelector(`[data-part-id="${escapeAttr(wantedPartId)}"]`) ?? null
-        const allMarks = Array.from((partEl ?? messageEl)?.querySelectorAll<HTMLElement>('.chat-search-mark') ?? [])
-        const wantedOccurrence = focusOccurrenceRef.current
-        const isProse = (mark: HTMLElement): boolean => mark.closest('.chat-msg-text, .chat-md-body, .chat-flow-answer, [data-part-id="answer"]') !== null
-        // 只认正文里的标记：用户气泡、答案段落、过程卡里的步骤正文。推理链（深度思考）
-        // 与工具卡仍然不参与 —— 它们从来不是索引的命中来源。
-        const proseMarks = allMarks.filter(isProse)
-        // 合并卡里每一步的正文都有自己的 data-step-seq 锚点：命中落在哪一步，就只在
-        // 那一步的标记里取第 N 处。全行混着取的话，同一张卡里两条命中（第 766 步和
-        // 第 1057 步）会双双取到全行第一个 mark —— 计数在走、画面一模一样。
-        const stepScope = target === undefined || focusRowFirstRef.current
-          ? null
-          : messageEl?.querySelector(`[data-step-seq="${escapeAttr(String(target))}"]`) ?? null
-        const stepMarks = stepScope === null
-          ? []
-          : Array.from(stepScope.querySelectorAll<HTMLElement>('.chat-search-mark')).filter(isProse)
-        // 第 N 处的计数口径是**整行**（见 gotoChatHit 的 occurrence），所以取标记也得
-        // 按整行取：索引给的 partId 只指向这一步的正文，卡里其余步骤的正文（前几步的
-        // 答案被打包进过程卡）同样是命中落点。目标步在卡里没有锚点（跨页合并把这一步
-        // 折到别处去了）时，就退到整行的正文标记，别缩在 partEl 里只剩一个。
-        const rowProseMarks = stepMarks.length > 0
-          ? stepMarks
-          : Array.from(messageEl?.querySelectorAll<HTMLElement>('.chat-search-mark') ?? []).filter(isProse)
-        const pool = rowProseMarks.length > 0 ? rowProseMarks : proseMarks
-        // 该行里可见的 mark 可能比命中数少（命中落在折叠/隐藏文本里）。越界时不要
-        // 悄悄退回第一个 mark——那会让「下一个」看起来原地不动。
-        const markEl = pool.length === 0
-          ? null
-          : (pool[Math.min(wantedOccurrence, pool.length - 1)] ?? null)
-        // 标记落在折叠里（高度 0）：先展开再重算，否则滚过去也是一片空白，
-        // 用户看到的还是「位置没动」。折叠开关带 aria-expanded，点它最稳。
-        if (laidOut && markEl !== null && markEl.getBoundingClientRect().height === 0 && tries < LOCATE_MAX_FIXES) {
-          const toggle = markEl.closest<HTMLElement>('[aria-expanded="false"]')
-          if (toggle !== null && !expandedToggles.has(toggle)) {
-            expandedToggles.add(toggle)
-            toggle.click()
-            tries += 1
-            requestAnimationFrame(run)
-            return
-          }
-        }
-        // 要第 N 处命中，但这一行只渲染出更少的标记（其余在折叠组里）：先展开这一行
-        // 里还没打开的折叠，再重算。否则「下一个」会原地不动 —— 计数器走了、画面没走。
-        if (laidOut && wantedOccurrence >= pool.length && tries < LOCATE_MAX_FIXES && messageEl !== null) {
-          // 长用户消息默认只渲染前 N 个字，后面的命中藏在「展开全文（N 字）」按钮后面。
-          // 那个按钮没有 aria-expanded，只认文本 —— 不点开就永远只有一个标记，真机
-          // 连按三次「下一个」都停在同一个位置，就是这个。
-          const folded = [
-            ...Array.from(messageEl.querySelectorAll<HTMLElement>('[aria-expanded="false"]')),
-            ...Array.from(messageEl.querySelectorAll<HTMLElement>('.chat-msg-toggle'))
-              .filter(node => (node.textContent ?? '').includes('展开')),
-          ].find(node => !expandedToggles.has(node))
-          if (folded !== undefined) {
-            expandedToggles.add(folded)
-            folded.click()
-            tries += 1
-            requestAnimationFrame(run)
-            return
-          }
-        }
-        const stepEl = target === undefined || focusRowFirstRef.current ? null : el2.querySelector(`[data-step-seq="${escapeAttr(String(target))}"]`)
-        // 一轮被打包成一张卡片时，卡里每一步都可能命中：没有精确的那一步就退到
-        // 「seq 不超过命中的最近一步」，让每一条命中都有各自的落点。
-        const nearestStepEl = stepEl ?? (target === undefined || focusRowFirstRef.current ? null : (() => {
-          const scope = messageEl ?? el2
-          let best: HTMLElement | null = null
-          let bestSeq = Number.NEGATIVE_INFINITY
-          for (const candidate of Array.from(scope.querySelectorAll<HTMLElement>('[data-step-seq]'))) {
-            const value = Number(candidate.getAttribute('data-step-seq'))
-            if (Number.isFinite(value) && value <= target && value > bestSeq) {
-              best = candidate
-              bestSeq = value
-            }
-          }
-          return best
-        })())
-        // 有 mark 就先滚 mark：那是"这一处命中"本身，比它所在的步骤/行都精确
-        // （一行里多处命中、或命中在步骤中段时，按步骤滚会把那处留在视口外）。
-        const anchor = markEl ?? nearestStepEl ?? partEl ?? messageEl ?? (target === undefined ? null : el2.querySelector(`[data-row-seq="${escapeAttr(String(target))}"]`))
-        if (anchor === null) {
-          if (tries >= 10) { console.debug(`[locate] anchor never surfaced (focusMsgId=${focusMsgId} seq=${target ?? '-'})`); locatingRef.current = false; return }
-          tries += 1
-          requestAnimationFrame(run)
-          return
-        }
-        // 先强制一次同步重排再读几何：content-visibility 的行要等布局才知道真实
-        // 位置，读到的 rect 才是这一帧的。
-        void el2.scrollHeight
-        const cRect = el2.getBoundingClientRect()
-        const off = anchor.getBoundingClientRect().top - cRect.top - LOCATE_TOP_GAP
-        // Mark this as a programmatic scroll so handleScroll does not treat it
-        // as a user gesture and release the locate lock (nor record a reading
-        // bookmark for the located turn).
-        if (Math.abs(off) > 0.5) setScrollTopProgrammatically(el2, Math.max(0, el2.scrollTop + off))
-        // 读回：真机上 scrollTop 会被 clamp（内容还没铺满、图片回填），落点是
-        // 读回来的这个数，不是我们算出来的那个数。
-        const landed = el2.scrollTop
-        requestAnimationFrame(() => {
-          const el2b = scrollRef.current
-          if (el2b === undefined) { locatingRef.current = false; return }
-          const aTop = anchor.getBoundingClientRect().top
-          const cTop = el2b.getBoundingClientRect().top
-          const cH = el2b.clientHeight
-          // 判定抽到 chat/lib/locate-landing.ts（纯函数、13 条测试）：
-          // containerHeight<=0 的「布局未稳」、正常贴顶、滚到头时放宽，三种情形
-          // 都在那儿钉住了，这里只按结论分派。
-          const verdict = judgeLanding({
-            anchorTop: aTop,
-            anchorHeight: anchor.getBoundingClientRect().height,
-            containerTop: cTop,
-            containerHeight: cH,
-            scrollTop: el2b.scrollTop,
-            scrollHeight: el2b.scrollHeight,
-            topGap: LOCATE_TOP_GAP,
-            tolerancePx: LOCATE_TOLERANCE_PX,
-          })
-          // If the container reports no viewport height the layout is still
-          // unstable (or jsdom gives 0) — trust the scroll rather than report a
-          // false miss and hammer the retry loop.
-          if (verdict === 'unstable') {
-            focusScrolledRef.current = true
-            locatingRef.current = false
-            return
-          }
-          if (verdict === 'landed') {
-            // 落点真的在视口里。**不要在这里清意图**：转场里聊天页可能挂两个
-            // 实例，先成功的那个把意图清掉，真正显示的那个就再也拿不到关键词，
-            // 于是「定位成功、一个字都不高亮」。靠 TTL 自然过期。
-            focusScrolledRef.current = true
-            locatingRef.current = false
-            // 收尾校准：content-visibility 的行会在这之后陆续拿到真实高度，
-            // 上面那几行一变高，刚对好的落点就被撑走（实测 mark 被挤到视口外
-            // 5950px）。这里在之后半秒内再校两次，偏出容差就补回来。
-            const settleToken = ++locateSettleRef.current
-            // 收尾校准必须盯**同一个**锚点：以前取 `row.querySelector('.chat-search-mark')`
-            // （全行第一个标记），一张卡里两条命中落在不同标记上时，校准会把第二个
-            // 拉回第一个的位置 —— 两次数出来同一个 scrollTop，"下一个"看着原地不动。
-            const settleAim = anchor
-            const settleIndex = markEl === null ? -1 : pool.indexOf(markEl)
-            // 一行能有十几处标记，行顶对齐不等于「有一处高亮在视口里」：合并卡里过程
-            // 组展开、content-visibility 的行随后拿到真实高度，mark 会被撑到视口外
-            // （真机 重启 开场自动定位：焦点行有 9 个标记、视口里一个都没有）。
-            // 收尾阶段兜底把**某处标记**拉进视口，而不是只把行顶对到位置。
-            const ensureMarkInView = (box: HTMLDivElement): void => {
-              const row = box.querySelector<HTMLElement>(`[data-message-id="${escapeAttr(focusMsgId)}"]`)
-              if (row === null) return
-              const marks = [...row.querySelectorAll<HTMLElement>('.chat-search-mark')]
-              if (marks.length === 0) return
-              const view = box.getBoundingClientRect()
-              const visible = marks.some(mark => {
-                const rect = mark.getBoundingClientRect()
-                return rect.bottom > view.top && rect.top < view.bottom
-              })
-              if (visible) return
-              const first = marks[0]
-              if (first === undefined) return
-              const off = first.getBoundingClientRect().top - view.top - LOCATE_TOP_GAP
-              setScrollTopProgrammatically(box, Math.max(0, box.scrollTop + off))
-            }
-            const settle = (remaining: number): void => {
-              window.setTimeout(() => {
-                if (locateSettleRef.current !== settleToken) return
-                const box = scrollRef.current
-                if (box === undefined) return
-                const row = box.querySelector<HTMLElement>(`[data-message-id="${escapeAttr(focusMsgId)}"]`)
-                const aim = settleAim.isConnected
-                  ? settleAim
-                  : (settleIndex >= 0 ? row?.querySelectorAll<HTMLElement>('.chat-search-mark')[settleIndex] : undefined) ?? row
-                if (aim === null || aim === undefined) return
-                const off = aim.getBoundingClientRect().top - box.getBoundingClientRect().top - LOCATE_TOP_GAP
-                if (Math.abs(off) > Math.max(24, LOCATE_TOP_GAP * 3)) {
-                  setScrollTopProgrammatically(box, Math.max(0, box.scrollTop + off))
-                }
-                ensureMarkInView(box)
-                if (remaining > 1) settle(remaining - 1)
-              }, 220)
-            }
-            settle(3)
-            return
-          }
-          // 补偿只写差额：落点偏多少就补多少，不重算绝对位置（重算正是以前越补
-          // 越偏的原因）。
-          const delta = aTop - cTop - LOCATE_TOP_GAP
-          if (tries < LOCATE_MAX_FIXES) {
-            tries += 1
-            setScrollTopProgrammatically(el2b, Math.max(0, el2b.scrollTop + delta))
-            requestAnimationFrame(run)
-            return
-          }
-          // 补偿失败时的兜底：先把目标行本身滚进视口（至少让用户看到那一行），
-          // 诊断只进控制台 —— 正式界面不弹内部数字（真机截图里那行「定位未成功(共…条…)"
-          // 就是它，用户只会以为出错了）。
-          const fallbackRow = el2b.querySelector<HTMLElement>(`[data-message-id="${escapeAttr(focusMsgId)}"]`)
-          if (fallbackRow !== null && typeof fallbackRow.scrollIntoView === 'function') {
-            fallbackRow.scrollIntoView({ block: 'center' })
-          }
-          console.warn('[locate] settle failed', {
-            rows: messages.length,
-            landed,
-            scrollTop: el2b.scrollTop,
-            scrollHeight: el2b.scrollHeight,
-          })
-          focusScrolledRef.current = true
-          locatingRef.current = false
-        })
-      }
-      // Run synchronously inside the layout effect (before paint) so the layout
-      // is the committed windowed one; the verify step still re-runs on later
-      // frames if a competing effect pushed the row back off-screen.
-      run()
-    }
-    // 只判「渲染行在不在」——不再重算一遍锚点（2026-11-12）。原来的 findAnchor()
-    // 把 run() 里的解析又抄了一遍且判据不一致（一个看全行第一个 mark + initialFocusPartId，
-    // 一个看第 N 处 + focusPartIdRef），两套漂移就是「探测说在、执行时找不到」。
-    const rowRendered = (): boolean => {
-      const el2 = scrollRef.current
-      if (el2 === undefined) return false
-      return el2.querySelector(`[data-message-id="${escapeAttr(focusMsgId)}"]`) !== null
-    }
-    if (rowRendered()) {
-      scrollTo()
-      return
-    }
-    // The window may not have rendered the target row yet (setWin is async
-    // and React commits after this effect). Mobile history paging and Markdown
-    // parsing can exceed a few hundred milliseconds, so keep waiting for the
-    // actual anchor instead of silently abandoning a valid search hit.
-    let attempts = 0
-    let timer: ReturnType<typeof setTimeout>
-    const retry = (): void => {
-      attempts += 1
-      if (attempts > 120) {
-        // Last resort: scroll to the focused row by its id even if the exact
-        // step anchor never surfaced (a coalescing edge case) — better than
-        // leaving the chat at the tail.
-        const rowEl = el.querySelector(`[data-mid="${focusMsgId}"]`)
-        if (rowEl !== null) scrollTo()
-        // Give up: release the window guard so later scrolls/locates still work.
-        locatingRef.current = false
-        return
-      }
-      const el2 = scrollRef.current
-      if (el2 === undefined) return
-      // Wait only for the RENDERED row by its stable id; scrollTo internally
-      // resolves the finest anchor (step → part → row root) on the next frame.
-      const messageEl2 = el2.querySelector(`[data-message-id="${escapeAttr(focusMsgId)}"]`)
-      if (messageEl2 === null) {
-        timer = setTimeout(retry, 50)
-        return
-      }
-      scrollTo()
-    }
-    timer = setTimeout(retry, 50)
-    return () => clearTimeout(timer)
-  }, [focusMsgId, locateTick, initialFocusMessageId, initialFocusPartId, setScrollTopProgrammatically])
+  useLocateScroll({
+    store: searchLocate, scroll: scrollHandle, focusMsgId, focusAnchorRef,
+    initialFocusMessageId, initialFocusPartId, locateTick,
+  })
 
   /* ── voice input ── 实现见 views/chat/use-chat-voice.ts（S4b 从本文件搬出） ── */
 
@@ -4126,7 +3761,7 @@ function ChatSessionView({
         }}
         {...gestures}
       >
-        <ChatRows onGeometryShift={scrollHandle.scrollBy}
+        <ChatRows scrollRef={scrollRef} onGeometryShift={scrollHandle.scrollBy} onRowsResized={scrollHandle.scheduleResizePin}
           messages={messages}
           {...(delivery === undefined ? {} : { delivery })}
           {...(sendView.ghost === undefined ? {} : { outgoing: sendView.ghost })}

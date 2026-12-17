@@ -99,6 +99,7 @@ export function useSessionState<T>(
       const value = typeof next === 'function' ? (next as (current: T) => T)(base) : next
       // 顺手记一份：下次切回这一场，第一帧就是现在这个样子（而不是空值）。
       if (snapshotKey !== undefined) writeViewSnapshot(scoped.current!.scope, snapshotKey, value)
+      if (previous.epoch === scoped.current!.epoch && Object.is(value, previous.value)) return previous
       return { epoch: scoped.current!.epoch, value }
     })
   }, [snapshotKey])

@@ -1,17 +1,4 @@
-/**
- * 「同一轮出现多张过程卡」的现场取证。
- *
- * 这一批重复问题已经被修过几轮（缺 turn、缺 step、pending 行、页面行/实时行两套 id），
- * 但真机上仍偶尔出现。与其继续猜，不如在**用户真的看到它的那一刻**把当时的行数据
- * 存下来：一次一份 JSON，落到宿主的 dsh-palm-errors/ 目录，事后直接读。
- *
- * 设计约束：
- * - 只上报「疑似重复」，判据保守（同轮 + 工具调用重叠 / 正文相同 / seq 区间重叠）；
- * - 每个会话最多 1 分钟一次，避免刷屏；
- * - 上报失败一律吞掉 —— 诊断绝不能影响聊天。
- *
- * @module dsh-palm/mobile/duplicate-report
- */
+import { mayHaveDuplicates } from '../kernels/identity.ts'
 
 /** 一行里我们关心的字段（避免把整段正文塞进报告）。 */
 export interface DuplicateRowBrief {
@@ -89,16 +76,18 @@ export function findDuplicateCards(
     tools?: readonly { callId: string }[]
   }[],
 ): DuplicatePair[] {
+  if (!mayHaveDuplicates(rows, true)) return []
   const pairs: DuplicatePair[] = []
   const assistants = rows.filter(row => row.kind === 'assistant')
+  const texts = assistants.map(row => (row.text ?? '').replace(/\s+/g, ' ').trim())
   for (let i = 0; i < assistants.length; i += 1) {
+    const a = assistants[i]!
+    const toolsA = new Set(a.tools?.map(tool => tool.callId))
     for (let j = i + 1; j < assistants.length; j += 1) {
-      const a = assistants[i]!
       const b = assistants[j]!
       const sameTurn = a.turn !== undefined && a.turn === b.turn
-      const textA = (a.text ?? '').replace(/\s+/g, ' ').trim()
-      const textB = (b.text ?? '').replace(/\s+/g, ' ').trim()
-      const toolsA = new Set((a.tools ?? []).map(tool => tool.callId))
+      const textA = texts[i]!
+      const textB = texts[j]!
       const sharedTool = (b.tools ?? []).some(tool => toolsA.has(tool.callId))
       const aMin = a.startSeq ?? a.seq
       const aMax = a.seq

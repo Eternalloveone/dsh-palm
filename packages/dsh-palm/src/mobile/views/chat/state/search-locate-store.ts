@@ -19,7 +19,6 @@ import type { RenderMessage } from '../../../render/messages.ts'
 export interface SearchLocateStore {
   pendingTurnOccurrenceRef: { current: number }
   pendingTurnPagesRef: { current: number }
-  locateVerifyTokenRef: { current: number }
   pendingTurnStallsRef: { current: number }
   pendingTurnRowCountRef: { current: number }
   chatSearchComposingRef: { current: boolean }
@@ -31,7 +30,6 @@ export interface SearchLocateStore {
   focusJumpedRef: { current: boolean }
   focusRowFirstRef: { current: boolean }
   focusScrolledRef: { current: boolean }
-  locateSettleRef: { current: number }
   openLocateDoneRef: { current: boolean }
   titleOnlyToastRef: { current: boolean }
   locatingRef: { current: boolean }
@@ -69,7 +67,6 @@ export function createSearchLocateStore(): SearchLocateStore {
     focusTargetRef: { current: undefined },
     pendingTurnOccurrenceRef: { current: 0 },
     pendingTurnPagesRef: { current: 0 },
-    locateVerifyTokenRef: { current: 0 },
     pendingTurnStallsRef: { current: 0 },
     pendingTurnRowCountRef: { current: -1 },
     chatSearchComposingRef: { current: false },
@@ -81,7 +78,6 @@ export function createSearchLocateStore(): SearchLocateStore {
     focusJumpedRef: { current: false },
     focusRowFirstRef: { current: false },
     focusScrolledRef: { current: false },
-    locateSettleRef: { current: 0 },
     openLocateDoneRef: { current: false },
     titleOnlyToastRef: { current: false },
     locatingRef: { current: false },

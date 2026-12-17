@@ -23,6 +23,30 @@ describe('useChatSession', () => {
     expect(result.current.rows.map(entry => entry.id)).toEqual(['a', 'b'])
   })
 
+  it('重复提交同一帧复用行数组', () => {
+    const initialRows: RenderMessage[] = [{ kind: 'user', id: 'u', seq: 1, time: 1, text: 'a' }]
+    const { result } = renderHook(() => useChatSession({ sessionId: 'a', initialRows, getOpenTurn: () => undefined }))
+    act(() => result.current.commitRows(initialRows.slice()))
+    expect(result.current.rows).toBe(initialRows)
+  })
+
+  it('相同的流快照不重复遍历历史，回合变化仍重新投影', () => {
+    let reads = 0
+    let openTurn: number | undefined = 1
+    const snapshot: RenderMessage[] = Array.from({ length: 100 }, (_, index) => ({
+      get kind() { reads += 1; return 'user' as const }, id: `u${index}`, time: index, text: 'hello', seq: index + 1,
+    }))
+    const { result } = renderHook(() => useChatSession({ sessionId: 'a', initialRows: [], getOpenTurn: () => openTurn }))
+    act(() => result.current.commitRows(snapshot))
+    expect(reads).toBeGreaterThan(100)
+    reads = 0
+    act(() => result.current.commitRows(snapshot))
+    expect(reads).toBe(0)
+    openTurn = 2
+    act(() => result.current.commitRows(snapshot))
+    expect(reads).toBeGreaterThan(100)
+  })
+
   it('dedupes by id on a union commit', () => {
     const { result } = renderHook(() => useChatSession({
       sessionId: 's-1',

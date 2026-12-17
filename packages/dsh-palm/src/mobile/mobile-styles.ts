@@ -18,7 +18,17 @@ export const mobileCss = `${designTokensCss()}
  * 排序：000 位于所有区块之前，只定义变量，不产生选择器冲突。
  */
 
+/* 逐项迁移。旧 WebView 会忽略层内声明，基础布局与阅读密度仍保留无层回退。 */
+@layer reset, tokens, base, components, screens, skins;
+@layer tokens {
+  :root {
+    --palm-chat-row-size: calc(var(--palm-lh-body) * 1em);
+  }
+}
+
 :root {
+  --palm-chat-compact-gap: 10px;
+  --palm-chat-compact-inline: 14px;
   /* ── 字号：只有 5 档 ── */
   --palm-t-s: 12px;
   --palm-t-m: 14px;
@@ -4636,10 +4646,9 @@ button.settings-row:focus-visible {
   flex: 1;
   overflow-y: auto;
   overscroll-behavior-y: contain;
-  /* Anchor the viewport to the newest content while streaming: browser
-     scroll anchoring keeps the visible region stable when frames above it
-     change height (Chromium WebView supports this natively). */
-  overflow-anchor: auto;
+  /* The scroll owner compensates measured geometry changes itself. Leaving
+     native anchoring enabled here can apply the same shift a second time. */
+  overflow-anchor: none;
   padding: var(--palm-s3) var(--palm-s3) calc(env(safe-area-inset-bottom, 0) + var(--palm-s3));
   display: flex;
   flex-direction: column;
@@ -4661,22 +4670,12 @@ button.settings-row:focus-visible {
    只改 .chat-scroll 的 gap 时每条只差 4px（12→8），一屏八条才差 28px，真机上
    等于看不出（实测反馈）。所以连用户气泡的内边距、段落间距、正文行高一起收。 */
 [data-density='compact'] .chat-scroll {
-  gap: 8px;
+  gap: var(--palm-s2);
+  --palm-chat-paragraph-gap: var(--palm-chat-compact-gap);
 }
 
 [data-density='compact'] .chat-msg-user {
-  padding: 8px 14px;
-}
-
-[data-density='compact'] .chat-md + .chat-md,
-[data-density='compact'] .chat-flow-text + .chat-flow-text,
-[data-density='compact'] .chat-md + .chat-flow-text,
-[data-density='compact'] .chat-flow-text + .chat-md {
-  margin-top: 10px;
-}
-
-[data-density='compact'] .chat-md-body p + p {
-  margin-top: 10px;
+  padding: var(--palm-s2) var(--palm-chat-compact-inline);
 }
 
 [data-density='compact'] .chat-md-body {
@@ -4778,16 +4777,19 @@ button.settings-row:focus-visible {
   /* 滚动性能：每行是独立的布局/样式边界，长会话上下滑时不必为整个消息列重排。
      不裁剪绘制（不用 paint），否则描边/脉冲动画会被切掉。 */
   contain: layout style;
-  /*
-   * 2026-11-18「空白屏」根治（R1）：屏外的行**不布局、不绘制，但仍留在 DOM 里**。
-   *
-   * 虚拟窗口（use-row-window）之所以反复出问题，是因为它给屏外的行用的是**估值占位**：
-   * 滚动条总高是算出来的，读者能滚进"没有行"的一段，屏幕就只剩下壁纸。交给浏览器做
-   * 之后没有占位、没有估值 —— 滚动条几何永远是真的，\`scrollTop\` 永远不会落在虚空里。
-   * \`auto\` 那一档记住上次量到的真实高度，滚动时不会来回跳。
-   */
   content-visibility: auto;
-  contain-intrinsic-size: auto calc(var(--palm-lh-body) * 12);
+}
+
+/* 仅为高度预留一行，避免宽度参与估算。auto 允许浏览器复用已经量过的真实高度。 */
+@layer components {
+  .chat-msg {
+    contain-intrinsic-block-size: auto var(--palm-chat-row-size);
+  }
+}
+@layer screens {
+  .chat-scroll .chat-msg-assistant {
+    --palm-chat-row-size: calc(var(--palm-lh-body) * 3em);
+  }
 }
 
 /* 入场动画只给「第一次出现的行」。
@@ -5076,13 +5078,13 @@ button.settings-row:focus-visible {
    BETWEEN two adjacent paragraphs (16px) and before/after component
    cards (12px); the message row gap owns the tail spacing. */
 .chat-md-body p { margin: 0; }
-.chat-md-body p + p { margin-top: 16px; }
+.chat-md-body p + p { margin-top: var(--palm-chat-paragraph-gap, var(--palm-s4)); }
 /* While a turn streams, the open tail lives in its own .md-html run next
    to the stable run(s); a blank line between two paragraphs then splits
    them across runs and the p + p rule above stops matching — the gap
    would collapse to 0 while streaming and pop to 16px the moment the
    tail closes into the same run. Keep the same rhythm across runs. */
-.chat-md .md-html + .md-html { margin-top: 16px; }
+.chat-md .md-html + .md-html { margin-top: var(--palm-chat-paragraph-gap, var(--palm-s4)); }
 /* A flow splits one message into several MarkdownText bodies (tool calls
    interleave text runs): adjacent bodies must keep the same paragraph
    rhythm, or the paragraph gap collapses to 0 the moment a tool lands.
@@ -5094,7 +5096,7 @@ button.settings-row:focus-visible {
 .chat-md + .chat-md,
 .chat-flow-text + .chat-flow-text,
 .chat-md + .chat-flow-text,
-.chat-flow-text + .chat-md { margin-top: 16px; }
+.chat-flow-text + .chat-md { margin-top: var(--palm-chat-paragraph-gap, var(--palm-s4)); }
 /* Paragraph → code/diff card: the card is a sibling of the .md-html run
    (not of the <p> inside it), so the gap lives on the run boundary. */
 .chat-md .md-html + .code-block,

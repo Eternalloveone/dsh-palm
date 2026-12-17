@@ -62,6 +62,7 @@ export interface RowWindowInput {
    * 不接这条回调，那些行的实测值就只能记不用 —— 用了会把屏幕上看到的内容顶走。
    */
   onGeometryShift?: (delta: number) => void
+  onRowsResized?: () => void
 }
 
 export interface RowWindow {
@@ -85,7 +86,7 @@ const NO_KEY = (): undefined => undefined
  * @returns 渲染区间与上下占位高度
  */
 export function useRowWindow(input: RowWindowInput): RowWindow {
-  const { total, focusIndex, sessionKey, estimate, scroller, keyOf, onGeometryShift } = input
+  const { total, focusIndex, sessionKey, estimate, scroller, keyOf, onGeometryShift, onRowsResized } = input
 
   /** 从尾部往上数，这一帧挂多少行（首帧只挂一屏，其余在空闲里补齐）。 */
   const [mountedState, setMounted] = useState(WINDOW_MIN_ROWS)
@@ -192,7 +193,7 @@ export function useRowWindow(input: RowWindowInput): RowWindow {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [scroller, filling])
+  }, [scroller, filling, sessionKey])
 
   /*
    * 读者往上滑到已挂载区间的上沿：**当场**再挂一屏，别等他滑进还没挂的那段。
@@ -208,20 +209,19 @@ export function useRowWindow(input: RowWindowInput): RowWindow {
     return () => scroller.removeEventListener('scroll', onScroll)
   }, [scroller, total])
 
-  /*
-   * 上方突然多出内容 → 把**浏览器刚算完的真实高差**交给滚动所有者补回去：读者眼中的
-   * 画面不动，贴底时也仍在底部。差值不经过账本，也就不会带上估值误差。
-   * （写点是 `use-stick-to-bottom` 一处 —— 这里只报数，不直接改滚动位置。）
-   */
-  const heightRef = useRef(0)
+  // 只补同一窗口向上铺开产生的高差。历史补页由 useChatHistory 按行恢复，
+  // 尾部追加由贴底状态机决定是否跟随，不能把它们也当成视口上方的位移。
+  const geometry = useRef<{ scroller: HTMLElement; sessionKey: string; start: number; total: number; height: number } | undefined>(undefined)
   useLayoutEffect(() => {
-    if (scroller === null) return
+    if (!scroller) { geometry.current = undefined; return }
+    const previous = geometry.current
     const height = scroller.scrollHeight
-    const previous = heightRef.current
-    heightRef.current = height
-    if (previous === 0 || height <= previous) return
-    shiftRef.current?.(height - previous)
-  }, [scroller, start, end, total])
+    geometry.current = { scroller, sessionKey, start, total, height }
+    if (previous?.scroller !== scroller || previous.sessionKey !== sessionKey || previous.total !== total
+      || start >= previous.start || !previous.height || focusIndex >= 0) return
+    const delta = height - previous.height
+    if (delta) shiftRef.current?.(delta)
+  }, [scroller, sessionKey, start, total, focusIndex])
 
   /*
    * 实测高度：ResizeObserver 盯住**当前渲染出来的行**（只有它们在 DOM 里）。
@@ -242,16 +242,18 @@ export function useRowWindow(input: RowWindowInput): RowWindow {
       changed = false
       setGeometryVersion(version => version + 1)
     }
-    const take = (node: Element): void => {
+    const measured = new WeakMap<Element, number>()
+    const take = (node: Element, view: DOMRect): void => {
       const key = node.getAttribute('data-row-key')
       if (key === null || key === '') return
-      // content-visibility: auto 的屏外行，offsetHeight 是 contain-intrinsic-size 的
-      // 占位值（真 Chrome 实测：真内容 1376px 的行报 300px）—— 那不是「实测」，写进
-      // 账本会把占位当身高。只量当前在视口里的行；滚进来后 ResizeObserver 还会再叫。
       const box = node.getBoundingClientRect()
-      const view = scroller.getBoundingClientRect()
+      // 首次观察只建立基准。屏幕上方已挂载的行只补真实变化，不拿估值当旧高度。
+      const previous = measured.get(node)
+      measured.set(node, box.height)
+      if (previous !== undefined && box.top + previous - shift <= view.top) {
+        shift += box.height - previous
+      }
       if (box.bottom <= view.top || box.top >= view.bottom) return
-      // 读一次布局属性是这一层被允许的成本：账本要靠它把"估"换成"实测"。
       const height = (node as HTMLElement).offsetHeight
       if (height <= 0) return
       const result = metrics.record(key, height)
@@ -259,16 +261,20 @@ export function useRowWindow(input: RowWindowInput): RowWindow {
       shift += result.shift
     }
     const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) take(entry.target)
+      const view = scroller.getBoundingClientRect()
+      for (const entry of entries) take(entry.target, view)
+      if (geometry.current && geometry.current.start > 0) geometry.current.height = scroller.scrollHeight
       flush()
+      onRowsResized?.()
     })
+    const view = scroller.getBoundingClientRect()
     for (const node of scroller.querySelectorAll('[data-row-key]')) {
-      observer.observe(node)
-      take(node)
+      observer.observe(node, { box: 'border-box' })
+      take(node, view)
     }
     flush()
     return () => { observer.disconnect() }
-  }, [scroller, metrics, start, end])
+  }, [scroller, sessionKey, metrics, start, end, onRowsResized])
 
   if (total < WINDOW_MIN_ROWS) return { start: 0, end: total, topSpacer: 0, bottomSpacer: 0 }
   return { start, end, topSpacer, bottomSpacer }

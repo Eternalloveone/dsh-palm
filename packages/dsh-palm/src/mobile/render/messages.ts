@@ -45,7 +45,7 @@
 
 // 身份规则搬进 Identity 内核（W2-1）。这是本模块**唯一**的 import，且只依赖
 // src/mobile 内部：不引入任何外部包，页面依旧是自洽的一坨。
-import { normalizeTurnNumbers, rowKey as rowIdentity, type IdentifiableRow } from '../kernels/identity.ts'
+import { mayHaveDuplicates, normalizeTurnNumbers, rowKey as rowIdentity, type IdentifiableRow } from '../kernels/identity.ts'
 // 投影层（W3-3）：正文/附件解析搬去 projections/content.ts，这里只转手。
 import { isRecord, pickNumber, pickString } from '../projections/json.ts'
 export { rowIdentity }
@@ -316,7 +316,8 @@ function decodePendingTurnStep(id: string): { turn: number; step: number } | und
  * re-index it. Immutable: `next` is a fresh object; the old one is untouched.
  */
 function replaceMessage(state: FoldState, oldMessage: RenderMessage, next: RenderMessage): void {
-  let index = state.messages.indexOf(oldMessage)
+  const tail = state.messages.length - 1
+  let index = state.messages[tail] === oldMessage ? tail : state.messages.indexOf(oldMessage)
   if (index === -1) {
     // The (turn, step) index can outlive the row OBJECT it points at: an
     // earlier rewrite swapped that object for a fresh one. Dropping the
@@ -1529,7 +1530,7 @@ export const KEEP_ORPHAN_REPORT_TURNS = 2
  * @returns 收敛后的行（顺序保持）
  */
 export function collapseDuplicateRows(rows: readonly RenderMessage[]): RenderMessage[] {
-  if (rows.length < 2) return [...rows]
+  if (rows.length < 2 || !mayHaveDuplicates(rows)) return [...rows]
   const scoreOf = (item: RenderMessage): number =>
     (item.tools?.length ?? 0) * 1000
     + (item.text?.length ?? 0)
@@ -1541,13 +1542,15 @@ export function collapseDuplicateRows(rows: readonly RenderMessage[]): RenderMes
     if (rows[index]?.kind === 'assistant') assistants.push(index)
   }
   for (let a = 0; a < assistants.length; a += 1) {
+    const leftIndex = assistants[a]!
+    if (drop.has(leftIndex)) continue
+    const left = rows[leftIndex]!
+    const callIds = new Set(left.tools?.map(tool => tool.callId))
     for (let b = a + 1; b < assistants.length; b += 1) {
-      const leftIndex = assistants[a]!
+      if (drop.has(leftIndex)) break
       const rightIndex = assistants[b]!
-      if (drop.has(leftIndex) || drop.has(rightIndex)) continue
-      const left = rows[leftIndex]!
+      if (drop.has(rightIndex)) continue
       const right = rows[rightIndex]!
-      const callIds = new Set((left.tools ?? []).map(tool => tool.callId))
       const sharedTool = (right.tools ?? []).some(tool => callIds.has(tool.callId))
       const leftMin = left.startSeq ?? left.seq
       const rightMin = right.startSeq ?? right.seq
@@ -1623,45 +1626,6 @@ export function dedupeSameStep(rows: readonly RenderMessage[]): readonly RenderM
   if (drop === undefined) return rows
   return rows.filter((_, index) => drop?.has(index) !== true)
 }
-
-/**
- * 两行"画出来会一模一样"吗（用来复用旧对象，避免无意义重渲染）。
- *
- * 为什么需要：进会话时网络页会给出同一行的一份新对象（内容相同），React 收到新对象
- * 就重渲染 —— 交付卡、工具卡都会"重新画一遍"，用户看到的就是"卡片重新渲染显示"。
- * 内容等价时**返回旧对象**，React 就跳过这次渲染。
- *
- * 只比较影响渲染的字段，不比对象引用，也不做深比较（开销可控）。
- */
-function sameRenderedRow(left: RenderMessage, right: RenderMessage): boolean {
-  if (left === right) return true
-  if (left.kind !== right.kind) return false
-  if (left.turn !== right.turn || left.step !== right.step) return false
-  if (left.seq !== right.seq) return false
-  if (left.pending !== right.pending) return false
-  if ((left.text ?? '') !== (right.text ?? '')) return false
-  if ((left.reasoning ?? '') !== (right.reasoning ?? '')) return false
-  if ((left.toolSummary ?? '') !== (right.toolSummary ?? '')) return false
-  const leftTools = left.tools ?? []
-  const rightTools = right.tools ?? []
-  if (leftTools.length !== rightTools.length) return false
-  for (let index = 0; index < leftTools.length; index += 1) {
-    const a = leftTools[index]
-    const b = rightTools[index]
-    if (a === undefined || b === undefined) return false
-    if (a.callId !== b.callId || a.state !== b.state || a.name !== b.name) return false
-  }
-  const leftFiles = left.deliverables ?? []
-  const rightFiles = right.deliverables ?? []
-  if (leftFiles.length !== rightFiles.length) return false
-  for (let index = 0; index < leftFiles.length; index += 1) {
-    if (leftFiles[index]?.path !== rightFiles[index]?.path) return false
-  }
-  if ((left.flow?.length ?? 0) !== (right.flow?.length ?? 0)) return false
-  return true
-}
-
-
 
 /**
  * 同一次工具调用的两个版本，合并成"状态取新的、内容取全的"。
@@ -1763,12 +1727,27 @@ export function preferRicherRows(
    * 一行覆盖它（同一轮已被并成一行，或同一行换了个身份），页已经表达过 → 不重复保留。
    */
   const pageTailSeq = next[next.length - 1]!.seq
-  const covered = (seq: number): boolean => next.some((row) => {
-    const start = row.startSeq ?? row.seq
-    return start <= seq && row.seq >= seq
-  })
+  const nextKeys = new Set(next.map(row => rowIdentity(row)))
+  // Most stream frames just replace a row. Only index coverage for actual gaps.
+  let ranges: { start: number; end: number }[] | undefined
+  const covered = (seq: number): boolean => {
+    if (ranges === undefined) {
+      ranges = next.map(row => ({ start: row.startSeq ?? row.seq, end: row.seq }))
+        .sort((a, b) => a.start - b.start)
+      let end = -Infinity
+      for (const range of ranges) range.end = end = Math.max(end, range.end)
+    }
+    let lo = 0
+    let hi = ranges.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (ranges[mid]!.start <= seq) lo = mid + 1
+      else hi = mid
+    }
+    return lo > 0 && ranges[lo - 1]!.end >= seq
+  }
   const carried = previous.filter((row) => {
-    if (next.some(other => rowIdentity(other) === rowIdentity(row))) return false
+    if (nextKeys.has(rowIdentity(row))) return false
     // 页比屏幕还旧（尾页没吃到最后一帧）：屏上这几行是更新的真相，不能因为页里没有就丢。
     if (row.seq > pageTailSeq) return true
     if (row.seq < firstNextSeq) return false
@@ -1797,8 +1776,7 @@ export function preferRicherRows(
     // 那份顶掉 → 计划和交付卡消失。现在所有行走同一条合并路径。
     // 内容等价时**复用旧对象**：React 拿到同一个引用就跳过这次渲染，
     // 交付卡/工具卡不会在"网络页到达"那一拍被重画一遍（真机："卡片重新渲染显示"）。
-    const mergedRow = mergeRows(merged[at]!, row)
-    merged[at] = sameRenderedRow(merged[at]!, mergedRow) ? merged[at]! : mergedRow
+    merged[at] = mergeRows(merged[at]!, row)
   }
   for (const older of seeded) pushOrMerge(older)
   for (const row of next) {
@@ -1837,15 +1815,14 @@ export function preferRicherRows(
  * 折出来的，参数、diff、交付物、计划都还在）。
  */
 function mergeRows(before: RenderMessage, row: RenderMessage): RenderMessage {
-  const tools = row.tools === undefined
-    ? before.tools
-    : row.tools.map(tool => richerTool(tool, before.tools?.find(other => other.callId === tool.callId)))
-  const unionTools = tools === undefined
-    ? undefined
-    : [
-      ...tools,
-      ...(before.tools ?? []).filter(old => !tools.some(tool => tool.callId === old.callId)),
-    ]
+  if (before === row) return before
+  let unionTools = row.tools ?? before.tools
+  if (row.tools !== undefined && before.tools !== undefined && row.tools !== before.tools) {
+    const old = new Map(before.tools.map(tool => [tool.callId, tool]))
+    const ids = new Set(row.tools.map(tool => tool.callId))
+    unionTools = row.tools.map(tool => richerTool(tool, old.get(tool.callId)))
+    for (const tool of before.tools) if (!ids.has(tool.callId)) unionTools.push(tool)
+  }
   /*
    * 正文、stepTexts、stepSeqs、flow 是**同一份内容的四个视图**，必须来自同一侧。
    *
@@ -1978,39 +1955,23 @@ function heavierRow(left: RenderMessage, right: RenderMessage): RenderMessage {
  * 比的是**合并后**的行，判据必须偏保守（宁可判"变了"多绘一次，也不要漏掉一次变化）。
  */
 function sameRowContent(left: RenderMessage, right: RenderMessage): boolean {
-  const toolKey = (row: RenderMessage): string => (row.tools ?? [])
-    .map(tool => `${tool.callId}\u0002${tool.name}\u0002${tool.state}\u0002${tool.arguments ?? ''}\u0002${tool.view === undefined ? '' : JSON.stringify(tool.view)}`)
-    .join('\u0002')
-  const flowKey = (row: RenderMessage): string => (row.flow ?? [])
-    .map(part => part.kind === 'tool' ? `c:${part.callId}` : `${part.kind}:${part.seq ?? ''}:${part.text}`)
-    .join('\u0002')
-  return left.id === right.id
-    && left.kind === right.kind
-    && left.text === right.text
-    && left.reasoning === right.reasoning
-    && left.seq === right.seq
-    && left.time === right.time
-    && left.turn === right.turn
-    && left.step === right.step
-    && left.pending === right.pending
-    && left.failed === right.failed
-    && left.maxTokens === right.maxTokens
-    && left.durationMs === right.durationMs
-    && left.turnStartAt === right.turnStartAt
-    && left.firstSeenAt === right.firstSeenAt
-    && left.startSeq === right.startSeq
-    && flowKey(left) === flowKey(right)
-    && toolKey(left) === toolKey(right)
-    && JSON.stringify(left.deliverables ?? null) === JSON.stringify(right.deliverables ?? null)
-    && (left.produced ?? []).join('\u0002') === (right.produced ?? []).join('\u0002')
-    && JSON.stringify(left.images ?? null) === JSON.stringify(right.images ?? null)
-    && JSON.stringify(left.files ?? null) === JSON.stringify(right.files ?? null)
-    && JSON.stringify(left.plan ?? null) === JSON.stringify(right.plan ?? null)
-    && JSON.stringify(left.usage ?? null) === JSON.stringify(right.usage ?? null)
-    && left.toolSummary === right.toolSummary
-    && left.searchText === right.searchText
-    && (left.stepTexts ?? []).join('\u0002') === (right.stepTexts ?? []).join('\u0002')
-    && (left.stepSeqs ?? []).join(',') === (right.stepSeqs ?? []).join(',')
+  return sameValue(left, right)
+}
+
+/** Folded rows are acyclic JSON data. Shared branches cost a reference check.
+ * Missing and undefined fields are equivalent after projection. */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length
+      && a.every((value, index) => sameValue(value, b[index]))
+  }
+  const left = a as Record<string, unknown>
+  const right = b as Record<string, unknown>
+  for (const key of Object.keys(left)) if (!sameValue(left[key], right[key])) return false
+  for (const key of Object.keys(right)) if (!Object.hasOwn(left, key) && right[key] !== undefined) return false
+  return true
 }
 
 /**
@@ -2906,7 +2867,7 @@ export function hideHistoricalProcessCards(
   // 只认紧邻的续跑（后一段 turn = 前一段 + 1 且前一段已收工），不碰「同段两条独立回答 /
   // 同 turn 的两次出现」—— 那些各有各的卡，是既有契约（有用例守着）。
   const hidden = new Set<string>()
-  let segment: readonly RenderMessage[] = []
+  let segment: RenderMessage[] = []
   const settle = (): void => {
     for (let i = 1; i < segment.length; i += 1) {
       const prev = segment[i - 1]!
@@ -2920,7 +2881,7 @@ export function hideHistoricalProcessCards(
   }
   for (const row of rows) {
     if (row.kind === 'user') { settle(); continue }
-    if (row.kind === 'assistant') segment = [...segment, row]
+    if (row.kind === 'assistant') segment.push(row)
   }
   settle()
   // 再收敛到最近 keepTurns 轮：更早的轮次挂着卡，屏幕上就是一排「过程条」。

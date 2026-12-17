@@ -9,144 +9,135 @@
  *   node tools/mobile-perf/run.mjs --json          # 只输出 JSON（给门禁/看板用）
  *   node tools/mobile-perf/run.mjs --update-budget # 把这次的实测写成新预算
  *
- * 指标（都在聊天页，用最长的会话）：
+ * 指标（都在聊天页，用最长的空闲会话）：
  *   firstContentMs  首次出现消息行的时间
  *   scrollFps       连续滚动 1.5 秒的平均帧率（rAF 间隔推算）
- *   inputLatencyMs  往输入框敲一个字到值出现的时间（中位数，取 5 次）
+ *   inputLatencyMs  往输入框敲一个字到 React 启用发送按钮的时间（中位数，取 5 次）
  *
- * 预算是**上限**，超了算不合格；预算写在 tools/mobile-perf/budget.json。
+ * 耗时设上限，帧率设下限；预算写在 tools/mobile-perf/budget.json。
  */
-import { readFile, writeFile } from 'node:fs/promises'
+import { writeFile } from 'node:fs/promises'
 import { PAIR_DEVICE_ID } from '../lib/pair-cookie.mjs'
 import { BASE, WORKSPACE, chatUrl, pw, rpc } from '../mobile-scenarios/lib/env.mjs'
+import { loadPerformanceBudget, PERFORMANCE_BUDGET_FILE, validatePerformanceBudget } from './perf-budget.mjs'
+import { installInputLatencyProbe } from './input-probe.mjs'
+import { selectIdlePerformanceSession } from './session-selection.mjs'
 
-const BUDGET_FILE = new URL('./budget.json', import.meta.url)
 const jsonOnly = process.argv.includes('--json')
 const updateBudget = process.argv.includes('--update-budget')
 const headed = process.argv.includes('--headed')
 
-const DEFAULT_BUDGET = { firstContentMs: 6000, scrollFps: 40, inputLatencyMs: 120 }
-
-async function loadBudget() {
-  try {
-    return { ...DEFAULT_BUDGET, ...JSON.parse(await readFile(BUDGET_FILE, 'utf8')) }
-  } catch {
-    return { ...DEFAULT_BUDGET }
-  }
-}
-
 /** 挑一条历史最长的会话（长会话才压得出问题）。 */
 async function pickLongSession() {
-  const explicit = process.env.PALM_SESSION
-  if (explicit !== undefined && explicit !== '') return explicit
-  const list = (await rpc('session.list', { workspaceId: WORKSPACE }))?.value?.items ?? []
-  const ranked = list
+  const explicit = process.env.PALM_SESSION || undefined
+  const ranked = explicit === undefined
+    ? ((await rpc('session.list', { workspaceId: WORKSPACE }))?.value?.items ?? [])
     .map(item => ({
       id: item.sessionId ?? item.id,
       turns: item.projections?.values?.sessionStats?.turns ?? 0,
     }))
     .filter(entry => typeof entry.id === 'string' && entry.id !== '')
     .sort((a, b) => b.turns - a.turns)
-  return ranked[0]?.id
+    : []
+  return await selectIdlePerformanceSession(
+    ranked.map(entry => entry.id),
+    sessionId => rpc('mobile.turnState', { sessionId }),
+    explicit,
+  )
 }
 
-const budget = await loadBudget()
-const sessionId = await pickLongSession()
-if (sessionId === undefined) {
-  console.error('没有可用的会话')
+const budget = await loadPerformanceBudget()
+let sessionId
+try {
+  sessionId = await pickLongSession()
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error))
   process.exit(1)
 }
 
+async function measureInput(page) {
+  const input = page.locator('textarea.chat-input')
+  await input.waitFor({ state: 'visible', timeout: 5_000 })
+  if (!await page.evaluate(installInputLatencyProbe)) {
+    throw new Error('需要空闲会话和空白输入框，已保留现有草稿。')
+  }
+  try {
+    for (let index = 0; index < 5; index += 1) {
+      await input.press('x')
+      await page.waitForFunction(count => window.__palmPerfInputProbe?.samples.length === count,
+        index + 1, { timeout: 5_000 })
+      await input.press('Backspace')
+      await page.waitForSelector('button.chat-send:disabled:not(.chat-send-stop, .chat-send-queued)', {
+        timeout: 5_000,
+      })
+    }
+    const samples = await page.evaluate(() => window.__palmPerfInputProbe.samples)
+    return Math.ceil(samples.sort((a, b) => a - b)[2])
+  } finally {
+    await page.evaluate(() => window.__palmPerfInputProbe?.dispose())
+    if (await input.inputValue() === 'x') await input.fill('')
+  }
+}
+
+async function measure(page) {
+  await page.goto(chatUrl(sessionId, { debug: false }), { waitUntil: 'domcontentloaded' })
+  const firstContent = await page.waitForFunction(() => {
+    const box = document.querySelector('.chat-scroll')
+    if (!box) return false
+    const view = box.getBoundingClientRect()
+    for (const row of box.querySelectorAll('[data-message-id]')) {
+      const rect = row.getBoundingClientRect()
+      if (rect.height && rect.bottom > view.top && rect.top < view.bottom) return Math.ceil(performance.now())
+    }
+    return false
+  }, undefined, { timeout: 10_000 })
+  const firstContentMs = await firstContent.jsonValue()
+  await page.waitForTimeout(1500)
+
+  const scrollFps = await page.evaluate(async () => {
+    const box = document.querySelector('.chat-scroll')
+    if (!box || !box.clientHeight || box.scrollHeight <= box.clientHeight) {
+      throw new Error('会话没有可滚动内容，无法测量滚动帧率。')
+    }
+    // 让跟随状态机识别读者主动上翻，避免贴底补偿与采样竞争。
+    box.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -24 }))
+    let direction = -1
+    let moved = 0
+    let last = box.scrollTop
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+    const start = await frame()
+    let now = start
+    while (now - start < 1500) {
+      if (last <= 0) direction = 1
+      else if (last + box.clientHeight >= box.scrollHeight - 1) direction = -1
+      box.scrollTop = last + direction * 24
+      now = await frame()
+      const top = box.scrollTop
+      if (top !== last) moved++
+      last = top
+    }
+    return Math.round(1000 * moved / (now - start))
+  })
+  const inputLatencyMs = await measureInput(page)
+  return { firstContentMs, scrollFps, inputLatencyMs }
+}
+
 const browser = await pw.chromium.launch({ channel: 'chrome', headless: !headed })
-const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
-const cookies = process.env.PALM_PAIR === undefined ? [] : []
-void cookies
-await context.addCookies([{
-  name: 'dsh_pair',
-  value: PAIR_DEVICE_ID,
-  domain: '127.0.0.1',
-  path: '/',
-}])
-const page = await context.newPage()
-
-// ── ① 首屏：从导航到"第一条消息行可见" ────────────────────────────────
-const navStartedAt = Date.now()
-await page.goto(chatUrl(sessionId), { waitUntil: 'domcontentloaded' })
-let firstContentMs
-for (let i = 0; i < 200; i += 1) {
-  await page.waitForTimeout(50)
-  const rows = await page.evaluate(() => document.querySelectorAll('[data-message-id]').length)
-  if (rows > 0) { firstContentMs = Date.now() - navStartedAt; break }
+let metrics
+try {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+  await context.addCookies([{ name: 'dsh_pair', value: PAIR_DEVICE_ID, url: BASE }])
+  metrics = await measure(await context.newPage())
+} finally {
+  await browser.close()
 }
-await page.waitForTimeout(1500)
 
-// ── ② 滚动帧率：滚 1.5 秒，统计 rAF 间隔 ───────────────────────────────
-const scrollFps = await page.evaluate(async () => {
-  const scroller = document.querySelector('.chat-scroll') ?? document.scrollingElement
-  if (scroller === null) return 0
-  const frames = []
-  let last = performance.now()
-  const started = performance.now()
-  let stop = false
-  const tick = () => {
-    const now = performance.now()
-    frames.push(now - last)
-    last = now
-    if (now - started >= 1500) { stop = true; return }
-    requestAnimationFrame(tick)
-  }
-  requestAnimationFrame(tick)
-  // 同时滚动：每帧往下推 24px，滚到底再回顶部继续
-  const step = () => {
-    if (stop) return
-    scroller.scrollTop += 24
-    if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2) scroller.scrollTop = 0
-    requestAnimationFrame(step)
-  }
-  requestAnimationFrame(step)
-  await new Promise(resolve => setTimeout(resolve, 1700))
-  const usable = frames.filter(delta => delta > 0)
-  if (usable.length === 0) return 0
-  const average = usable.reduce((sum, delta) => sum + delta, 0) / usable.length
-  return Math.round(1000 / average)
-})
-
-// ── ③ 输入延迟：敲一个字 → 值出现 ─────────────────────────────────────
-const inputLatencyMs = await page.evaluate(async () => {
-  const input = document.querySelector('textarea')
-  if (input === null) return -1
-  input.focus()
-  const samples = []
-  for (let i = 0; i < 5; i += 1) {
-    const started = performance.now()
-    const before = input.value
-    input.value = `${before}x`
-    input.dispatchEvent(new Event('input', { bubbles: true }))
-    // 等 React 把这次输入画到 DOM 上
-    await new Promise(resolve => requestAnimationFrame(() => resolve(undefined)))
-    samples.push(performance.now() - started)
-    input.value = before
-    input.dispatchEvent(new Event('input', { bubbles: true }))
-    await new Promise(resolve => setTimeout(resolve, 60))
-  }
-  samples.sort((a, b) => a - b)
-  return Math.round(samples[Math.floor(samples.length / 2)])
-})
-
-// 清理：别把测试字符留在输入框里
-await page.locator('textarea').first().fill('').catch(() => undefined)
-await browser.close()
-
-const measured = {
-  sessionId,
-  firstContentMs: firstContentMs ?? -1,
-  scrollFps,
-  inputLatencyMs,
-}
+const { firstContentMs, scrollFps, inputLatencyMs } = metrics
+const measured = { sessionId, ...metrics }
 const checks = [
-  { key: 'firstContentMs', ok: firstContentMs !== undefined && firstContentMs <= budget.firstContentMs, budget: budget.firstContentMs },
+  { key: 'firstContentMs', ok: firstContentMs > 0 && firstContentMs <= budget.firstContentMs, budget: budget.firstContentMs },
   { key: 'scrollFps', ok: scrollFps >= budget.scrollFps, budget: budget.scrollFps, direction: 'min' },
-  { key: 'inputLatencyMs', ok: inputLatencyMs >= 0 && inputLatencyMs <= budget.inputLatencyMs, budget: budget.inputLatencyMs },
+  { key: 'inputLatencyMs', ok: inputLatencyMs > 0 && inputLatencyMs <= budget.inputLatencyMs, budget: budget.inputLatencyMs },
 ]
 const failed = checks.filter(check => !check.ok)
 
@@ -160,16 +151,16 @@ if (jsonOnly) {
     ['滚动帧率', measured.scrollFps, budget.scrollFps, '≥'],
     ['输入延迟(ms)', measured.inputLatencyMs, budget.inputLatencyMs, '≤'],
   ]
-  for (const [name, value, limit, symbol] of rows) {
-    const pass = symbol === '≤' ? value <= limit : value >= limit
+  for (const [index, [name, value, limit, symbol]] of rows.entries()) {
+    const pass = checks[index].ok
     console.log(`${String(name).padEnd(14)}${String(value).padEnd(10)}${symbol}${String(limit).padEnd(8)}${pass ? 'PASS' : 'FAIL'}`)
   }
   console.log(failed.length === 0 ? '\n结论：性能预算内 ✓' : `\n结论：${failed.length} 项超预算 ✗`)
 }
 
 if (updateBudget) {
-  const next = { firstContentMs: measured.firstContentMs, scrollFps: measured.scrollFps, inputLatencyMs: Math.max(measured.inputLatencyMs, 0) }
-  await writeFile(BUDGET_FILE, JSON.stringify(next, null, 2), 'utf8')
+  const next = validatePerformanceBudget(metrics)
+  await writeFile(PERFORMANCE_BUDGET_FILE, JSON.stringify(next, null, 2) + '\n', 'utf8')
   if (!jsonOnly) console.log('已把这次实测写成新预算（budget.json）')
 }
 
