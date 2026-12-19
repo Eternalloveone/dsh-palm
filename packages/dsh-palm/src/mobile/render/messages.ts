@@ -946,7 +946,15 @@ function applyToolResult(state: FoldState, event: WireEvent): void {
           })()),
         }
       : tool)
-    const next: RenderMessage = { ...row, tools: nextTools, seq: event.seq, time: event.time }
+    // A replayed tool/result (context compaction re-emits old results with a
+    // fresh high seq) can hit a page-seeded, already-coalesced turn row whose
+    // seq range is startSeq..seq. Do not move its seq to the replay seq: that
+    // would stretch one old turn's range over every later turn, and
+    // collapseDuplicateRows would then drop them all as "overlapping-seq" —
+    // the screen becomes user bubbles only. Single-step rows still advance.
+    const next: RenderMessage = row.startSeq === undefined
+      ? { ...row, tools: nextTools, seq: event.seq, time: event.time }
+      : { ...row, tools: nextTools }
     replaceMessage(state, row, next)
     // The diff lands while the step may still be streaming: keep the index on
     // the fresh row or the following chunks bind to the orphaned object.
