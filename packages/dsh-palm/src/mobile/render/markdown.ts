@@ -697,12 +697,49 @@ export function parseSegments(source: string): MarkdownSegment[] {
   return segments
 }
 
-/** Split one table row into cells (respecting the leading/trailing pipes). */
+/**
+ * Split one table row into cells (respecting outer pipes and GFM `\|` escapes).
+ *
+ * GFM allows a literal pipe inside a cell as `\|` (including inside code
+ * spans). A plain `split('|')` cut `mean\|raw\|` into two columns and a
+ * trailing backslash, shifting the header away from every body row (真机
+ * 2026-12-20：表头 4 列被拆成 10 列). Count the backslash run: an odd number
+ * escapes the pipe, an even number leaves it as a delimiter.
+ */
 function splitTableRow(line: string): string[] {
-  const trimmed = line.trim()
-  const inner = trimmed.startsWith('|') ? trimmed.slice(1) : trimmed
-  const withoutTrailing = inner.endsWith('|') ? inner.slice(0, -1) : inner
-  return withoutTrailing.split('|').map((cell) => cell.trim())
+  const raw = line.trim()
+  const trailingPipeEscaped = (() => {
+    let slashes = 0
+    for (let i = raw.length - 2; i >= 0 && raw[i] === '\\'; i -= 1) slashes += 1
+    return raw.endsWith('|') && slashes % 2 === 1
+  })()
+  const start = raw.startsWith('|') ? 1 : 0
+  const end = raw.endsWith('|') && !trailingPipeEscaped ? raw.length - 1 : raw.length
+  const cells: string[] = []
+  let cell = ''
+  for (let i = start; i < end; i += 1) {
+    const ch = raw[i]!
+    if (ch === '\\') {
+      let run = i
+      while (run < end && raw[run] === '\\') run += 1
+      if (run < end && raw[run] === '|' && (run - i) % 2 === 1) {
+        cell += '\\'.repeat(run - i - 1) + '|'
+        i = run
+        continue
+      }
+      cell += raw.slice(i, run)
+      i = run - 1
+      continue
+    }
+    if (ch === '|') {
+      cells.push(cell.trim())
+      cell = ''
+      continue
+    }
+    cell += ch
+  }
+  cells.push(cell.trim())
+  return cells
 }
 
 /* ── streaming prefix parse ────────────────────────────────────────────

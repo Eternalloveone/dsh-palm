@@ -236,6 +236,25 @@ describe('renderMarkdown', () => {
     expect(html).toContain('<td><span class="chat-md-cell">c1</span></td><td><span class="chat-md-cell">c2</span></td>')
   })
 
+  it('GFM 表格：\\| 是单元格里的字面竖线，不是列分隔符', () => {
+    const html = renderMarkdown(
+      '| 方案 | 0x75 RX/TX mean\\|raw\\| | 0x76 TX mean\\|raw\\| | 0x7F RX/TX mean\\|raw\\| |\n'
+      + '|---|---:|---:|---:|\n'
+      + '| Legacy | 3642 / 621 | 749 | 4389 / 347 |',
+    )
+    expect(html).toContain(
+      '<thead><tr><th><span class="chat-md-cell">方案</span></th>'
+      + '<th><span class="chat-md-cell">0x75 RX/TX mean|raw|</span></th>'
+      + '<th><span class="chat-md-cell">0x76 TX mean|raw|</span></th>'
+      + '<th><span class="chat-md-cell">0x7F RX/TX mean|raw|</span></th></tr></thead>',
+    )
+    expect((html.match(/<th>/g) ?? [])).toHaveLength(4)
+    expect(html).toContain('<td><span class="chat-md-cell">3642 / 621</span></td>')
+    // 代码 span 里的 \| 同样是字面竖线（GFM 规定包括 code span）。
+    expect(renderMarkdown('| a | b |\n| --- | --- |\n| `x\\|y` | z |'))
+      .toContain('<td><span class="chat-md-cell"><code>x|y</code></span></td><td><span class="chat-md-cell">z</span></td>')
+  })
+
   it('normalizes CRLF and keeps user-visible text intact', () => {
     // Hard line breaks render as <br /> (the streaming preview uses the
     // same form, so a turn closing never collapses a multi-line paragraph).
