@@ -12,7 +12,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { HistoryAdapter, META_CACHE_LIMIT, META_TTL_MS, historyCacheSize, historyCachedCursor } from './api-proxy-history.ts'
 
 /** One follow opening frame (the adapter only consumes `cursor`/`projections`). */
-function snapshot(cursor: number, values: Record<string, unknown> = {}): unknown {
+function snapshot(cursor: number, values: Record<string, unknown> = {}) {
   return {
     type: 'snapshot',
     header: {},
@@ -44,6 +44,131 @@ function fakeSession(frames: Array<{ cursor: number; values?: Record<string, unk
 }
 
 describe('HistoryAdapter cursor refresh', () => {
+  it('addresses a child with its durable parent and never shares ordinary openings', async () => {
+    const follow = vi.fn(async function* () { yield snapshot(-1) })
+    const events = vi.fn(async () => ({ records: [], hasMore: false }))
+    const adapter = new HistoryAdapter({ follow, events } as never)
+    const { signal } = new AbortController()
+    const child = { parentSessionId: 'root', mode: 'continuable' as const }
+    const address = { kind: 'subagent', childSessionId: 'c', ...child }
+    await adapter.page({ sessionId: 'c', child, maxMessages: 20 }, signal)
+    expect(follow).toHaveBeenCalledWith({ address, maxMessages: 20 }, signal)
+    expect(historyCacheSize(adapter)).toBe(0)
+    await adapter.page({ sessionId: 'c' })
+    await adapter.page({ sessionId: 'c', child, beforeSeq: 4, throughSeq: 6 }, signal)
+    expect(events).toHaveBeenCalledWith(expect.objectContaining({ address, throughSeq: 6 }), signal)
+    await adapter.page({ sessionId: 'c', child }, signal)
+    expect(follow).toHaveBeenCalledTimes(3)
+  })
+
+  it('also supplies the durable address to legacy page and rejects malformed child requests', async () => {
+    const page = vi.fn(async () => ({ records: [], hasMore: false }))
+    const follow = vi.fn(async function* () { yield snapshot(-1) })
+    const adapter = new HistoryAdapter({ follow, page } as never)
+    for (const child of [null, {}, { parentSessionId: 'c', mode: 'one-shot' }, { parentSessionId: 'p', mode: 'external' }]) {
+      await expect(adapter.page({ sessionId: 'c', child } as never)).rejects.toThrow(/子会话/)
+    }
+    expect(follow).not.toHaveBeenCalled()
+    const child = { parentSessionId: 'p', mode: 'one-shot' as const }
+    await adapter.page({ sessionId: 'c', child })
+    expect(page).toHaveBeenCalledWith(expect.objectContaining({
+      address: { kind: 'subagent', childSessionId: 'c', ...child },
+    }), expect.any(AbortSignal))
+  })
+
+  it('uses the follow opening for the tail and session.events for older pages at the same cut', async () => {
+    const event = { type: 'turn/start', seq: 7, time: 1, data: {} }
+    const follow = vi.fn(async function* () {
+      yield { ...snapshot(7), records: [{ type: 'event', event }], hasMore: true }
+    })
+    const events = vi.fn(async () => ({ records: [], hasMore: false }))
+    const session = { follow, events }
+    const adapter = new HistoryAdapter(session as never)
+    const { signal } = new AbortController()
+    const address = { kind: 'session', sessionId: 's-1' }
+    const tail = await adapter.page({ sessionId: 's-1', maxMessages: 25 }, signal)
+    expect(follow).toHaveBeenCalledWith({ address, maxMessages: 25 }, expect.any(AbortSignal))
+    expect(tail).toMatchObject({ source: 'events', throughSeq: 7, events: [{ event }], hasMore: true, projections: { asOfSeq: 7 } })
+    expect(events).not.toHaveBeenCalled()
+    await adapter.page({ sessionId: 's-1', beforeSeq: 7, maxMessages: 10 }, signal)
+    expect(events).toHaveBeenCalledWith({ address, throughSeq: 7, beforeSeq: 7, maxMessages: 10 }, signal)
+    expect(follow).toHaveBeenCalledTimes(1)
+  })
+
+  it('isolates a cancelled reader from all other users of an opening', async () => {
+    const gate = Promise.withResolvers<void>()
+    const follow = vi.fn(async function* (_: unknown, signal: AbortSignal) {
+      await gate.promise
+      signal.throwIfAborted()
+      yield snapshot(7)
+    })
+    const adapter = new HistoryAdapter({ follow, events: vi.fn() } as never)
+    const first = new AbortController()
+    const abort = expect(adapter.page({ sessionId: 's' }, first.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    const second = adapter.page({ sessionId: 's' })
+    first.abort()
+    gate.resolve()
+    await Promise.all([abort, expect(second).resolves.toMatchObject({ throughSeq: 7 })])
+    expect(follow).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['clear', 'clearAll'] as const)('%s cannot let a late snapshot evict a newer opening or repopulate its cache', async (mode) => {
+    const pending = [Promise.withResolvers<void>(), Promise.withResolvers<void>()]
+    let index = 0
+    const follow = vi.fn(async function* () {
+      const i = index++
+      await pending[i]?.promise
+      yield snapshot(i + 1)
+    })
+    const adapter = new HistoryAdapter({ follow, events: vi.fn() } as never)
+    const stale = adapter.page({ sessionId: 's' }).catch(() => undefined)
+    if (mode === 'clear') adapter.clear('s')
+    else adapter.clearAll()
+    const second = adapter.page({ sessionId: 's' })
+    pending[0]!.resolve()
+    await stale
+    expect(historyCachedCursor(adapter, 's')).toBeUndefined()
+    const third = adapter.page({ sessionId: 's', fresh: true })
+    pending[1]!.resolve()
+    await Promise.all([second, third])
+    expect(follow).toHaveBeenCalledTimes(2)
+    expect(historyCachedCursor(adapter, 's')).toBe(2)
+  })
+
+  it('pins an older page to the selected cut across a newer snapshot without rolling projections back', async () => {
+    const events = vi.fn(async () => ({ records: [], hasMore: false, cursor: 7 }))
+    const adapter = new HistoryAdapter({ async *follow() { yield snapshot(50) }, events } as never)
+    await adapter.page({ sessionId: 's' })
+    const older = await adapter.page({ sessionId: 's', beforeSeq: 5, throughSeq: 7 })
+    expect(events).toHaveBeenCalledWith(expect.objectContaining({ throughSeq: 7, beforeSeq: 5 }), expect.any(AbortSignal))
+    expect(older).toMatchObject({ throughSeq: 7, source: 'events' })
+    expect(older.projections).toBeUndefined()
+    expect(historyCachedCursor(adapter, 's')).toBe(50)
+  })
+
+  it.each([
+    { ...snapshot(NaN) }, { ...snapshot(3), hasMore: 'maybe' },
+    { ...snapshot(3), projections: { asOfSeq: 4, values: [] } },
+    { ...snapshot(3), records: [{ type: 'event', event: { type: 'tool/call', seq: 4 } }] },
+    { ...snapshot(3), records: [1, 3].map(seq => ({ type: 'event', event: { type: 'turn/start', seq } })) },
+  ])('does not cache invalid SDK frames %#', async frame => {
+    const adapter = new HistoryAdapter({ async *follow() { yield frame }, events: vi.fn() } as never)
+    await expect(adapter.page({ sessionId: 's' })).rejects.toThrow()
+    expect(historyCacheSize(adapter)).toBe(0)
+  })
+
+  it('does not reuse a smaller snapshot for a larger concurrent read or store event bodies in the TTL cache', async () => {
+    const follow = vi.fn(async function* () { yield snapshot(9) })
+    const events = vi.fn(async () => ({ records: [], hasMore: false }))
+    const adapter = new HistoryAdapter({ follow, events } as never)
+    await Promise.all([1, 30].map(maxMessages => adapter.page({ sessionId: 's-1', maxMessages })))
+    expect(follow).toHaveBeenCalledTimes(1)
+    expect(events).toHaveBeenCalledTimes(1)
+    expect(events).toHaveBeenCalledWith(expect.objectContaining({ throughSeq: 9, maxMessages: 30 }), expect.any(AbortSignal))
+    await adapter.page({ sessionId: 's-1', maxMessages: 1 })
+    expect(events).toHaveBeenCalledTimes(2)
+  })
+
   it('opens one follow for the first read and reuses its cursor inside the TTL', async () => {
     const { session, follows, cuts } = fakeSession([{ cursor: 5 }])
     const adapter = new HistoryAdapter(session)

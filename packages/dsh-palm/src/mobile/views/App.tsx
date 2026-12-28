@@ -6,12 +6,11 @@
  */
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { WorkspaceView as WorkspaceRow } from '../../api-proxy-types'
-import type { MuxFrame } from '../../api-proxy-types'
+import type { MuxFrame, WorkspaceView as WorkspaceRow } from '../../api-proxy-types'
 import { logTail, reportError } from '../data/diag.ts'
-import { archiveSession, createSession, listSessions, observeSession, prompt, renameSession, runningSessions, sendCommand } from '../data/session.ts'
+import { archiveSession, createSession, listSessions, newRequestId, observeSession, prompt, renameSession, runningSessions, sendCommand } from '../data/session.ts'
 import { fetchMobilePreferences, readSettings } from '../data/settings.ts'
-import { listWorkspaces } from '../data/workspace.ts'
+import { useWorkspaceDirectory } from './chat/hooks/use-workspace-directory.ts'
 import { fetchFinishedRuns } from '../data/usage.ts'
 import { handleAppFrame } from '../kernels/app-frame-slice.ts'
 import { canGoBack, createPageStack, currentOf, popPage, pushPage } from '../kernels/page-stack.ts'
@@ -22,7 +21,10 @@ import { MuxClient } from '../stream/mux.ts'
 import { startNotify, stopNotify } from '../platform/notify.ts'
 import { usePageVisible } from '../stream/foreground.ts'
 import { RpcTransportError } from '../platform/rpc.ts'
-import { runPairingTeardown } from '../platform/teardown.ts'
+import { finishPairing, onPairingTeardown, purgeArchivedSession, runPairingTeardown } from '../platform/teardown.ts'
+import { clearViewSnapshots, forgetViewSnapshots } from './chat/state/session-view-snapshot.ts'
+import { EXPANDED_GROUPS_KEY } from './chat/components/workspace-picker-store.ts'
+import { writeCachedUsageChip } from './drawer-usage.ts'
 import { installErrorCapture } from '../platform/errors.ts'
 import { watchBuildRefresh } from '../platform/build-refresh.ts'
 import { installErrorReporter } from '../platform/errors-report.ts'
@@ -46,12 +48,8 @@ const ChatViewMemo = memo(ChatView)
 import { durationFromPage, summaryFromPage } from '../session/run-detail.ts'
 import { recordFinishedRun, finishedRuns, shortSessionId, type FinishedRun } from '../session/recent-finished.ts'
 import { PairRequiredView } from '../components/PairRequiredView.tsx'
-import { hasAnyChatCache } from '../session/chat-cache.ts'
-import { loadChatCache } from '../session/chat-cache.ts'
-import { dropSessionFromCaches, isArchivedSessionId, loadPersistedList, queuePersistedList } from '../session/list-persist.ts'
-
-/** 已经为哪个工作区预取过会话页（模块级：跨页面切换只拉一次）。 */
-const PREFETCHED_WORKSPACES = new Set<string>()
+import { readCachedTail } from '../session/cached-tail.ts'
+import { isArchivedSessionId, loadLastChat, loadPersistedList, loadWorkspaceName, queuePersistedList, renameSessionInCaches, saveLastChat, saveWorkspaceName } from '../session/list-persist.ts'
 import { createLazyView, prefetchOnIdle } from '../lazy-view.tsx'
 import { markSessionStale, refreshPage } from '../page-cache.ts'
 import { SessionDrawer } from '../ui/session-drawer.tsx'
@@ -74,17 +72,18 @@ import { ArtifactSummaryView } from './ArtifactSummaryView.tsx'
 import { DeliveryDetailView } from './DeliveryDetailView.tsx'
 import { ContextView } from './ContextView.tsx'
 import { ApprovalModeView } from './ApprovalModeView.tsx'
-import { SearchView, type SearchHit } from './SearchView.tsx'
+import { SearchView, type SearchHit, type SearchViewProps } from './SearchView.tsx'
 import { SettingsView } from './SettingsView.tsx'
 import { UsageView } from './UsageView.tsx'
 import { SubagentView } from './SubagentView.tsx'
 import type { SubagentFlatNode } from '../session/subagent-tree.ts'
+import { useAttention } from './use-attention.ts'
 import { TasksView } from './TasksView.tsx'
 import { searchPageFor } from './search-request.ts'
 import type { ArtifactTurn as ArtifactTurnPayload } from '../session/artifacts.ts'
 import type { TurnEntry as TurnOutlineEntry } from '../session/turn-outline.ts'
 import type { TurnDeliveryFacts } from '../render/message-row.tsx'
-import { resolveWorkspace, workspaceIdForCwd } from '../session/workspace-directory.ts'
+import { resolveWorkspace, workspaceOwners } from '../session/workspace-directory.ts'
 import { useUsageChip } from './use-usage-chip.ts'
 
 /** One navigation level. */
@@ -242,10 +241,10 @@ const STANDALONE_WORKSPACE: WorkspaceRow = {
   updatedAt: '',
 }
 
-/** 一个会话都没有时的占位：ChatView 只拿它画空态，不跑任何会话逻辑。 */
-export /** 抽屉打开期间对账运行状态的间隔：够快看到"开跑"，又不至于每帧打一次 RPC。 */
-const DRAWER_RUNNING_POLL_MS = 4_000
+/** 抽屉打开期间对账运行状态的间隔。 */
+export const DRAWER_RUNNING_POLL_MS = 4_000
 
+/** 占位会话只负责空态，不发请求。 */
 const EMPTY_SESSION: SessionView = {
   sessionId: '',
   title: '新会话',
@@ -374,6 +373,12 @@ export function routeUrlSearch(search: string, route: Route): string {
   return query === '' ? '' : `?${query}`
 }
 
+onPairingTeardown(() => {
+  clearViewSnapshots()
+  writeCachedUsageChip(undefined)
+  try { localStorage.removeItem(EXPANDED_GROUPS_KEY) } catch { /* disabled */ }
+})
+
 /** Props accepted by the mobile root before it begins paired-device RPC calls. */
 export interface AppProps {
   initialPairError?: string
@@ -433,6 +438,7 @@ export function mobilePairStateForError(error: unknown): Extract<MobilePairState
 /** Gate the independent mobile bundle until its own browser context is paired. */
 export function App({ initialPairError }: AppProps) {
   const [pairState, setPairState] = useState<MobilePairState>('checking')
+  const [offlineTarget, setOfflineTarget] = useState<string>()
 
   // Opt-in perf instrumentation bootstraps with the app: rAF frame sampler,
   // Long Task observer and the window.__dshPalmPerf export. All of those are
@@ -473,18 +479,37 @@ export function App({ initialPairError }: AppProps) {
   }, [])
 
   useEffect(() => {
+    if (pairState !== 'checking' && pairState !== 'unavailable') return
     let current = true
-    void fetchMobilePreferences().then(
-      () => { if (current) setPairState('paired') },
-      (error: unknown) => { if (current) setPairState(mobilePairStateForError(error)) },
-    )
-    return () => { current = false }
-  }, [])
-
-  // Pairing eviction (v3.3): a revoked/unpaired device must not keep
-  // another device's persisted sessions — clear every identity-scoped store the
-  // moment the pair state turns out to be broken. One registry owns the list
-  // (`teardown.ts`); this effect only fires it.
+    let busy = false
+    const check = async () => {
+      if (busy || (pairState === 'unavailable' && document.visibilityState === 'hidden')) return
+      busy = true
+      try {
+        await fetchMobilePreferences()
+        if (current) setPairState('paired')
+      } catch (error) {
+        const state = mobilePairStateForError(error)
+        const target = mobileSessionTarget(window.location.search)
+          ?? loadLastChat(mobileWorkspaceTarget(window.location.search))?.sessionId
+        if (current && pairState === 'checking' && state === 'unavailable' && target && await readCachedTail(target) && current) {
+          setOfflineTarget(target)
+        }
+        if (current) setPairState(state)
+      } finally { busy = false }
+    }
+    if (pairState === 'checking') { void check(); return () => { current = false } }
+    const timer = window.setInterval(check, 5_000)
+    window.addEventListener('online', check)
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      current = false
+      window.clearInterval(timer)
+      window.removeEventListener('online', check)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [pairState])
+  // Only an explicit rejection evicts identity-scoped data.
   useEffect(() => {
     if (pairState === 'unpaired') {
       void runPairingTeardown().then(({ failed }) => {
@@ -505,37 +530,12 @@ export function App({ initialPairError }: AppProps) {
     return (
       <PairRequiredView
         initialError={initialPairError}
-        onPaired={(path) => {
-          // A fresh pairing is a new device identity: drop the previous
-          // identity's persisted sessions before the reload lands. Wait for the
-          // teardown (bounded) so the outbox is gone before navigation, not
-          // merely scheduled: an IndexedDB clear racing `location.replace`
-          // would leave the previous owner's queued text behind.
-          void Promise.race([
-            runPairingTeardown(),
-            new Promise(resolve => { setTimeout(resolve, 800) }),
-          ]).finally(() => { window.location.replace(path) })
-        }}
+        onPaired={finishPairing}
       />
     )
   }
-  if (pairState === 'unavailable') {
-    // 连不上宿主 ≠ 什么都看不到：本地有上次的正文缓存就照常进主界面，
-    // 顶部挂一条离线提示（用户原则："所见即所得，稳定可靠呈现每一项内容"）。
-    // 只有"确实没有任何缓存"时才退回那句错误 —— 否则空白页比旧内容更糟。
-    if (hasAnyChatCache()) {
-      return (
-        <>
-          <div className="mobile-offline-bar" role="status">
-            离线：显示的是上次缓存的，连上后会更新
-            <Button type="button" className="mobile-offline-retry" onClick={() => { window.location.reload() }}>
-              重试
-            </Button>
-          </div>
-          <PairedApp onUnpaired={() => { setPairState('unpaired') }} offline />
-        </>
-      )
-    }
+  const offline = pairState === 'unavailable'
+  if (offline && !offlineTarget) {
     return (
       <main className="mobile mobile-empty">
         <p className="mobile-error" role="alert">无法连接到运行中的 DSH host。</p>
@@ -543,10 +543,17 @@ export function App({ initialPairError }: AppProps) {
       </main>
     )
   }
-
-  return <PairedApp onUnpaired={() => setPairState('unpaired')} />
+  // Keep the same chat mounted through recovery, including the editor and its draft.
+  return (
+    <>
+      {offline && <div className="mobile-offline-bar" role="status">
+        离线：显示的是上次缓存的，连上后会更新
+        <Button type="button" className="mobile-offline-retry" onClick={() => { window.location.reload() }}>重试</Button>
+      </div>}
+      <PairedApp onUnpaired={() => setPairState('unpaired')} offlineTarget={offline ? offlineTarget : undefined} />
+    </>
+  )
 }
-
 /** The paired surface's route + slide direction (parallax push/pop). */
 interface RoutedState {
   route: Route
@@ -567,25 +574,21 @@ const PAGE_TRANSITION_MS = TRANSITION_MS.forward
 const OBSERVE_REFRESH_MS = 30_000
 
 /** The existing remote mobile surface, mounted only after device pairing succeeds. */
-function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; offline?: boolean}) {
-  // Foreground gate: every polling effect on this surface reads it, so a
-  // backgrounded (frozen) PWA schedules nothing and the host is told to stop
-  // streaming to it (see the observe effect below).
+function PairedApp({ onUnpaired, offlineTarget }: { onUnpaired: () => void; offlineTarget: string | undefined }) {
+  // Suspend polling and observation while the PWA is in the background.
   const foreground = usePageVisible()
   /**
    * URL 指名了会话（刷新 / PWA 重开 / 通知深链）：首帧直接进会话页。
    *
-   * 只在**在线**时这么走：离线那条深链捷径（见下面的 offlineDeepLink 效果）已经在
-   * 处理"连不上宿主但有缓存"的情形，两条同时出手会重复 navigate 同一页。
+   * 离线时只打开已验证缓存的目标，保留 URL，刷新仍能找到同一会话。
    */
   const [bootedChat] = useState(() => {
-    if (offline || typeof window === 'undefined') return undefined
+    if (typeof window === 'undefined') return undefined
+    const sessionId = mobileSessionTarget(window.location.search) ?? offlineTarget
+    if (!sessionId) return undefined
+    const last = offlineTarget ? loadLastChat() : undefined
     const workspaceId = mobileWorkspaceTarget(window.location.search)
-    const sessionId = mobileSessionTarget(window.location.search)
-    if (workspaceId === undefined || sessionId === undefined) return undefined
-    // 标题能同步取到就先用缓存标题；取不到也**照样进这个会话** —— URL 指名了
-    // 会话，就不能被"最近一个会话"的启动探针顶掉（刷新/深链会跳错会话）。
-    // ChatView 打开后会自己从宿主把真标题取回来。
+      ?? (last?.sessionId === sessionId ? last.workspaceId : '')
     const persisted = loadPersistedList(workspaceId)
     const cachedTitle = persisted?.rows.find(row => String(row.sessionId) === sessionId)?.title
     return {
@@ -593,6 +596,7 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
       sessionId,
       seq: mobileFocusSeqTarget(window.location.search),
       title: cachedTitle ?? '',
+      workspaceName: offlineTarget === undefined ? undefined : loadWorkspaceName(workspaceId),
     }
   })
   /** 冷启动首帧：URL 指名了会话就直接进；否则先落空会话，启动探针再换真会话。 */
@@ -615,16 +619,8 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
   const exitTimerRef = useRef<number | undefined>(undefined)
   /** 启动探针：有会话就进最近一个，没有就停在空会话首屏。 */
   const [booted, setBooted] = useState(bootedChat !== undefined)
-  const [bootError, setBootError] = useState<string | undefined>(undefined)
-  /** 工作区花名册：抽屉的身份区与切换面板共用。 */
-  const [workspaces, setWorkspaces] = useState<readonly WorkspaceRow[]>([])
-  /**
-   * 用户主动置顶的会话 / 工作区（2026-11-12 用户：「没有实现这个工作区和会话的置顶」）。
-   *
-   * 存在 localStorage（`session/pins.ts`）：置顶是**本机偏好**，桌面端没有这个概念，
-   * 写进宿主会让「手机上钉的」跑到别的设备上。两个 Set 只用于渲染判断，
-   * 真正的读写都走 pins 模块（它负责坏数据兜底）。
-   */
+  const { workspaces, setWorkspaces, readDirectory, requestDirectoryRefresh, sharedPins, toggleSharedPin } = useWorkspaceDirectory(toast)
+  // Phone-only pins never leave this device. Shared pins require a separate action.
   const [pinnedSessions, setPinnedSessions] = useState<ReadonlySet<string>>(() => loadPinnedSessions())
   const [pinnedWorkspaces, setPinnedWorkspaces] = useState<ReadonlySet<string>>(() => loadPinnedWorkspaces())
   /** 长按一行切换置顶：写盘 → 同步 state → 就地重排（不重排的话图钉亮了下一次打开才生效）。 */
@@ -643,57 +639,39 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
     setPinnedWorkspaces(loadPinnedWorkspaces())
     toast(pinned ? '工作区已置顶' : '已取消置顶')
   }, [])
-  /**
-   * 删除一条会话（2026-11-12 用户：「会话删除功能，能做吗？」）。
-   *
-   * 底层是宿主的 `workspace.archiveSession` —— 它的语义是**归档**：宿主不再把它列进
-   * 会话表，手机端的 roster 也被 `host/session-list.ts` 过滤掉（那里的注释写着
-   * 「桌面删掉的会话不能从手机 roster 里冒出来」）。也就是说对用户而言就是删除，
-   * 但**不可撤销** —— 手机上恢复不了一条被归档的会话，所以抽屉里要连点两次才执行。
-   *
-   * 删的是**当前正打开的那场**时不改路由：页面里已有的历史仍然可读，用户返回后它
-   * 就不在列表里了。硬跳转（回空会话/回工作区）会打断用户正在看的内容，而这条操作
-   * 本来就不高频 —— 宁可少做一步，也别把人正在读的东西抽走。
-   */
-  /**
-   * 重命名一条会话（2026-11-13 用户：「会话需要增加重命名的功能」）。
-   *
-   * 底层是宿主的 `session.rename`（插件侧 `renameSession` 早已封装并放行，一直没有入口）。
-   * 成功后**只改抽屉里这一行的标题**，不重新拉列表：宿主那边改名可能有延迟，
-   * 重拉会让旧名字短暂"跳回来"。
-   *
-   * 当前正打开的那场改了名，顶栏标题不会立刻跟着变 —— 那条走的是路由里的会话快照。
-   * 为这一下改名去重建路由会触发一次转场动画（applyRoute 会重置页面栈），
-   * 比标题晚一会儿更难看，所以宁可留给下次进入时刷新。
-   */
+  // Keep the route and the back stack in sync with acknowledged names.
+  const updateRoutes = useCallback((update: (current: Route) => Route) => {
+    stackRef.current = { entries: stackRef.current.entries.map(entry => ({ ...entry, value: update(entry.value) })) }
+    setTransition(previous => {
+      const route = update(previous.current.route)
+      return route === previous.current.route ? previous : { ...previous, current: { ...previous.current, route } }
+    })
+  }, [])
+  const applyTitle = useCallback((sessionId: string, title: string, expected?: string) => {
+    updateRoutes(current => {
+      if (current.kind !== 'chat' || current.session.sessionId !== sessionId || current.session.title === title
+        || (expected !== undefined && current.session.title !== expected)) return current
+      return { ...current, session: { ...current.session, title } }
+    })
+  }, [updateRoutes])
+  const listRevision = useRef(0)
+  useLayoutEffect(() => () => { listRevision.current++ }, [])
   const renameSessionTitle = useCallback((sessionId: string, title: string) => {
     void renameSession(sessionId, title).then(
       () => {
+        listRevision.current++
+        applyTitle(sessionId, title)
+        renameSessionInCaches(sessionId, title)
         setDrawer(previous => previous === undefined
           ? previous
-          : { ...previous, rows: previous.rows.map(row => (row.sessionId === sessionId ? { ...row, title } : row)) })
+          : { ...previous,
+            session: previous.session.sessionId === sessionId ? { ...previous.session, title } : previous.session,
+            rows: previous.rows.map(row => (row.sessionId === sessionId ? { ...row, title } : row)) })
         toast('已重命名')
       },
       (reason: unknown) => { toast(`重命名失败：${errorText(reason)}`) },
     )
-  }, [])
-  const deleteSession = useCallback((sessionId: string) => {
-    void archiveSession(sessionId).then(
-      () => {
-        // 落盘页 + 跨挂载缓存也要摘掉这一行（2026-11-15 真机：「已删除的会话还会
-        // 在列表里出现」）：抽屉下次打开是**先画落盘行**、宿主那一页再走并集合并，
-        // 只在内存里滤掉这一行，下一帧就会被缓存原样画回来。
-        dropSessionFromCaches(sessionId)
-        setDrawer(previous => previous === undefined
-          ? previous
-          : { ...previous, rows: previous.rows.filter(row => row.sessionId !== sessionId) })
-        const isCurrent = routeRef.current.kind === 'chat'
-          && String(routeRef.current.session.sessionId) === String(sessionId)
-        toast(isCurrent ? '已删除，返回后不再列出' : '已删除这个会话')
-      },
-      (reason: unknown) => { toast(`删除失败：${errorText(reason)}`) },
-    )
-  }, [])
+  }, [applyTitle])
   /**
    * 工作区名字的唯一出口（`session/workspace-directory.ts`）。
    *
@@ -702,12 +680,25 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
    * 列表一到就一起变准 —— 不再有"一处显示路径、一处空白"的情况。
    */
   const workspaceView = useCallback(
-    (workspace: string | Parameters<typeof resolveWorkspace>[0]) => resolveWorkspace(
-      typeof workspace === 'string' ? { workspaceId: workspace } : workspace,
-      workspaces,
-    ),
-    [workspaces],
+    (workspace: string | Parameters<typeof resolveWorkspace>[0]) => {
+      const ref = typeof workspace === 'string' ? { workspaceId: workspace } : workspace
+      const owner = workspaces.find(row => row.workspaceId === ref?.workspaceId)
+      const view = { ...resolveWorkspace(ref, workspaces), workspaceId: ref?.workspaceId,
+        resourcePaths: owner?.resourcePaths, sessionIds: owner?.sessionIds ?? [], directory: workspaces }
+      if (!view.ready && offlineTarget !== undefined && bootedChat?.workspaceName && ref?.workspaceId === bootedChat.workspaceId) {
+        return { ...view, name: bootedChat.workspaceName }
+      }
+      return view
+    },
+    [workspaces, offlineTarget, bootedChat],
   )
+  useEffect(() => {
+    if (!booted || offlineTarget !== undefined || route.kind !== 'chat') return
+    saveLastChat(route.workspaceId, route.session.sessionId)
+    if (!route.workspaceId) return
+    const view = workspaceView(route.workspaceId)
+    if (view.ready) saveWorkspaceName(route.workspaceId, view.name)
+  }, [booted, offlineTarget, route.kind, route.workspaceId, route.session.sessionId, workspaceView])
   /** 切换工作区面板（从抽屉身份区打开）。 */
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false)
   const [appearanceOpen, setAppearanceOpen] = useState(false)
@@ -723,11 +714,12 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
   /** 会话抽屉：打开时把会话行、收工集合与产物轮次一起快照下来（关掉即丢弃）。 */
   const [drawer, setDrawer] = useState<{
     session: SessionView; workspaceId: string; rows: readonly SessionView[]
-    finished: ReadonlySet<string>; pending: ReadonlySet<string>; turns: readonly ArtifactTurnPayload[]
+    finished: ReadonlySet<string>; turns: readonly ArtifactTurnPayload[]
     /** 「任务」入口的小字（「3 在跑 · 1 刚完成」）：与任务页同口径；undefined = 空闲（行照画）。 */
     taskLabel?: string
     /** 会话列表还在路上（本地没有缓存时首帧为 true）：抽屉据此画"正在读取"而不是"还没有会话"。 */
     listing: boolean
+    listFailed?: boolean
   } | undefined>(undefined)
   /**
    * 「用量」行的小字：当前模型那家的余额/配额数字（`本周 32%` / `¥23.05`）。
@@ -736,6 +728,7 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
    * 打开时按抽屉里那个会话再查一次 —— 抽屉是导航，不能为这个字干等宿主的 3.8 秒，
    * 所以内部先用上次存下的、后台再刷新。
    */
+  const attention = useAttention(!!drawer || route.kind === 'tasks', bridge, muxRef.current)
   const usageChip = useUsageChip(
     drawer === undefined ? undefined : drawer.session.sessionId,
     route.session.sessionId === '' ? undefined : route.session.sessionId,
@@ -843,6 +836,33 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
     setTransition({ current: { route: next, forward: true }, leaving: undefined })
   }, [])
 
+  const deleteSession = useCallback((sessionId: string) => {
+    void archiveSession(sessionId).then(async receipt => {
+      // 老宿主可能省略归档集，清理本地数据前先从新名册确认。
+      if (!Array.isArray(receipt?.archivedSessionIds) || !receipt.archivedSessionIds.includes(sessionId)) {
+        const refreshed = await listSessions().catch(() => undefined)
+        if (!refreshed?.archivedSessionIds?.includes(sessionId)) {
+          toast('未确认删除，已保留本地记录，请刷新核实')
+          return
+        }
+      }
+      listRevision.current++
+      void purgeArchivedSession(sessionId)
+      forgetViewSnapshots(sessionId)
+      setPinnedSessions(loadPinnedSessions())
+      setDrawer(previous => previous === undefined ? previous : {
+        ...previous, listing: false,
+        ...(previous.session.sessionId === sessionId ? { session: EMPTY_SESSION, turns: [] } : {}),
+        rows: previous.rows.filter(row => row.sessionId !== sessionId),
+      })
+      const current = currentOf(stackRef.current)?.value
+      if (current?.kind === 'chat' && current.session.sessionId === sessionId) {
+        showRoot(chatRouteOf(EMPTY_SESSION, current.workspaceId))
+      }
+      toast('已删除这个会话')
+    }).catch((reason: unknown) => { toast(`删除失败：${errorText(reason)}`) })
+  }, [showRoot])
+
   /** Set the route: current page plays the exit animation, next one slides in. */
   const applyRoute = useCallback((next: Route) => {
     // 会话切换：上一会话的页面快照立即失效（换回来必须重新拉，不拿旧数据充数）。
@@ -877,45 +897,36 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
   }, [applyRoute])
 
   /**
-   * 启动落点（2026-11-08）：**直接进会话正文页**。
-   *
-   * 规则只有一条：取最近一个会话 —— 宿主 `session.list` 本来就按最近排序，这里
-   * 不再自己造排序；一个都没有就停在同一个 ChatView 的空态。工作区只用来给顶栏
-   * 副标题与抽屉身份区取名字，不参与"进哪一页"的判断。
+   * 工作区二维码只在指定范围取最新会话。普通首页取已知工作区的最近会话。
    */
   useEffect(() => {
     if (bootedChat !== undefined) return
+    const selected = mobileWorkspaceTarget(window.location.search)
     let cancelled = false
     void (async () => {
       let rows: readonly WorkspaceRow[] = []
       try {
-        rows = (await listWorkspaces()) ?? []
+        rows = await readDirectory()
       } catch {
         rows = []
       }
       if (cancelled) return
-      setWorkspaces(rows)
-      let landing: Route
+      const target = selected ? rows.find(row => row.workspaceId === selected) : undefined
+      let landing = chatRouteOf(EMPTY_SESSION, selected ?? rows[0]?.workspaceId ?? '')
       try {
-        const page = await listSessions(undefined)
-        const items = page?.items ?? []
+        const page = selected ? await listSessions(undefined, selected) : await listSessions(undefined)
         if (cancelled) return
-        // 只认真正挂在工作区上的会话：子代理 / 未归属的散会话不属于"最近一个会话"，
-        // 否则启动会落进一个从抽屉里根本找不到的会话。
-        const latest = items.find(item => rows.some(row => row.sessionIds.includes(item.sessionId)))
-          ?? items.find(item => item.cwd !== undefined && rows.some(row => row.path === item.cwd))
-        if (latest === undefined) {
-          landing = chatRouteOf(EMPTY_SESSION, (rows[0] ?? EMPTY_WORKSPACE).workspaceId)
+        const items = page?.items ?? []
+        if (selected) {
+          const latest = target && scopedToWorkspace(items, { ...target, directory: rows })[0]
+          if (latest) landing = chatRouteOf(toSessionView(latest), selected)
         } else {
-          const workspace = rows.find(row => row.sessionIds.includes(latest.sessionId))
-            ?? rows.find(row => latest.cwd !== undefined && row.path === latest.cwd)
-            ?? STANDALONE_WORKSPACE
-          landing = chatRouteOf(toSessionView(latest), workspace.workspaceId)
+          const { owner } = workspaceOwners(rows)
+          const latest = items.find(item => !!owner(item))
+          if (latest) landing = chatRouteOf(toSessionView(latest), owner(latest)!)
         }
       } catch (reason) {
         if (cancelled) return
-        setBootError(errorText(reason))
-        landing = chatRouteOf(EMPTY_SESSION, (rows[0] ?? EMPTY_WORKSPACE).workspaceId)
         toast(`打开会话失败：${errorText(reason)}`)
       }
       if (cancelled) return
@@ -923,16 +934,9 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
       setBooted(true)
     })()
     return () => { cancelled = true }
-  }, [bootedChat, showRoot])
+  }, [bootedChat, showRoot, readDirectory])
 
-  /**
-   * 宿主运行集合 → **镜像口径**的集合（抽屉的运行状态只认这一个）。
-   *
-   * 宿主 `mobile.runningSessions` 背后是帧镜像：漏一条 turn/end 要等五分钟静默上限
-   * 才会掉；直接拿它覆盖界面，就会把已经收工的会话重新点亮（真机：侧边栏从「完成」
-   * 跳回「运行中」，每 4 秒跳一次）。这里先交给 mux 的镜像（与聊天页同一个
-   * `turnState` 复核、turn/end 帧即时删除），再读它的快照。
-   */
+  /** Verify the running set against live turn evidence before updating drawer badges. */
   const verifiedRunning = useCallback(async (sessionIds: readonly string[]): Promise<readonly string[]> => {
     const client = muxRef.current
     // 可选调用：测试/降级形态的 mux 替身没有这两个方法，缺了就当"没有更准的答案"。
@@ -981,13 +985,18 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
   // instead of polling forever into a 60 s backoff.
 
   useEffect(() => {
+    let connected = false
     const mux = new MuxClient(undefined, {
       onUnpaired,
       // 每次 SSE 连上（**含浏览器自己的重连**）都重申"手机在看哪个会话"：宿主那份
       // 按设备过滤的登记在内存里，宿主重启/流被释放后新连接上没有任何登记，于是
       // `session/event` 一条都不到、界面完全不动，而 `mux/ping` 照常来让客户端以为
       // 流是活的（2026-11-15 受控实验 P2：0 条对话帧；P3：补登记当场恢复）。
-      onConnect: () => { assertObserveRef.current() },
+      onConnect: () => {
+        assertObserveRef.current()
+        if (connected) requestDirectoryRefresh()
+        connected = true
+      },
     })
     muxRef.current = mux
     // P3：全站唯一订阅点。App 持有 mux，其它视图/切片都经 bridge 订阅，
@@ -996,6 +1005,7 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
     setBridge(bridge)
     bridge.start()
     const unsubscribe = bridge.onFrame(frame => {
+      if (frame.type === 'host/workspaces-invalidated') requestDirectoryRefresh()
       handleAppFrame(frame, {
         // 运行中徽标随工作区页一起下线；这里保留空实现，收工账本照常写。
         recomputeActive: () => { /* 单一会话页没有跨页徽标 */ },
@@ -1006,7 +1016,7 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
     })
 
     return () => { unsubscribe(); bridge.stop() }
-  }, [onUnpaired, patchDrawerRunning])
+  }, [onUnpaired, patchDrawerRunning, requestDirectoryRefresh])
 
   // The L1 completion-notify channel: starts once the page is paired and the
   // browser granted notification permission (the settings page asks). The
@@ -1065,24 +1075,30 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
    * 聊天页实例原地更新（routeKey 没变），不会出现「同一个会话两份」。
    */
   useEffect(() => {
-    if (bootedChat === undefined) return
+    if (bootedChat === undefined || offlineTarget !== undefined) return
     let cancelled = false
-    void listWorkspaces().then(
+    // A direct link can open before the roster. Never overwrite a subsequent rename.
+    void listSessions(undefined, bootedChat.workspaceId || undefined).then(page => {
+      const item = page?.items?.find(row => String(row.sessionId) === bootedChat.sessionId)
+      const title = item?.projections?.values?.title
+      if (!cancelled && typeof title === 'string' && title.trim()) {
+        applyTitle(bootedChat.sessionId, title, bootedChat.title || '新会话')
+      }
+    }).catch(() => undefined)
+    void readDirectory().then(
       (rows) => {
         if (cancelled) return
-        setWorkspaces(rows)
-        const fresh = rows.find(row => String(row.workspaceId) === bootedChat.workspaceId)
-        if (fresh === undefined) return
-        setTransition((previous) => {
-          const current = previous.current.route
-          if (current.kind !== 'chat' || current.session.sessionId !== bootedChat.sessionId) return previous
-          return { ...previous, current: { ...previous.current, route: { ...current, workspace: fresh } } }
-        })
+        if (bootedChat.workspaceId) return
+        const fresh = rows.find(row => row.sessionIds.includes(bootedChat.sessionId))
+        if (!fresh) return
+        updateRoutes(current => current.kind === 'chat' && !current.workspaceId
+          && current.session.sessionId === bootedChat.sessionId
+          ? { ...current, workspaceId: fresh.workspaceId } : current)
       },
       () => { /* 非致命：抽屉里会显示「本机工作区」 */ },
     )
     return () => { cancelled = true }
-  }, [bootedChat])
+  }, [bootedChat, offlineTarget, applyTitle, updateRoutes, readDirectory])
 
   // Tell the HOST which session is on screen (v3.4): it opens exactly one
   // assistant-stream follow for it, and that is what makes the phone stream
@@ -1153,10 +1169,20 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
     scheduleExitCleanup()
   }, [scheduleExitCleanup])
 
-  /** 打开一个会话（换会话 = 换根）：工作区按会话的 `cwd` 认领 —— 别的工作区的会话不能在当前工作区里打开（2026-11-16 真机：从「任务」进去，侧边栏就把它排进了当前工作区第一行），认不出才用传进来的那个。 */
+  const owners = useMemo(() => workspaceOwners(workspaces), [workspaces])
+  useEffect(() => {
+    if (!workspaces.length || offlineTarget) return
+    const route = routeRef.current
+    if (route.kind !== 'chat' || !route.session.sessionId) return
+    const owner = owners.owner(route.session)
+    if (owner === undefined || (owner ?? '') === route.workspaceId) return
+    updateRoutes(current => current.kind === 'chat' && current.session.sessionId === route.session.sessionId
+      ? { ...current, workspaceId: owner ?? '' } : current)
+  }, [owners, offlineTarget, workspaces, updateRoutes])
   const openChat = useCallback((session: SessionView, workspaceId: string) => {
-    navigate(chatRouteOf(session, workspaceIdForCwd(session.cwd, workspaces) ?? workspaceId))
-  }, [navigate, workspaces])
+    const owner = owners.owner(session)
+    navigate(chatRouteOf(session, owner === null ? '' : owner ?? workspaceId))
+  }, [navigate, owners])
 
   /*
    * 抽屉打开时先取回列表前几条的首屏：用户拉开抽屉找会话的那一两秒，就是切会话时要等的
@@ -1165,52 +1191,14 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
   useSessionPrefetch(drawer?.rows, drawer?.session.sessionId, drawer !== undefined)
 
   /**
-   * 离线深链：`?session=` 指向的会话在本机有正文缓存时，**直接进聊天页**。
-   *
-   * 宿主连不上时，深链原本要靠会话列表确认这条会话存在才敢进 —— 断网就永远停在
-   * 工作区首页，缓存里的正文根本没机会画出来（2026-11-01 实测）。
-   * 只要有本地缓存就直接进；连上之后各视图会自己校准归属与状态。
-   */
-  const offlineDeepLinkRef = useRef(false)
-  useEffect(() => {
-    if (!offline) return
-    if (offlineDeepLinkRef.current) return
-    if (typeof window === 'undefined') return
-    const target = mobileSessionTarget(window.location.search)
-    if (target === undefined) return
-    if (loadChatCache(target).length === 0) return
-    offlineDeepLinkRef.current = true
-    // 摘掉 ?session=：免得这一页重新挂载时又跳一次
-    const url = new URL(window.location.href)
-    url.searchParams.delete('session')
-    window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
-    showRoot(chatRouteOf({
-      sessionId: target,
-      title: `会话 ${target.slice(-6)}`,
-      running: false,
-      updatedAt: Date.now(),
-      blank: false,
-    }, EMPTY_WORKSPACE.workspaceId))
-    setBooted(true)
-  }, [offline, showRoot])
-
-  /**
    * 点搜索命中：直接开对话并带上定位信息。
    *
    * 命中可能属于别的工作区；抽屉里的搜索是叠在会话页上的子页，所以这里直接
    * 换根到那个会话，返回时系统退出（子页的返回键仍会弹回它自己的上一层）。
    */
+  const searchResume: SearchViewProps['resume'] = useRef(undefined)
   const openSearchHit = useCallback((hit: SearchHit, term: string, currentWorkspaceId: string) => {
-    /*
-     * 把这次点击记成「一次定位意图」（2026-11-11 真机：搜到点进去，落在会话底部、
-     * 一个字没高亮、搜索框也没开）。
-     *
-     * `session/locate-intent.ts` 那套意图表写得很细（TTL、续命、转场双挂载、消费后再复用），
-     * 但**写入口从来没接上**：`rememberLocateIntent` 只有测试在调。于是
-     * - 聊天页里 `locateIntentFor()` 永远 undefined，`useSearchPrefill` 永远不弹搜索框；
-     * - props 那条路在「同一路由重挂载」时一丢，就只剩"滚到附近、一个字不高亮"。
-     * 在这里写一次：谁挂载谁读到，两条路就都有兜底了。
-     */
+    // Keep the locate intent across route remounts.
     rememberLocateIntent({
       sessionId: hit.sessionId,
       ...(hit.seq === undefined ? {} : { seq: hit.seq }),
@@ -1265,41 +1253,43 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
   openSessionRef.current = route.kind === 'chat' && route.empty !== true ? route.session.sessionId : undefined
 
   /**
-   * 从抽屉「新建会话」/ 空会话首屏发送：建会话，切到会话页；带了文字就投递第一句。
-   * 建会话失败直接抛给调用方（空态会显示原因，抽屉入口用 toast）。
+   * 首句得到受理才离开输入页。回执丢失后原文重试复用会话和请求号。
+   * 离开本页会清空本次操作，避免迟到的创建结果改写新页面。
    */
-  const startSession = useCallback(async (text?: string): Promise<void> => {
-    const current = routeRef.current
-    const workspaceId = String(current.workspaceId ?? '')
-    const created = await createSession(workspaceId === '' ? {} : { workspaceId })
-    const session: SessionView = {
-      sessionId: created.sessionId,
-      title: '新会话',
-      updatedAt: Date.now(),
-      running: false,
-      blank: true,
+  const starting = useRef<{ text: string; sessionId?: string; requestId: string; busy: boolean } | undefined>(undefined)
+  useLayoutEffect(() => () => { starting.current = undefined }, [route.kind, route.session.sessionId, route.workspaceId])
+  const startSession = useCallback(async (input?: string): Promise<void> => {
+    const workspaceId = String(routeRef.current.workspaceId ?? '')
+    const text = input?.trim() ?? ''
+    if (starting.current?.busy) throw new Error('正在新建会话，请稍候')
+    if (!starting.current || !text || starting.current.text !== text) {
+      starting.current = { text, requestId: text ? newRequestId() : '', busy: false }
     }
-    showRoot(chatRouteOf(session, workspaceId))
-    if (text === undefined || text.trim() === '') return
+    const job = starting.current
+    job.busy = true
     try {
-      await prompt(created.sessionId, [{ type: 'text', text: text.trim() }])
-    } catch (reason) {
-      toast(`发送失败：${errorText(reason)}`)
+      job.sessionId ??= (await createSession(workspaceId === '' ? {} : { workspaceId })).sessionId
+      if (starting.current !== job) throw new Error('已离开原页面，未发送消息')
+      const sessionId = job.sessionId
+      if (text) await prompt(sessionId, [{ type: 'text', text }], job.requestId)
+      if (starting.current !== job) return
+      starting.current = undefined
+      showRoot(chatRouteOf({ sessionId, title: '新会话', updatedAt: Date.now(), running: false, blank: !text }, workspaceId))
+    } finally {
+      job.busy = false
     }
   }, [showRoot])
-
   /** 抽屉身份区切工作区：落到那个工作区最近的一个会话（没有就空会话）。 */
   const pickWorkspace = useCallback((workspaceId: string) => {
     setWorkspacePickerOpen(false)
     /*
-     * 先切、再查（2026-11-10 实机"点切换工作区也切不动"）：
-     * 原来这里 `await` 一次网络往返才动页面，弱网/隧道慢的时候点下去界面一动不动，
-     * 用户只能理解成"切不动"。现在先用本地缓存（没有就空会话）**立刻**落页 ——
-     * 标题马上变成新工作区；随后拿到宿主最新一页再替换成真正的最近会话。
+     * 先显示通过归属检查的本地列表，再用工作区最新会话校准。
      */
     const cached = workspaceId === '' ? [] : (loadPersistedList(workspaceId)?.rows ?? [])
-    const quick = cached[0]
-    showRoot(chatRouteOf(quick ?? EMPTY_SESSION, workspaceId))
+    const target = workspaceView(workspaceId)
+    const quick = scopedToWorkspace(cached, target).find(row => !isArchivedSessionId(row.sessionId))
+    const landing = chatRouteOf(quick ?? EMPTY_SESSION, workspaceId)
+    showRoot(landing)
     /*
      * 先把"谁在跑"问准：`mobile.runningSessions` 是轻量 RPC，比列表快得多。
      * 列表行自带的 running 会撒谎（见 drawer-rows 里 applyRunningState 的注释）。
@@ -1316,25 +1306,13 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
     applyRunning()
     if (workspaceId === '') return
     /**
-     * 只在用户**还停在我们刚放的那一页**时才替换：中途自己点去别处了就不能抢回导航。
-     *
-     * @param next - 要落的会话（已按工作区认领）
+     * 用栈内对象判断是否仍停留在本次落点，覆盖同一工作区来回切换。
      */
     const refine = (next: SessionView | undefined): void => {
-      const current = routeRef.current
-      if (current.kind !== 'chat') return
-      if (String(current.workspaceId ?? '') !== workspaceId) return
-      if (current.session.sessionId !== (quick?.sessionId ?? EMPTY_SESSION.sessionId)) return
-      if (next === undefined || next.sessionId === quick?.sessionId) return
+      if (currentOf(stackRef.current)?.value !== landing || starting.current) return
+      if (!next || next.sessionId === quick?.sessionId || isArchivedSessionId(next.sessionId)) return
       showRoot(chatRouteOf(next, workspaceId))
     }
-    /**
-     * 兜底：宿主按工作区过滤只回了一条（归属表落后）或直接失败时，翻不带工作区的
-     * 分页列表，由客户端按 `cwd` 认领 —— 否则会把用户丢进一个"最近会话"其实不属于
-     * 这个工作区的会话里。
-     *
-     * @param reason - 首次请求的失败原因（翻页也失败时提示它）
-     */
     const recover = async (reason?: unknown): Promise<void> => {
       let cursor: string | undefined
       for (let round = 0; round < 3; round += 1) {
@@ -1343,7 +1321,7 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
           if (round === 0 && reason !== undefined) toast(`切换工作区失败：${errorText(reason)}`)
           return
         }
-        const rows = scopedToWorkspace(page.items ?? [], workspaceView(workspaceId))
+        const rows = scopedToWorkspace(page.items ?? [], target, 'global')
         if (rows.length > 0) {
           const latest = [...rows].sort((a, b) => b.updatedAt - a.updatedAt)[0]
           refine(latest === undefined ? undefined : toSessionView(latest))
@@ -1355,14 +1333,14 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
     }
     void listSessions(undefined, workspaceId).then(
       (page) => {
-        const scoped = scopedToWorkspace(page?.items ?? [], workspaceView(workspaceId))
-        if (scoped.length <= 1) { void recover(); return }
+        const scoped = scopedToWorkspace(page?.items ?? [], target)
+        if (scoped.length === 0) { void recover(); return }
         const latest = [...scoped].sort((a, b) => b.updatedAt - a.updatedAt)[0]
         refine(latest === undefined ? undefined : toSessionView(latest))
       },
       (reason: unknown) => { void recover(reason) },
     )
-  }, [showRoot])
+  }, [showRoot, workspaceView])
 
   /** 工作区的三个写操作（新建/改名/删除）都在这个 hook 里：写完重新拉列表，需要时落页。 */
   const workspaceActions = useWorkspaceActions({
@@ -1380,9 +1358,12 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
     if (current.kind !== 'chat') return
     const workspaceId = String(current.workspaceId ?? '')
     const persisted = workspaceId === '' ? undefined : loadPersistedList(workspaceId)
-    const cachedRows = persisted?.rows ?? []
+    const revision = ++listRevision.current
+    const cachedRows = scopedToWorkspace(persisted?.rows ?? [], workspaceView(workspaceId))
     // 第一帧与刷新后同一个排序（用户置顶的在前，其后当前会话，其余按时间倒序）。
-    const painted = paintDrawerRows(current.empty === true ? undefined : current.session, cachedRows, Date.now(), loadPinnedSessions(), workspaceView(workspaceId).path)
+    const scope = workspaceView(workspaceId)
+    const head = current.empty === true ? undefined : scopedToWorkspace([current.session], scope)[0]
+    const painted = paintDrawerRows(head, cachedRows, Date.now(), loadPinnedSessions())
       // 落盘行可能还留着别人已删的会话：首帧就别画（否则要闪一下才被宿主那页挡掉）。
       .filter(row => !isArchivedSessionId(row.sessionId))
     /*
@@ -1391,15 +1372,13 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
      * 只升不降：撤销交给 turn/end 帧与复核后的集合。
      */
     const rows = promoteRunning(painted, muxRef.current?.runningSnapshot?.() ?? [])
-    const pendingEntries = muxRef.current?.pendingSnapshot() ?? []
     setDrawer({
       session: current.session,
       workspaceId: current.workspaceId,
       rows,
       finished: new Set(finishedRuns().map(run => run.sessionId)),
-      pending: new Set(pendingEntries.map(entry => entry.sessionId)),
       // 有本地缓存就直接画；没有才需要等宿主那一页（等的时候不画"还没有会话"）。
-      listing: cachedRows.length === 0,
+      listing: workspaceId !== '' && cachedRows.length === 0,
       turns,
     })
     if (workspaceId === '') return
@@ -1408,6 +1387,7 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
       // 走镜像：宿主那份集合会为漏掉的 turn/end 继续挂满五分钟，原样覆盖就是
       // 「完成 → 运行中」的跳变来源。
       const running = await verifiedRunning(sessionIds)
+      if (listRevision.current !== revision) return
       setDrawer(previous => {
         if (previous === undefined || String(previous.workspaceId) !== workspaceId) return previous
         const rows = applyRunningState(previous.rows, running)
@@ -1419,13 +1399,11 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
       })
     }).catch(() => undefined)
     /**
-     * 把一页结果并进抽屉（只认同一个工作区，避免切走后回来的旧页覆盖新抽屉）。
-     *
-     * @param fresh - 已按工作区过滤的行
+     * 保留已显示的条目，只合并此次打开后的响应。
      */
     const applyFresh = (fresh: readonly SessionView[]): void => {
       setDrawer(currentDrawer => {
-        if (currentDrawer === undefined || String(currentDrawer.workspaceId) !== workspaceId) return currentDrawer
+        if (listRevision.current !== revision || currentDrawer === undefined || String(currentDrawer.workspaceId) !== workspaceId) return currentDrawer
         // 合并是并集（宿主没翻到的行保留）；宿主明确说已归档的直接挡掉（别的设备删的）。
         const rows = orderDrawerRows(
           mergeDrawerRows(fresh, currentDrawer.rows, currentDrawer.session.sessionId)
@@ -1440,26 +1418,26 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
       })
     }
     /**
-     * 兜底：宿主按工作区过滤只回了「当前这一条」（归属表落后时的样子），或者这次请求
-     * 直接失败 —— 都改走**不带工作区**的分页列表，由客户端按 `cwd` 认领。
-     *
-     * 2026-11-10 实机「打开侧边栏只剩当前会话」就是这一种：按工作区过滤的结果被归属
-     * 表压成了一条。一页 40 条，翻到拿到本工作区的行（最多 3 页）为止；翻不到就保持
-     * 缓存行，抽屉仍然可用，不会变成空白。
+     * 返回过少时从全局列表补查三页，每一行都必须验证归属。
      */
-    const recover = async (): Promise<void> => {
+    const recover = async (primaryFailed = false): Promise<void> => {
       let cursor: string | undefined
-      for (let round = 0; round < 3; round += 1) {
+      let found = false
+      for (let round = 0; round < 3; round++) {
         const page = await listSessions(cursor).catch(() => undefined)
-        if (page === undefined) return
-        const scoped = scopedToWorkspace(page.items ?? [], workspaceView(current.workspaceId)).map(toSessionView)
-        if (scoped.length > 0) applyFresh(scoped)
-        if (scoped.length > 1 || page.hasMore !== true || page.nextCursor === undefined) return
+        if (listRevision.current !== revision) return
+        if (!page) break
+        const scoped = scopedToWorkspace(page.items ?? [], workspaceView(workspaceId), 'global').map(toSessionView)
+        if (scoped.length) { applyFresh(scoped); found = true }
+        if (scoped.length > 1 || !page.hasMore || !page.nextCursor) break
         cursor = page.nextCursor
       }
+      if (primaryFailed && !found) setDrawer(previous => !previous || listRevision.current !== revision
+        ? previous : { ...previous, listing: false, listFailed: true })
     }
     void listSessions(undefined, workspaceId).then(
       (page) => {
+        if (listRevision.current !== revision) return
         const fresh = scopedToWorkspace(page?.items ?? [], workspaceView(current.workspaceId))
         applyFresh(fresh.map(toSessionView))
         // 落盘：这一页就是下次打开抽屉时的首屏（本地读，0 网络等待）。
@@ -1468,9 +1446,20 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
         }
         if (fresh.length <= 1) void recover()
       },
-      () => { void recover() },
+      () => { void recover(true) },
     )
   }, [workspaceView]) // 归属判断要用**已加载**的工作区表（原来 `[]` 拿到的是首帧那份空表）
+  // A directory change may move rows both into and out of an open drawer.
+  const lastDirectory = useRef(workspaces)
+  useEffect(() => {
+    if (lastDirectory.current === workspaces) return
+    lastDirectory.current = workspaces
+    if (!drawer) return
+    if (drawer.workspaceId && !workspaces.some(ws => ws.workspaceId === drawer.workspaceId)) {
+      listRevision.current++
+      setDrawer(undefined)
+    } else openDrawer(drawer.turns)
+  }, [drawer, openDrawer, workspaces])
 
   /**
    * 抽屉开着的时候，定时对一次"谁在跑"。
@@ -1512,29 +1501,23 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
     navigate({ kind: 'settings', session: current.session, workspaceId: current.workspaceId })
   }, [navigate])
 
-  /**
-   * 预取当前工作区的会话页（抽屉首屏的数据源）。
-   *
-   * 2026-11-10 实机：第一次点开抽屉要等 6 秒 —— 抽屉先读本地缓存，而缓存从来没写过
-   * （queuePersistedList 没人调），只能干等宿主那一次冷启动的 session.list（约 6.3 s）。
-   * 现在进了会话就后台拉一页并落盘：下次开抽屉直接读本地，0 网络等待。
-   */
+  // 每个工作区预取一页，卸载、断网或更换工作区后不能把旧结果重新写回。
   useEffect(() => {
-    if (route.kind !== 'chat') return
+    if (route.kind !== 'chat' || offlineTarget !== undefined) return
     const workspaceId = String(route.workspaceId ?? '')
-    if (workspaceId === '' || PREFETCHED_WORKSPACES.has(workspaceId)) return
+    if (!workspaceId) return
+    const revision = listRevision.current
     const cached = loadPersistedList(workspaceId)
     if (cached !== undefined && Date.now() - cached.savedAt < 60_000) return
-    PREFETCHED_WORKSPACES.add(workspaceId)
-    void listSessions(undefined, workspaceId).then(
-      (page) => {
-        const fresh = scopedToWorkspace(page?.items ?? [], workspaceView(route.workspaceId))
-        if (fresh.length === 0) return
-        queuePersistedList(workspaceId, { rows: fresh.map(toSessionView), hasMore: page?.hasMore === true })
-      },
-      () => { PREFETCHED_WORKSPACES.delete(workspaceId) },
-    )
-  }, [route])
+    let active = true
+    void listSessions(undefined, workspaceId).then(page => {
+      if (!active || listRevision.current !== revision) return
+      const fresh = scopedToWorkspace(page?.items ?? [], workspaceView(workspaceId))
+      if (fresh.length === 0) return
+      queuePersistedList(workspaceId, { rows: fresh.map(toSessionView), hasMore: page?.hasMore === true })
+    }).catch(() => undefined)
+    return () => { active = false }
+  }, [route.kind, route.workspaceId, workspaceView, offlineTarget])
 
   /**
    * 交给 `<ChatView>` 的回调必须**引用稳定**，否则它连 `memo` 都挂不住。
@@ -1634,7 +1617,7 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
       case 'search':
         return (
           <SearchView
-            search={searchPageFor}
+            search={searchPageFor} resume={searchResume}
             onBack={back}
             onPick={(hit, term) => { openSearchHit(hit, term, target.workspaceId) }}
           />
@@ -1651,6 +1634,7 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
       case 'tasks':
         return (
           <TasksView
+            attention={attention}
             onBack={back}
             onOpen={(session) => { openChat(session, target.workspaceId) }}
           />
@@ -1737,7 +1721,9 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
         return (
           <ChatViewMemo
             session={target.session}
+            hostUnavailable={offlineTarget !== undefined}
             empty={target.empty === true}
+            emptyDraftKey={`empty:${String(target.workspaceId ?? '')}`}
             workspaceName={workspaceView(target.workspaceId).name}
             initialFocusSeq={target.focusSeq}
             initialFocusMessageId={target.focusMessageId}
@@ -1796,12 +1782,16 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
           workspace={{
             title: workspaceView(drawer.workspaceId).name,
             path: workspaceView(drawer.workspaceId).path,
+            resourceCount: workspaceView(drawer.workspaceId).resourcePaths?.length,
           }}
           rows={drawer.rows}
           listing={drawer.listing}
+          onRetryList={drawer.listFailed ? () => openDrawer(drawer.turns) : undefined}
           finishedIds={drawer.finished}
-          pendingIds={drawer.pending}
+          attention={attention}
           pinnedSessions={pinnedSessions}
+          sharedPins={sharedPins}
+          onToggleSharedPin={toggleSharedPin}
           onTogglePin={toggleSessionPin}
           onDelete={deleteSession}
           onRename={renameSessionTitle}
@@ -1824,7 +1814,7 @@ function PairedApp({ onUnpaired, offline = false}: { onUnpaired: () => void; off
           /* 入口小字 =「N 在跑 · M 刚完成」，与「任务」页同一口径（在跑取全局权威集合、
              刚完成取宿主 24 小时账本且不含仍在跑的）；都没有时入口仍在、小字写「空闲」
              （2026-11-14 用户：任务这一栏要固定显示）。 */
-          taskLabel={drawer.taskLabel}
+          taskLabel={attention.size ? attention.size + ' 待处理' : drawer.taskLabel}
           /* 当前模型那家的余额/配额（undefined = 查不到，抽屉退回「余额」两个字）。 */
           usageLabel={usageChip}
           onOpenTasks={() => { setDrawer(undefined); navigate({ kind: 'tasks', session: drawer.session, workspaceId: drawer.workspaceId }) }}

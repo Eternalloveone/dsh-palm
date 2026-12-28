@@ -13,7 +13,7 @@
  * - 卸载必须 `cancel()` 麦克风，否则浏览器的录音指示一直亮着；
  * - **换会话也算"离开录音"**（P4：聊天页实例跨会话复用，不再靠卸载兜底）。
  */
-import { useCallback, useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
 import { transcribeVoice } from '../../../data/voice.ts'
 import { createLiveCaptions, type LiveCaptions } from '../../../platform/live-captions.ts'
 import { toast } from '../../../components/toast.tsx'
@@ -77,16 +77,18 @@ export function useChatVoice(options: {
     }
   }, [])
 
-  // Release the mic when the chat unmounts (back to the drawer / app teardown): a
-  // pending getUserMedia authorization or a live recorder must never leak the
-  // MediaStream (the browser's recording indicator would stay on). Session
-  // switches are handled right after `closeVoice` (the instance survives them).
-  useEffect(() => () => {
-    mountedRef.current = false
-    stopCaptions()
-    voiceRef.current?.cancel()
-    voiceRef.current = undefined
-  }, [stopCaptions])
+  // 切会话、卸载和 StrictMode 重挂时同步撤销授权、编码和转写回调。
+  useLayoutEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      voiceRunRef.current += 1
+      stopCaptions()
+      voiceRef.current?.cancel()
+      voiceRef.current = undefined
+      voicePartialRef.current = ''
+    }
+  }, [sessionId, mountedRef, stopCaptions])
 
   // 录音面板上的秒表：只在真的在录的时候走，转写中停住。
   useEffect(() => {
@@ -96,7 +98,7 @@ export function useChatVoice(options: {
       setVoiceElapsed(Math.min(60, Math.floor((Date.now() - started) / 1000)))
     }, 1000)
     return () => { window.clearInterval(timer) }
-  }, [voiceOpen, voicePhase])
+  }, [voiceOpen, voicePhase, setVoiceElapsed])
 
   /**
    * 面板的焦点管理：打开时记住是谁打开的（语音按钮），关上还给它。
@@ -128,26 +130,13 @@ export function useChatVoice(options: {
     setVoicePartial('')
     setVoiceOpen(false)
     setVoicePhase('recording')
-  }, [])
-
-  /**
-   * 换会话（2026-11-12 P4）：面板状态由 `useSessionState` 在渲染期归零，但**麦克风
-   * 是外部资源**，只能在这里释放 —— 不释放的话人已切到别的会话、浏览器录制指示灯
-   * 还亮着，回来的转写还会落进新会话的草稿（隐私 + 脏输入）。`closeVoice` 顺带换
-   * 代号，在飞的转写对不上号就被丢掉。
-   */
-  const voiceScopeRef = useRef(sessionId)
-  useEffect(() => {
-    if (voiceScopeRef.current === sessionId) return
-    voiceScopeRef.current = sessionId
-    closeVoice()
-  }, [sessionId, closeVoice])
+  }, [stopCaptions, setVoiceElapsed, setVoicePartial, setVoiceOpen, setVoicePhase])
 
   /** Finish recording → upload the WAV → transcribe → fill the composer. */
   const finishVoice = useCallback((): void => {
     const recorder = voiceRef.current
     if (recorder === undefined) {
-      setVoiceOpen(false)
+      closeVoice()
       return
     }
     voiceRef.current = undefined
@@ -158,6 +147,7 @@ export function useChatVoice(options: {
     setVoiceElapsed(0)
     void recorder.stop().then(
       (wavBase64) => {
+        if (run !== voiceRunRef.current) return
         voicePartialRef.current = '转写中...'
         setVoicePartial('转写中...')
         void transcribeVoice(wavBase64, getVoiceServices()).then(
@@ -173,6 +163,7 @@ export function useChatVoice(options: {
             }
           },
           (reason: unknown) => {
+            if (run !== voiceRunRef.current) return
             setVoiceOpen(false)
             setVoicePhase('recording')
             toast(reason instanceof Error ? reason.message : String(reason))
@@ -180,16 +171,21 @@ export function useChatVoice(options: {
         )
       },
       (message: unknown) => {
+        if (run !== voiceRunRef.current) return
         setVoiceOpen(false)
         setVoicePhase('recording')
         toast(message instanceof Error ? message.message : String(message))
       },
     )
-  }, [])
+  }, [closeVoice, stopCaptions, setInput, setVoiceElapsed, setVoicePartial, setVoiceOpen, setVoicePhase])
 
   /** Open the recording sheet and start capturing audio. */
   const openVoice = useCallback((): void => {
+    stopCaptions()
+    voiceRef.current?.cancel()
+    voiceRef.current = undefined
     voicePartialRef.current = ''
+    setVoicePartial('')
     voiceRunRef.current += 1
     setVoiceElapsed(0)
     setVoicePhase('recording')
@@ -207,9 +203,9 @@ export function useChatVoice(options: {
     void startVoiceRecording({
       // The 60 s hard cap is reached: auto-finish so the sheet transcribes
       // what was captured instead of sitting on "正在听..." forever.
-      onTimeout: () => { finishVoice() },
+      onTimeout: () => { if (run === voiceRunRef.current) finishVoice() },
       // 波形跟着真实响度起伏：麦克风被静音、戴耳机、被别的应用抢占时，用户能自己看出来。
-      onLevel: (level) => { voiceWaveRef.current?.style.setProperty('--voice-level', String(level)) },
+      onLevel: (level) => { if (run === voiceRunRef.current) voiceWaveRef.current?.style.setProperty('--voice-level', String(level)) },
     }).then(
       (recorder) => {
         // The chat unmounted while the mic was still authorizing: release
@@ -241,13 +237,13 @@ export function useChatVoice(options: {
         }, 700)
       },
       (message: unknown) => {
-        if (!mountedRef.current) return
+        if (!mountedRef.current || run !== voiceRunRef.current) return
         // 麦克风起不来（没授权/被占用）：退回打字态，别留一个没有声音的录音条。
-        if (run === voiceRunRef.current) setVoiceOpen(false)
+        setVoiceOpen(false)
         toast(message instanceof Error ? message.message : String(message))
       },
     )
-  }, [finishVoice])
+  }, [finishVoice, stopCaptions, setVoicePartial, setVoiceElapsed, setVoicePhase, setVoiceOpen, mountedRef])
 
   return {
     voiceOpen,

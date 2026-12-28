@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { closeSearchIndexes, makeMobileApiRoutes } from './mobile-api.ts'
+import { processState } from './mobile/api/process-state.ts'
 import type { ApiProxy } from './api-proxy-types.ts'
 import type { PairingService } from './pairing.ts'
 
@@ -23,10 +24,12 @@ type WireMessage = { role: 'user' | 'assistant'; text: string }
 interface SeedSession {
   sessionId: string
   title?: string
+  historyTitle?: string
   updatedAt?: number
   cwd?: string
   workspaceId?: string
   origin?: 'subagent'
+  unavailable?: boolean
   messages: WireMessage[]
 }
 
@@ -44,6 +47,9 @@ const COOKIE = 'dsh_pair'
 /** DSH wire event for one seeded message (the fold reads exactly this shape). */
 function eventsFor(session: SeedSession): Array<{ event: unknown; view?: unknown }> {
   const events: Array<{ event: unknown; view?: unknown }> = []
+  if (session.historyTitle && !session.messages.length) {
+    events.push({ event: { type: 'session/title', seq: 0, time: 1_700_000_000_000, data: { title: session.historyTitle } } })
+  }
   let seq = 1
   let turn = 0
   for (const message of session.messages) {
@@ -75,7 +81,7 @@ function eventsFor(session: SeedSession): Array<{ event: unknown; view?: unknown
  * remain (the indexer's whole resume logic hangs off these two).
  */
 function fakeApiProxy(sessions: readonly SeedSession[]): ApiProxy {
-  const bySession = new Map(sessions.map(session => [session.sessionId, eventsFor(session)]))
+  const bySession = new Map(sessions.map(session => [session.sessionId, session]))
   return {
     sessions: {
       list: async () => ({
@@ -87,21 +93,31 @@ function fakeApiProxy(sessions: readonly SeedSession[]): ApiProxy {
               updatedAt: session.updatedAt ?? 1_700_000_000_000,
               cwd: session.cwd ?? '/w/demo',
               ...(session.origin === undefined ? {} : { origin: session.origin }),
-              projections: { values: { ...(session.title === undefined ? {} : { title: session.title }) } },
+              ...(session.historyTitle && session.messages.length ? {} : {
+                projections: { asOfSeq: session.messages.length, values: { ...(session.title === undefined ? {} : { title: session.title }) } },
+              }),
             })),
             hasMore: false,
           },
         },
       }),
+      search: async (req: { payload: { query: string } }) => ({
+        result: { ok: false, error: { code: 'gateway/internal', message: req.payload.query === '真实错误'
+          ? 'storage error' : 'session search failed: SessionQueryError: session search is disabled: this deployment configures the session-query index with openAt "never"' } },
+      }),
       history: async (request: { payload?: { sessionId?: string; beforeSeq?: number; maxMessages?: number } }) => {
         const sessionId = String(request.payload?.sessionId ?? '')
         const beforeSeq = request.payload?.beforeSeq
         const maxMessages = request.payload?.maxMessages ?? 25
-        const all = (bySession.get(sessionId) ?? []).filter(
+        const session = bySession.get(sessionId)
+        if (!session || session.unavailable) return { result: { ok: false, error: { code: 'unavailable' } } }
+        const all = eventsFor(session).filter(
           entry => beforeSeq === undefined || Number((entry.event as { seq: number }).seq) < beforeSeq,
         )
         const page = all.slice(-Math.max(1, maxMessages))
-        return { result: { ok: true, value: { events: page, hasMore: all.length > page.length } } }
+        return { result: { ok: true, value: { events: page, hasMore: all.length > page.length,
+          ...(session.historyTitle && { projections: { asOfSeq: session.messages.length, values: { title: session.historyTitle } } }),
+        } } }
       },
     },
     workspace: {
@@ -135,11 +151,11 @@ function fakePairing(): PairingService {
   } as unknown as PairingService
 }
 
-async function startHarness(sessions: readonly SeedSession[], options: { eager?: boolean } = {}): Promise<Harness> {
+async function startHarness(sessions: readonly SeedSession[], options: { eager?: boolean; stream?: ApiProxy['searchStream'] } = {}): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-palm-search-e2e-'))
   const routes = makeMobileApiRoutes({
     service: fakePairing(),
-    apiProxy: fakeApiProxy(sessions),
+    apiProxy: { ...fakeApiProxy(sessions), ...(options.stream && { searchStream: options.stream }) },
     pendingTracker: {} as never,
     mobileEnterToSend: () => true,
     perfDir: dir,
@@ -203,6 +219,9 @@ interface SearchResponse {
       total: number
       hasMore: boolean
       nextOffset?: number
+      cursor?: string
+      partial?: boolean
+      progress?: string
       tookMs: number
       matchedTotal?: number
       indexComplete?: boolean
@@ -268,6 +287,95 @@ describe('端到端：手机搜索（真 HTTP + 真门禁 + 自建索引）', ()
     return value!
   }
 
+  it('0.4 流式命中只展示公开正文，精确命中优先，翻页游标不暴露被排除的会话', async () => {
+    const requests: unknown[] = []
+    harness = await startHarness(CORPUS, { stream: async function* (request) {
+      requests.push(request)
+      if (!request.continuation) {
+        yield { type: 'matches', items: [
+          { sessionId: 's-pay', field: 'prompt', snippet: '不应覆盖消息坐标' },
+          { sessionId: 's-sub', field: 'response', snippet: '不可见子会话' },
+          { sessionId: 's-dp', field: 'thinking', snippet: '不可见思考' },
+          { sessionId: 's-other', field: 'tool-result', snippet: '不可见工具' },
+        ] }
+        yield { type: 'done', hasMore: true, complete: false, available: true, progress: { state: 'building' } }
+      } else {
+        yield { type: 'matches', items: [{ sessionId: 's-expense', field: 'response', snippet: '支付记录' }] }
+        yield { type: 'done', hasMore: false, complete: true, available: true }
+      }
+    } })
+    const first = await search({ query: '支付' })
+    expect(first).toMatchObject({ source: 'combined', partial: true, progress: 'building', hasMore: true, cursor: expect.any(String) })
+    expect(first.items).toHaveLength(1)
+    expect(first.items[0]).toMatchObject({ sessionId: 's-pay', seq: expect.any(Number) })
+    expect(JSON.stringify(first)).not.toMatch(/不可见|s-sub|s-other|不应覆盖/)
+    const second = await search({ query: '支付', cursor: first.cursor })
+    expect(requests[1]).toMatchObject({ query: '支付', archived: 'exclude', continuation: true, expanded: true,
+      seen: ['s-pay', 's-sub', 's-dp', 's-other'] })
+    expect(second.items).toHaveLength(1)
+    expect(second.items[0]).toMatchObject({ sessionId: 's-expense', kind: 'message', snippet: '支付记录' })
+    expect(second.items[0]).not.toHaveProperty('seq')
+    expect(second.hasMore).toBe(false)
+    const wrong = await harness.rpc<SearchResponse>('mobile.search', { query: '其他', cursor: first.cursor })
+    expect(wrong.result.ok).toBe(false)
+    await search({ query: '支付', sessionId: 's-pay' })
+    expect(requests).toHaveLength(2)
+  })
+
+  it('0.4 在本地索引未就绪时可独立搜索，重复页不能形成无限循环', async () => {
+    harness = await startHarness(CORPUS, { eager: false, stream: async function* () {
+      yield { type: 'matches', items: [{ sessionId: 's-pay', field: 'title', snippet: '支付专项排查' }] }
+      yield { type: 'done', hasMore: true, available: true, complete: true }
+    } })
+    const first = await search({ query: '支付' })
+    expect(first).toMatchObject({ source: 'host', hasMore: true, items: [{ sessionId: 's-pay', kind: 'title' }] })
+    const next = await search({ query: '支付', cursor: first.cursor })
+    expect(next).toMatchObject({ partial: true, hasMore: false, items: [] })
+  })
+
+  it.each(['truncated', 'unavailable'])('宿主 %s 时保留索引结果并提示覆盖不全', async (mode) => {
+    harness = await startHarness(CORPUS, { stream: async function* () {
+      if (mode === 'unavailable') yield { type: 'done', hasMore: false, available: false, complete: false }
+      else yield { type: 'matches', items: [{ sessionId: 's-dp', field: 'prompt', snippet: '截断的结果' }] }
+    } })
+    const result = await search({ query: '支付' })
+    expect(result).toMatchObject({ source: 'index', partial: true, items: [{ sessionId: 's-pay' }] })
+  })
+
+  it('请求断开时取消宿主搜索，不能等到超时再取消', async () => {
+    let started!: (signal: AbortSignal) => void
+    const signal = new Promise<AbortSignal>(resolve => { started = resolve })
+    harness = await startHarness(CORPUS, { stream: async function* (_, abort) {
+      started(abort)
+      await new Promise<void>(resolve => abort.addEventListener('abort', () => resolve(), { once: true }))
+      yield { type: 'done', available: true, complete: true, hasMore: false }
+    } })
+    const client = new AbortController()
+    const pending = fetch(harness.url + '/m/api/mobile.search', {
+      method: 'POST', signal: client.signal,
+      headers: { 'content-type': 'application/json', cookie: harness.cookie },
+      body: JSON.stringify({ type: 'client-request', rpcId: 'cancel', payload: { query: '支付' } }),
+    }).catch(() => undefined)
+    const hostSignal = await signal
+    client.abort()
+    await pending
+    for (let i = 0; i < 40 && !hostSignal.aborted; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    expect(hostSignal.aborted).toBe(true)
+  })
+
+  it('旧索引在标题命中过多时也能翻页', async () => {
+    harness = await startHarness(CORPUS.map(item => ({ ...item, title: '标记' + item.title })))
+    const first = await search({ query: '标记', sessions: 1 })
+    const second = await search({ query: '标记', sessions: 1, cursor: first.cursor })
+    const third = await search({ query: '标记', sessions: 1, cursor: second.cursor })
+    expect(new Set([first, second, third].flatMap(page => page.items.map(item => item.sessionId))).size).toBe(3)
+    expect(third.hasMore).toBe(false)
+  })
+
+  it('旧接口 offset 超过 200 时不倒退', async () => {
+    expect((await search({ query: '支付', offset: 230 })).nextOffset).toBe(230)
+  })
+
   it('中文 2 字：两个会话都命中，按「同一会话只出现一次」分组', async () => {
     const value = await search({ query: '支付', perSession: 3 })
     expect(value.source).toBe('index')
@@ -277,6 +385,32 @@ describe('端到端：手机搜索（真 HTTP + 真门禁 + 自建索引）', ()
     const pay = value.items.find(item => item.sessionId === 's-pay')
     expect(pay?.hits).toBe(2)
     expect(pay?.snippet).toContain('支付')
+    expect(pay).toMatchObject({ workspaceId: 'w-1', workspaceTitle: '演示工作区' })
+  })
+
+  it('宿主时间不变时新增的回答可检索，改名也会更新索引', async () => {
+    const session: SeedSession = { sessionId: 'growing', title: '对账', messages: [{ role: 'user', text: '开始处理' }] }
+    harness = await startHarness([session])
+    expect((await search({ query: '开始' })).items).toHaveLength(1)
+    session.messages.push({ role: 'assistant', text: '新到回复' })
+    processState.ordinarySearchSnapshotCache = undefined
+    await processState.activeSearchIndexer!.runOnce()
+    expect((await search({ query: '新到' })).items).toHaveLength(1)
+    session.title = '新的标题'
+    processState.ordinarySearchSnapshotCache = undefined
+    await processState.activeSearchIndexer!.runOnce()
+    expect((await search({ query: '新的标题' })).items[0]).toMatchObject({ kind: 'title', sessionId: 'growing' })
+  })
+
+  it('历史接口偶发失败不能导致空索引永久标记成完整，关库后停止定时同步', async () => {
+    const session: SeedSession = { sessionId: 'transient', unavailable: true, messages: [{ role: 'user', text: '恢复成功' }] }
+    harness = await startHarness([session])
+    await search({ query: '恢复' })
+    session.unavailable = false
+    await processState.activeSearchIndexer!.runOnce()
+    expect((await search({ query: '恢复' })).items).toHaveLength(1)
+    closeSearchIndexes()
+    expect(processState.activeSearchIndexer).toBeUndefined()
   })
 
   it('中文 3 字：只命中真的连续子串，不命中「付专」这种跨词', async () => {
@@ -348,6 +482,31 @@ describe('端到端：手机搜索（真 HTTP + 真门禁 + 自建索引）', ()
     // C 版：全历史一共 3 处（与命中列表一一对应），会话已索引到头 → 客户端可显示精确分母。
     expect(value.matchedTotal).toBe(3)
     expect(value.indexComplete).toBe(true)
+  })
+
+  it('does not discard a ready title-only index just because it has zero message documents', async () => {
+    harness = await startHarness([{ sessionId: 'empty', historyTitle: '尚未发言', messages: [] }])
+    const title = await search({ query: '尚未发言' })
+    expect(title.items).toMatchObject([{ kind: 'title', sessionId: 'empty' }])
+    expect(title.partial).toBe(false)
+    const body = await search({ query: '尚未发言', sessionId: 'empty' })
+    expect(body).toMatchObject({ items: [], indexComplete: true })
+  })
+
+  it('searches a history title even when cold session.list has no projection', async () => {
+    harness = await startHarness([{ sessionId: 'cold', historyTitle: '不在正文的标题', messages: [{ role: 'user', text: '测试记录' }] }])
+    expect((await search({ query: '正文的标题' })).items).toMatchObject([{ kind: 'title', sessionId: 'cold' }])
+    expect((await search({ query: '测试记录' })).items[0]?.title).toBe('不在正文的标题')
+  })
+
+  it('uses a visible local result when the legacy SDK explicitly disables search, never for arbitrary errors', async () => {
+    harness = await startHarness(CORPUS)
+    const ask = (query: string) => harness!.rpc<SearchResponse>('session.search', { query })
+    const result = (await ask('排查')).result
+    expect(result).toMatchObject({ ok: true, value: { source: 'index', available: false, hasMore: false,
+      items: [{ sessionId: 's-pay', snippet: '支付专项排查' }] } })
+    expect((await ask('子代理')).result.value?.items).toEqual([])
+    expect((await ask('真实错误')).result).toMatchObject({ ok: false, error: { code: 'gateway/internal' } })
   })
 
   it('标题命中排前，且不会把会话的每条消息都带出来', async () => {

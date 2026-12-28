@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { coalesceTurnMessages, collapseDuplicateRows, foldEvents, type RenderMessage, type WireEvent } from './messages.ts'
+import { coalesceTurnMessages, collapseDuplicateRows, EventFolder, foldEvents, type RenderMessage, type WireEvent } from './messages.ts'
 
 /**
  * 2026-12-19 真机复现（session-b8a4ff78）：
@@ -19,6 +19,33 @@ function coalescedTurn(turn: number, from: number, to: number, text: string): Re
 }
 
 describe('compaction replay on host-coalesced rows', () => {
+  it('压缩替换只更新旧结果，不能把已经完成的单步移到后续回合', () => {
+    const first: RenderMessage = {
+      kind: 'assistant', id: 'first', turn: 1, step: 1, text: '', seq: 20, time: 200,
+      tools: [{ callId: 'call-1', name: 'bash', state: 'ok', endedAt: 200, output: '完整输出' }],
+    }
+    const later = coalescedTurn(2, 30, 40, '新回答')
+    const folder = new EventFolder()
+    folder.seed([first, later], 40)
+    const replacement: WireEvent = {
+      type: 'tool/result', seq: 42, time: 420,
+      surfaceOp: { op: 'replace', startSeq: 20, endSeq: 20 },
+      data: { turn: 1, step: 1, message: { source: { callId: 'call-1' }, content: '缩短的输出' } },
+    }
+    const batch = [
+      { type: 'compaction/prune', seq: 41, time: 410, data: { shadowedSeqs: [20] } },
+      replacement,
+    ]
+    const rows = folder.fold(batch)
+    expect(rows.map(r => r.id)).toEqual(['first', 'a-2'])
+    expect(rows[0]).toMatchObject({ time: 200, seq: 20, tools: [{ endedAt: 200, output: '缩短的输出' }] })
+    expect(rows[1]).toBe(later)
+    expect(first.tools?.[0]?.output).toBe('完整输出')
+    expect(folder.lastSeq).toBe(42)
+    expect(folder.fold(batch)).toBe(rows)
+    expect(foldEvents(batch, [first, later])).toEqual(rows)
+  })
+
   it('迟到 tool/result 不改旧折叠轮的 seq 跨度，后面轮次不被 collapseDuplicateRows 误删', () => {
     const first = coalescedTurn(1, 10, 30, '答案一')
     const second = coalescedTurn(2, 40, 60, '答案二')

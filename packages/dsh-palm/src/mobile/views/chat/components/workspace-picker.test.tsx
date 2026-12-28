@@ -99,6 +99,24 @@ describe('切换工作区面板', () => {
     expect(onPick).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: 'd' }))
   })
 
+  it('按附加目录检索并显示命中路径，与同主目录的其他工作区独立置顶', () => {
+    const onTogglePin = vi.fn()
+    renderPicker({
+      workspaces: [
+        { ...row('cur', '/same', { title: '甲' }), resourcePaths: ['/same', '/extra/lib'] },
+        { ...row('b', '/same', { title: '乙' }), resourcePaths: ['/same', '/extra/test'] },
+      ], onTogglePin,
+    })
+    fireEvent.change(screen.getByLabelText('搜索工作区'), { target: { value: 'extra/lib' } })
+    const results = screen.getAllByRole('menuitem')
+    expect(results).toHaveLength(1)
+    expect(results[0]?.textContent).toContain('/extra/lib')
+    expect(results[0]?.textContent).toContain('2 个目录')
+    fireEvent.click(screen.getByLabelText('更多操作：甲'))
+    fireEvent.click(screen.getByText('置顶'))
+    expect(onTogglePin).toHaveBeenCalledWith('id:cur')
+  })
+
   it('搜索按名称/路径过滤，搜不到给空态', () => {
     renderPicker()
     const input = screen.getByLabelText('搜索工作区')

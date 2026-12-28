@@ -14,20 +14,6 @@
   background: var(--palm-bg);
 }
 
-/* 队列条：只在有排队时出现，输入行上方。琥珀 7% 底 + 9 圆角 + 11px。 */
-.chat-queue {
-  display: flex;
-  align-items: center;
-  height: var(--palm-dock-queue-h);
-  margin: 0 var(--palm-dock-pad) var(--palm-s2);
-  padding: 0 var(--palm-s3);
-  border-radius: var(--palm-dock-queue-r);
-  background: var(--palm-dock-queue-bg);
-  color: var(--palm-warn);
-  font-size: var(--palm-dock-queue-size);
-  line-height: var(--palm-lh-head);
-}
-
 /* ── 插入条（dock 固定槽位） ───────────────────────────────────────────
  * 永远挂在 DOM 里：外层 grid 0fr ↔ 1fr 过渡高度 + opacity，「data-state」
  * 只切状态、不卸载。旧实现是条件渲染，运行态一抖就重挂（视觉上就是“条子
@@ -196,7 +182,7 @@
   background: var(--palm-dock-chip-bg);
   color: var(--palm-fg-2);
   font: inherit;
-  font-size: var(--palm-dock-chip-size);
+  font-size: max(var(--palm-dock-chip-size), var(--palm-t-s));
   letter-spacing: 0.01em;
   cursor: pointer;
 }
@@ -465,4 +451,15 @@
   stroke-linecap: round;
   stroke-linejoin: round;
   opacity: 0.72;
+}
+
+.chat-meta-chip:first-child {
+  min-width: 0;
+  max-width: 37vw;
+}
+.chat-meta-chip .chat-meta-seg {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  display: block;
 }

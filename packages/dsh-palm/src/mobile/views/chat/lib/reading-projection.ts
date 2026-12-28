@@ -1,15 +1,4 @@
-/**
- * 阅读投影：把「这一屏现在算第几轮、有几轮、正在跑哪一轮」这一组派生量收敛成**一次纯计算**。
- *
- * 为什么要有它（S4-3）：这些量原来散在 `ChatView` 里 —— 两个 `turnEntries` 相关 `useMemo`、
- * 两个立即执行的 IIFE（`activeTurn` / `newestCardTurn`），各自从 `messages` 再扫一遍。
- * 同一条事实（"最新一轮是第几轮"）有三个实现、三份口径，改一个忘一个就是真机上
- * 「跑着的时候冒出交付卡」「滑条读数停在上一轮」这类现象的来源。
- *
- * 这里只做**投影**：输入是行与宿主大纲，输出是读数；不读 DOM、不写状态、不触发渲染。
- *
- * @module dsh-palm/mobile/views/chat/lib/reading-projection
- */
+/** Shared full projection for page loads, recovery and equivalence checks. */
 import { isInvisibleUserRow, type RenderMessage } from '../../../render/messages.ts'
 import { localTurnEntries, mergeTurnEntries, parseTurnOutline, type TurnEntry } from '../../../session/turn-outline.ts'
 
@@ -58,10 +47,11 @@ export interface ReadingProjection {
 export function projectReading(input: ReadingProjectionInput): ReadingProjection {
   const { messages, turnOutlineRaw, currentTurn } = input
 
-  const turnEntries = mergeTurnEntries(parseTurnOutline(turnOutlineRaw), localTurnEntries(messages))
+  const outline = parseTurnOutline(turnOutlineRaw)
+  const turnEntries = mergeTurnEntries(outline, localTurnEntries(messages))
   const maxTurn = turnEntries[turnEntries.length - 1]?.turn ?? 0
   let hostNewestTurn = 0
-  for (const entry of parseTurnOutline(turnOutlineRaw)) {
+  for (const entry of outline) {
     if (entry.turn > hostNewestTurn) hostNewestTurn = entry.turn
   }
 
@@ -99,4 +89,13 @@ export function projectReading(input: ReadingProjectionInput): ReadingProjection
     newestCardTurn,
     lastUserAt,
   }
+}
+
+/** Under the independent tail invariant the last user and answer own one entire turn. */
+export function projectTail(previous: ReadingProjection, messages: readonly RenderMessage[], index: number): ReadingProjection | undefined {
+  const entry = localTurnEntries(messages.slice(-2))[0]
+  if (!entry || previous.turnEntries[index]?.turn !== entry.turn) return undefined
+  const turnEntries = previous.turnEntries.slice()
+  turnEntries[index] = entry
+  return { ...previous, turnEntries }
 }

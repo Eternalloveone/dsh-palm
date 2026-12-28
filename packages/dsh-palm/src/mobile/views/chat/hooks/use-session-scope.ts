@@ -93,16 +93,17 @@ export function useSessionState<T>(
   // 代次不同 = 这份 box 属于上一场：这一帧直接读本场初值（不写 state，也不多渲染一遍）。
   const value = box.epoch === current.epoch ? box.value : current.value
   const setValue = useCallback<Dispatch<SetStateAction<T>>>((next) => {
+    // 异步回调属于创建时的那一次访问。A → B → A 时 sid 相同，代次仍然不同。
+    if (scoped.current !== current) return
     setBox((previous) => {
-      // 函数式更新要从**本场**的当前值算起，不能拿上一场的 box 当底。
-      const base = previous.epoch === scoped.current!.epoch ? previous.value : scoped.current!.value
+      if (scoped.current !== current) return previous
+      const base = previous.epoch === current.epoch ? previous.value : current.value
       const value = typeof next === 'function' ? (next as (current: T) => T)(base) : next
-      // 顺手记一份：下次切回这一场，第一帧就是现在这个样子（而不是空值）。
-      if (snapshotKey !== undefined) writeViewSnapshot(scoped.current!.scope, snapshotKey, value)
-      if (previous.epoch === scoped.current!.epoch && Object.is(value, previous.value)) return previous
-      return { epoch: scoped.current!.epoch, value }
+      if (snapshotKey !== undefined) writeViewSnapshot(current.scope, snapshotKey, value)
+      if (previous.epoch === current.epoch && Object.is(value, previous.value)) return previous
+      return { epoch: current.epoch, value }
     })
-  }, [snapshotKey])
+  }, [current, snapshotKey])
   return [value, setValue] as const
 }
 

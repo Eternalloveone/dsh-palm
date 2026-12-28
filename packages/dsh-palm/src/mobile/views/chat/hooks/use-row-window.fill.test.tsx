@@ -72,7 +72,7 @@ describe('useRowWindow 补齐', () => {
     }
   }
 
-  it('行数稳定时：每 120ms 补一屏，直到整份都在 DOM 里', () => {
+  it('行数稳定时：每 120ms 补一屏，达到常驻上限后停止', () => {
     const scroller = fakeScroller()
     const total = 200
     const { result } = renderWindow(() => total, scroller)
@@ -81,8 +81,32 @@ describe('useRowWindow 补齐', () => {
     expect(result.current.start).toBe(total - 32)
 
     tick(3000, 40)
-    expect(result.current.start).toBe(0)
+    expect(result.current.start).toBe(total - 96)
     expect(result.current.end).toBe(total)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each([0, 240])('行重新测量后再向上补齐，第一帧仍距底部 %i px', gap => {
+    const scroller = document.createElement('div')
+    let height = 10_777
+    Object.defineProperties(scroller, {
+      clientHeight: { value: 692 },
+      scrollHeight: { get: () => height },
+    })
+    const { result } = renderHook(() => useRowWindow({
+      scroller, total: 140, sessionKey: 'long', focusIndex: -1,
+      estimate: () => 60,
+      onGeometryShift: delta => { scroller.scrollTop += delta },
+    }))
+    const before = result.current.start
+    // 占位重算后容器缩短。浏览器已按新高度滚动，下一批要以这次的位置为准。
+    height = 10_681
+    scroller.scrollTop = height - scroller.clientHeight - gap
+    act(() => { scroller.dispatchEvent(new Event('scroll')) })
+    height = 11_084
+    act(() => { vi.advanceTimersByTime(120) })
+    expect(result.current.start).toBeLessThan(before)
+    expect(height - scroller.clientHeight - scroller.scrollTop).toBe(gap)
   })
 
   it('行数每 16ms 变一次（流式）：补齐仍然必须推进', () => {
@@ -103,6 +127,7 @@ describe('useRowWindow 补齐', () => {
     }
 
     expect(result.current.start).toBeLessThan(firstStart)
+    expect(result.current.end - result.current.start).toBe(96)
   })
 
   it('行数每 200ms 变一次（正常回合）：补齐不落后于新增', () => {
@@ -118,8 +143,8 @@ describe('useRowWindow 补齐', () => {
       })
     }
 
-    // 收尾再给它一拍：判的是"能不能追上"，不是"最后一瞬间恰好为 0"。
     tick(300, 3)
-    expect(result.current.start).toBe(0)
+    expect(result.current.start).toBe(total - 96)
+    expect(result.current.end).toBe(total)
   })
 })

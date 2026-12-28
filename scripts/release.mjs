@@ -12,6 +12,9 @@
  *   node scripts/release.mjs 1.3.3 --apply --push # ...and push main + tag
  *   node scripts/release.mjs 1.3.3 --apply --push --gh-release
  *   node scripts/release.mjs --from-head --apply --push   # tag an ALREADY-committed HEAD
+ *   node scripts/release.mjs --from-head --preserve-history --expect-sha <40-hex-commit>
+ *     Keep intermediate commits already on main. Requires a clean release HEAD,
+ *     a reachable previous version tag, an accessible origin and a strict gate.
  *   node scripts/release.mjs --check 1.3.3        # post-release verification
  *   node scripts/release.mjs --check 1.3.3 --wait # poll the registry (~4 min lag)
  *
@@ -55,6 +58,11 @@ if (options.check) {
   process.exit(checkRelease(options.version))
 }
 
+if (options.preserveHistory && (!options.fromHead || !/^[0-9a-f]{40}$/.test(options.expectSha ?? ''))) {
+  fail('--preserve-history requires --from-head and --expect-sha <full 40-hex commit>')
+}
+if (options.apply && options.skipVerify) fail('--skip-verify is only for a dry run')
+
 const declaredVersion = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')).version
 // --from-head releases whatever HEAD says it is; taking the version from
 // package.json removes a whole class of "tagged 1.3.7 but shipped 1.3.6".
@@ -78,13 +86,17 @@ record('CHANGELOG section', section !== null, `CHANGELOG.md has no "## [${versio
 record('CHANGELOG has entries', section !== null && /^- /m.test(section.body), `the "## [${version}]" section has no "- " entries yet`)
 
 const previousTag = gitCapture(['describe', '--tags', '--abbrev=0'])
-record('tag is free', tag !== previousTag && !tagExists(tag) && remoteTagExists(tag) !== true, `${tag} already exists (${previousTag} is the previous release)`)
+const onOrigin = remoteTagExists(tag)
+record('tag is free', tag !== previousTag && !tagExists(tag) && onOrigin !== true, `${tag} already exists (${previousTag} is the previous release)`)
+if (options.preserveHistory || options.apply) record('checked origin', onOrigin !== null, 'could not confirm tag availability on origin')
 
 const head = gitCapture(['rev-parse', 'HEAD'])
 // rev-list rather than `^{commit}`: this goes through no shell, but `^` and
 // braces are still best avoided in anything a shell might see.
 const previousCommit = previousTag === '' ? '' : gitCapture(['rev-list', '-n', '1', previousTag])
-const dirty = gitCapture(['status', '--porcelain'])
+const tree = git(['status', '--porcelain'])
+record('read working tree', tree.ok && head.length > 0, 'git status or HEAD unavailable')
+const dirty = tree.stdout
 
 if (options.fromHead) {
   // --from-head: the release commit ALREADY exists (it was soaked on the test
@@ -102,13 +114,20 @@ if (options.fromHead) {
   // being published — so ask for the nearest tag *behind* HEAD instead.
   const parentTag = gitCapture(['describe', '--tags', '--abbrev=0', `${head}~1`])
   const parentCommit = parentTag === '' ? '' : gitCapture(['rev-list', '-n', '1', parentTag])
-  record(
-    'one commit per version',
-    parentCommit === '' || gitCapture(['rev-list', '-n', '1', `${head}~1`]).trim() === parentCommit,
-    `HEAD~1 is not ${parentTag}: the release commit carries more than this version's work`,
-  )
+  if (options.preserveHistory) {
+    record('previous release is an ancestor of HEAD',
+      /^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(parentTag) && parentCommit !== '' && parentCommit !== head
+        && git(['merge-base', '--is-ancestor', parentCommit, head]).ok,
+      'cannot verify a previous release in this history')
+  } else {
+    record(
+      'one commit per version',
+      parentCommit === '' || gitCapture(['rev-list', '-n', '1', `${head}~1`]).trim() === parentCommit,
+      `HEAD~1 is not ${parentTag}: the release commit carries more than this version's work`,
+    )
+  }
   if (options.expectSha !== null) {
-    const expected = gitCapture(['rev-parse', options.expectSha]).trim()
+    const expected = options.preserveHistory ? options.expectSha : gitCapture(['rev-parse', options.expectSha]).trim()
     record(
       'release commit matches the soaked sha',
       expected !== '' && expected === head,
@@ -119,7 +138,7 @@ if (options.fromHead) {
   record(
     'one commit per version',
     previousCommit === '' || head === previousCommit,
-    `HEAD is not at ${previousTag}: the release commit would also absorb the commits in between (git reset --soft ${previousTag} first)`,
+    `HEAD differs from ${previousTag}. For published intermediate commits use a verified release HEAD and --preserve-history.`,
   )
   record('work to release', dirty !== '', 'the working tree is clean - nothing to commit for this version')
 }
@@ -136,8 +155,8 @@ if (allPassed()) {
 
 // -------------------------------------------------------------- CI mirror
 if (allPassed() && !options.skipVerify) {
-  step('release gate (pnpm verify --profile release)')
-  record('pnpm verify --profile release', run('pnpm verify --profile release', packageDir), 'the release gate failed - fix it before releasing')
+  step('release gate (pnpm verify --profile release --strict)')
+  record('pnpm verify --profile release --strict', run('pnpm verify --profile release --strict', packageDir), 'the release gate failed - fix it before releasing')
 }
 
 // -------------------------------------------------------------------- plan
@@ -161,12 +180,16 @@ if (!allPassed()) {
 }
 
 if (!options.apply) {
-  process.stdout.write('\n[release] dry run - re-run with --apply to commit and tag\n')
+  process.stdout.write('\n[release] dry run - no commit, tag or push performed\n')
   process.exit(0)
 }
 
 // -------------------------------------------------------------------- apply
 if (options.fromHead) {
+  const finalTree = git(['status', '--porcelain'])
+  if (!finalTree.ok || finalTree.stdout !== '' || gitCapture(['rev-parse', 'HEAD']) !== head) {
+    fail('release HEAD or working tree changed during verification')
+  }
   step(`release already-committed HEAD ${head.slice(0, 8)} (--from-head: no new commit)`)
 } else {
   step(`commit ${subject}`)
@@ -177,7 +200,8 @@ if (options.fromHead) {
 }
 
 step(`tag ${tag}`)
-if (!git(['tag', '-a', tag, '-m', tagMessage]).ok) fail('git tag failed')
+const target = options.fromHead ? head : gitCapture(['rev-parse', 'HEAD'])
+if (!target || !git(['tag', '-a', tag, '-m', tagMessage, target]).ok) fail('git tag failed')
 
 process.stdout.write('\n[release] committed and tagged (not pushed)\n')
 process.stdout.write(`  git -c http.proxy=<proxy> push origin main && git push origin ${tag}\n`)
@@ -267,12 +291,7 @@ function tagExists(name) {
   return git(['rev-parse', '--verify', `refs/tags/${name}`]).ok
 }
 
-/**
- * Does the tag already exist on origin? `null` means "the question could not be asked" (no
- * network/proxy), which is deliberately not the same as "no". Failing open here cannot do damage:
- * the push is the very next step and a duplicate tag is rejected there, before anything
- * irreversible. Failing closed on a flaky network would be the worse trade.
- */
+/** Origin may be unavailable for an ordinary offline dry run. An actual release requires a known result. */
 function remoteTagExists(name) {
   const result = spawnSync('git', [...gitProxyArgs(), 'ls-remote', '--tags', 'origin', name], { cwd: rootDir, encoding: 'utf8' })
   if (result.status !== 0) return null
@@ -419,7 +438,7 @@ function sleep(ms) {
 }
 
 function parseArgs(argv) {
-  const parsed = { version: null, apply: false, push: false, ghRelease: false, skipVerify: false, summary: null, check: false, wait: false, help: false, fromHead: false, expectSha: null }
+  const parsed = { version: null, apply: false, push: false, ghRelease: false, skipVerify: false, summary: null, check: false, wait: false, help: false, fromHead: false, preserveHistory: false, expectSha: null }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     const [flag, inline] = arg.startsWith('--') && arg.includes('=') ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)] : [arg, null]
@@ -428,14 +447,22 @@ function parseArgs(argv) {
       case '--apply': parsed.apply = true; break
       case '--push': parsed.push = true; break
       case '--from-head': parsed.fromHead = true; break
-      case '--expect-sha': parsed.expectSha = value; if (inline === null) i += 1; break
+      case '--preserve-history': parsed.preserveHistory = true; break
+      case '--expect-sha':
+        if (!value || value.startsWith('-')) fail('missing --expect-sha')
+        parsed.expectSha = value
+        if (inline === null) i += 1
+        break
       case '--gh-release': parsed.ghRelease = true; break
       case '--skip-verify': parsed.skipVerify = true; break
       case '--summary': parsed.summary = value; if (inline === null) i += 1; break
       case '--check': parsed.check = true; if (inline === null && value && !value.startsWith('--')) { parsed.version = value; i += 1 } break
       case '--wait': parsed.wait = true; break
       case '--help': case '-h': parsed.help = true; break
-      default: if (!arg.startsWith('--')) parsed.version = arg; break
+      default:
+        if (arg.startsWith('-') || parsed.version !== null) fail(`unexpected release argument: ${arg}`)
+        parsed.version = arg
+        break
     }
   }
   return parsed

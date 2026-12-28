@@ -1,13 +1,4 @@
-/**
- * 消息模型的类型（W3-3 从 `messages.ts` 搬出来）。
- *
- * 搬它的理由很实在：todo 折线、回合报告这些投影都要 import 这些类型，
- * 而类型留在 `messages.ts` 里就会形成
- * `projections/*.ts → messages.ts → projections/*.ts` 的循环。
- * 类型没有实现、只依赖彼此，单独一层最省事。
- *
- * @module dsh-palm/mobile/projections/types
- */
+/** Shared projection contracts. Keep independent of the event folder. */
 import type { MessageFile, MessageImage } from './content.ts'
 
 /**
@@ -29,6 +20,8 @@ export interface RenderMessage {
   readonly guessed?: boolean
   /** Stable message identity — the wire id when present, else the event seq. */
   readonly id: string
+  /** Identity echoed by DSH in user/message.source.rpcId. */
+  readonly requestId?: string
   readonly kind: 'user' | 'assistant' | 'command' | 'turn'
   /** The fully folded text (assistant chunks aggregate into their message). */
   readonly text: string
@@ -152,6 +145,9 @@ export interface RenderMessage {
    * already-shown step rows of the same turn and duplicate their text.
    */
   readonly startSeq?: number
+  /** First contributing event of the oldest step. A tool/result can advance
+   * seq past its assistant/message and tool/call without starting a new row. */
+  readonly historySeq?: number
   /**
    * Seq of each folded step row of a coalesced turn message, in order
    * (absent for single-step rows). Lets a search-hit locate scroll to the
@@ -266,8 +262,8 @@ export interface ToolDiffView {
 
 /**
  * The session event envelope as the mobile fold sees it. `data` is kept wide
- * (unknown) so the fold reads fields defensively; `surfaceOp` / `sourceEventSeqs`
- * are envelope metadata unrelated to message rendering and are ignored here.
+ * (unknown) so the fold reads fields defensively. A tool result's `surfaceOp`
+ * distinguishes an in-place replacement from a newly finished call.
  */
 export interface WireEvent {
   readonly type: string

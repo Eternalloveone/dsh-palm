@@ -24,6 +24,8 @@
  * @module dsh-palm/mobile/views/chat/state/session-view-snapshot
  */
 
+import { isArchivedSessionId } from '../../../session/list-persist.ts'
+
 /** 最多留几场会话：与 `session/chat-snapshot.ts` 的 8 对齐。 */
 const MAX_SESSIONS = 8
 /** 每场最多留几个键（目标/待办/状态条/权限/大纲/子代理各一个，留足余量）。 */
@@ -61,7 +63,7 @@ export function readViewSnapshot<T>(sessionId: string, key: string): T | undefin
  * @param value - 当前画出来的值；`undefined` 会被忽略（见模块注释第 2 条）
  */
 export function writeViewSnapshot<T>(sessionId: string, key: string, value: T): void {
-  if (sessionId === '' || value === undefined) return
+  if (sessionId === '' || value === undefined || isArchivedSessionId(sessionId)) return
   let bag = bags.get(sessionId)
   if (bag === undefined) {
     bag = new Map<string, unknown>()

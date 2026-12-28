@@ -1,29 +1,59 @@
-/**
- * **网络恢复后自动冲队列**（S2-C：从 `ChatView.tsx` 的 effect 里搬出的第一批副作用）。
- *
- * 规则很短，但错一次就很难查：**连回来就冲一次**。不能反过来写成"离线时不断冲洗"——
- * 那会在断开期间反复失败、把待发条目刷成错误态。
- *
- * 注意这里读的是 `listOutbox()`（真正的待发队列），不是界面上的排队消息：界面上的
- * 「排队」是用户主动排的，和"发失败等重连"不是一回事。
- *
- * @module dsh-palm/mobile/views/chat/use-chat-outbox-flush
- */
-import { useEffect } from 'react'
+/** Drain durable offline prompts once per reconnect. Show unconfirmed claims
+ * only in the owning session. Explicit retries recheck the original request. */
+import { useEffect, useRef, useState } from 'react'
+import { listOutbox, removeFromOutbox, type OutboxEntry } from '../../../platform/offline.ts'
+import { outboxChannel } from '../../../platform/outbox-watch.ts'
+import { useSessionState } from './use-session-scope.ts'
 
-import { listOutbox } from '../../../platform/offline.ts'
-
-/**
- * @param offline 当前是否离线（真相源：连通性探测）
- * @param flushQueue 冲队列（来自 composer 的 send 状态机）
- */
-export function useChatOutboxFlush(offline: boolean, flushQueue: () => void): void {
+export function useChatOutboxFlush(
+  offline: boolean, flushQueue: (retry?: OutboxEntry) => void | Promise<void>, sessionId = '',
+  otherReviews?: (count: number) => void,
+) {
+  const [pending, setPending] = useSessionState<OutboxEntry | undefined>(sessionId, undefined)
+  const [busy, setBusy] = useState(false)
+  const lock = useRef(false)
+  const refresh = async () => {
+    const entries = await listOutbox()
+    const first = entries.find(item => item.sessionId === sessionId)
+    otherReviews?.(new Set(entries.filter(item => item.sending && item.sessionId !== sessionId).map(item => item.sessionId)).size)
+    setPending(first?.sending ? first : undefined)
+  }
   useEffect(() => {
-    // Connection restored: drain the outbox automatically.
     if (offline) return
-    void listOutbox().then((entries) => {
-      if (entries.length === 0) return
-      flushQueue()
+    let active = true
+    const channel = outboxChannel()
+    const resync = () => { if (active) void refresh() }
+    if (channel) channel.onmessage = resync
+    window.addEventListener('focus', resync)
+    void listOutbox().then(async entries => {
+      if (!active) return
+      if (!entries.length) { setPending(undefined); otherReviews?.(0); return }
+      await flushQueue()
+      if (active) await refresh()
     })
-  }, [offline, flushQueue])
+    return () => {
+      active = false
+      channel?.close()
+      window.removeEventListener('focus', resync)
+    }
+  }, [offline, flushQueue, sessionId])
+  async function resolve(action: 'check' | 'retry' | 'discard') {
+    if (!pending || offline || lock.current) return
+    lock.current = true
+    setBusy(true)
+    try {
+      if (action === 'discard') await removeFromOutbox(pending.id)
+      await flushQueue(action === 'retry' ? pending : undefined)
+      await refresh()
+    } finally {
+      lock.current = false
+      setBusy(false)
+    }
+  }
+  return !offline && pending ? { text: pending.text, id: pending.id, busy, resolve } : undefined
+}
+
+/** Only share session identities with navigation. */
+export async function reviewSessionIds() {
+  return new Set((await listOutbox()).filter(entry => entry.sending).map(entry => entry.sessionId))
 }

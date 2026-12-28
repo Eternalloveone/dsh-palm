@@ -9,11 +9,26 @@
  */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, render, fireEvent } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 import { DiffRows, looksLikeDiff } from './diff-rows.tsx'
 
 afterEach(() => { cleanup() })
+
+it('关闭换行保留补丁计数和全部代码，原文不伪造差异', () => {
+  const view = render(<DiffRows text={SAMPLE} />)
+  const block = view.container.querySelector('.diff-page-block')!
+  expect(block.querySelector('.diff-summary')?.textContent).toContain('+2 −1')
+  const initial = block.querySelector('.diff-page-lines')?.textContent
+  const toggle = view.getByRole('button', { name: '自动换行' })
+  expect(toggle.getAttribute('aria-pressed')).toBe('true')
+  fireEvent.click(toggle)
+  expect(block.getAttribute('data-overflow')).toBe('scroll')
+  expect(block.querySelector('.diff-page-lines')?.textContent).toBe(initial)
+  view.rerender(<DiffRows text={'abc\nxyz'} />)
+  expect(block.querySelector('.diff-summary')?.textContent).toContain('文件原文 · 2 行')
+  expect(block.querySelector('.palm-delivery-add')).toBeNull()
+})
 
 /** 一份典型的单文件 diff：1 删 2 增，前后带上下文行。 */
 const SAMPLE = [

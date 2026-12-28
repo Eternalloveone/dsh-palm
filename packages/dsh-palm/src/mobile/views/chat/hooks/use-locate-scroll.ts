@@ -92,6 +92,10 @@ export function useLocateScroll(options: LocateOptions): void {
       const view = box.getBoundingClientRect()
       if (!foreground(box, view)) { store.locatingRef.current = false; return }
       const { anchor, mark, count } = resolveAnchor(row, seq, partId, occurrence)
+      if (mark && !mark.classList.contains('chat-search-mark-active')) {
+        for (const previous of box.querySelectorAll('.chat-search-mark-active')) previous.classList.remove('chat-search-mark-active')
+        mark.classList.add('chat-search-mark-active')
+      }
       const rect = anchor.getBoundingClientRect()
       if (!checks && !store.focusRowFirstRef.current && view.height && fixes < LOCATE_MAX_FIXES) {
         let toggle = mark && !rect.height ? mark.closest<HTMLElement>('[aria-expanded="false"]') : null

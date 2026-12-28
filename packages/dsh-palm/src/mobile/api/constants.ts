@@ -13,8 +13,6 @@ export const SESSION_LIST_TTL_MS = 30_000
 /** 花名册缓存的 TTL。 */
 export const ROSTER_TTL_MS = 30_000
 
-/** 「这条会话在哪个工作区」定位缓存的 TTL。 */
-export const LOCATE_TTL_MS = 60_000
 
 /** 每个会话命中保留的消息条数（有界视图）。 */
 export const SEARCH_MESSAGES_LIMIT = 8

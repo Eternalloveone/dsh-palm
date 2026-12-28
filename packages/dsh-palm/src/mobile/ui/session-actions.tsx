@@ -1,23 +1,4 @@
-/**
- * 会话动作面板（底部 action sheet）。
- *
- * ## 为什么是底部面板，不是行内按钮条
- *
- * 之前的做法是长按后在行下展开两个等宽按钮。真机看着像表单的操作区，而且把行撑高、
- * 列表会跳一下。换成底部面板后：列表纹丝不动、动作能带说明文字、长按→升起的动作
- * 和系统相册/文件是同一个心智。
- *
- * ## 一个面板，两页
- *
- * - **动作页**：会话预览（确认操作对象）+ 置顶 + 删除 + 取消
- * - **确认页**：标题说清要删哪条、后果写明白、取消 / 删除
- *
- * 两页写在同一个组件里而不是弹两个浮层：视觉上是同一块面板换了内容，
- * 用户不会觉得"又弹了一层"。
- *
- * @module dsh-palm/mobile/ui/session-actions
- */
-
+/** One sheet for independent phone/shared pins, renaming and archive confirmation. */
 import { useEffect, useState } from 'react'
 import { Button } from './primitives.tsx'
 import { Overlay } from './overlay.tsx'
@@ -30,6 +11,8 @@ export interface SessionActionsProps {
   meta: string
   /** 当前是否已置顶：决定第一项写「置顶」还是「取消置顶」。 */
   pinned: boolean
+  sharedPinned?: boolean
+  onToggleSharedPin?(): void
   /** 已进入删除二次确认。 */
   confirming: boolean
   /** 已进入重命名页（输入框）。 */
@@ -154,8 +137,15 @@ export function SessionActions(props: SessionActionsProps): React.ReactElement {
                       </svg>
                     </span>
                     <span className="palm-actions-item-label">{props.pinned ? '取消置顶' : '置顶'}</span>
-                    <span className="palm-actions-item-note">{props.pinned ? '回到原来的时间组' : '固定在列表最前'}</span>
+                    <span className="palm-actions-item-note">{props.onToggleSharedPin ? '仅此手机' : props.pinned ? '回到原来的时间组' : '固定在列表最前'}</span>
                   </Button>
+                  {props.onToggleSharedPin && (
+                    <Button type="button" className="palm-actions-item" onClick={props.onToggleSharedPin}>
+                      <span className="palm-actions-item-icon" aria-hidden>↕</span>
+                      <span className="palm-actions-item-label">{props.sharedPinned ? '取消 DSH 置顶' : '在 DSH 置顶'}</span>
+                      <span className="palm-actions-item-note">同步到桌面</span>
+                    </Button>
+                  )}
                   <Button type="button" className="palm-actions-item" onClick={props.onStartRename}>
                     <span className="palm-actions-item-icon" aria-hidden>
                       <svg width="19" height="19" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">

@@ -61,6 +61,28 @@ function turnLines(turn: number, lineCount: number): string[] {
 }
 
 describe('readSessionLogTail', () => {
+  it('caps decoded bytes on whole frame boundaries while preserving the newest UTF-8 lines', async () => {
+    const frames = Array.from({ length: 6 }, (_, seq) => encodeFrame([JSON.stringify({ seq, text: '压缩内容'.repeat(1000) })]))
+    const { path, size } = await writeLog(frames.map(frame => frame.bytes))
+    const newest = frames.slice(-2).map(frame => frame.text).join('')
+    const result = await readSessionLogTail(path, { maxDecodedBytes: Buffer.byteLength(newest) + 5 })
+    expect(result.frames).toBe(2)
+    expect(result.text).toBe(newest)
+    expect(result.from).toBe(frames.slice(0, 4).reduce((sum, frame) => sum + frame.bytes.length, 0))
+    expect(result.to).toBe(size)
+    expect(result.tornTail).toBe(false)
+  })
+
+  it('does not report an older frame as current when the newest alone exceeds the decoded budget', async () => {
+    const small = encodeFrame(turnLines(0, 1))
+    const big = encodeFrame([JSON.stringify({ seq: 5, text: 'x'.repeat(64 * 1024) })])
+    const { path } = await writeLog([small.bytes, big.bytes])
+    await expect(readSessionLogTail(path, { maxDecodedBytes: 1024 })).rejects.toThrow()
+    const reversed = await writeLog([big.bytes, small.bytes])
+    const result = await readSessionLogTail(reversed.path, { maxDecodedBytes: 1024 })
+    expect(result.text).toBe(small.text)
+    expect(result.from).toBe(big.bytes.length)
+  })
   it('reads a small 2-frame log back byte for byte', async () => {
     const header = encodeFrame([JSON.stringify({ type: 'session', version: 1, sessionId: 'session-1' })])
     const firstTurn = encodeFrame(turnLines(1, 2))

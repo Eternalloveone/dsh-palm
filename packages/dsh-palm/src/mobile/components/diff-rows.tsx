@@ -1,27 +1,9 @@
 /**
- * 单文件 diff 的只读行视图（P6 ⑩ 屏的正文）。
- *
- * **只做呈现**：diff 的解析仍走 `render/diff.ts` 的 `parseDiff`（生成逻辑一行没改），
- * 这里只把 hunks 摊平成「行号 + 增删符号 + 内容」三列，并按行型上类名：
- *
- * - `diff-page-row-add`：新增行，浅绿底 + 绿色左侧条；
- * - `diff-page-row-del`：删除行，浅红底 + 红色左侧条；
- * - `diff-page-row-ctx`：上下文行，**不设底色**。
- *
- * 行号只有一列（定版图口径），统一按**新文件**计数：上下文行与新增行各占一个
- * 号，删除行显示它在新文件里的位置（不另占号）。所以整列只会向前走，不会出现
- * "旧文件第 40 行" 接在 "新文件第 10 行" 后面那种跳回。
- *
- * 超长行策略（2026-11-10 改）：**软换行**。原先是截断成一行 + 省略号，理由是横向
- * 滚动会滑掉行号；但截断等于把后半行藏起来，只读的 diff 页除了长按选中复制没有
- * 别的办法看全——而这页就是用来"看清改了什么"的。软换行既不横向滚，也不丢内容：
- * 缩进由 `pre-wrap` 保留，长标识符用 `overflow-wrap: anywhere` 断行。块上标
- * `data-overflow="wrap"` 把这条口径写死在结构上，单测据此断言。CSS 侧见
- * `styles/450-diff-page.css` 的 `.diff-page-text`。
- *
- * @module dsh-palm/mobile/components/diff-rows
+ * 将补丁摊平到新文件行号，删除行不推进计数。普通原文不推断改动。
+ * 默认按可视宽度换行，手动关闭后仅代码区域可横向滚动。
  */
-import { useMemo } from 'react'
+import { Button } from '../ui/primitives.tsx'
+import { useMemo, useState } from 'react'
 import { parseDiff } from '../render/diff.ts'
 
 /** 一行要画什么（hunk 分隔行没有行号/符号）。 */
@@ -116,10 +98,26 @@ export interface DiffRowsProps {
  * @returns 代码卡（行号列 + 增删符号列 + 内容列）
  */
 export function DiffRows({ text }: DiffRowsProps) {
+  const [wrap, setWrap] = useState(true)
   const rows = useMemo(() => rowsOf(text), [text])
+  const counts = useMemo(() => {
+    let adds = 0
+    let dels = 0
+    for (const row of rows) {
+      if (row.kind === 'add') adds++
+      if (row.kind === 'del') dels++
+    }
+    return { adds, dels }
+  }, [rows])
 
   return (
-    <div className="diff-page-block" data-overflow="wrap">
+    <div className="diff-page-block" data-overflow={wrap ? 'wrap' : 'scroll'}>
+      <div className="diff-summary">
+        {looksLikeDiff(text) ? (
+          <span>差异预览　<b className="palm-delivery-add">+{counts.adds}</b> <b className="palm-delivery-del">−{counts.dels}</b></span>
+        ) : <span>文件原文 · {rows.length} 行</span>}
+        <Button type="button" className="file-wrap" aria-pressed={wrap} onClick={() => setWrap(value => !value)}>自动换行</Button>
+      </div>
       <div className="diff-page-lines">
         {rows.map(row => (row.kind === 'hunk' ? (
           <div key={row.key} className="diff-page-hunk" aria-hidden="true">{row.text}</div>

@@ -18,6 +18,44 @@ const tailWith = (rows: Array<{ kind: string; text?: string }>, hasMore = false)
 const noSleep = async (): Promise<void> => {}
 
 describe('发送送达核实', () => {
+  it('历史里已存在的同文消息和旧队列项不能替新请求确认，新增的同文项仍可确认', async () => {
+    const verify = (seq: number, id = 'existing') => verifyDelivered('s1', '继续', 'new', {
+      inbox: async () => ({ inbox: { nextTurn: [{ id, text: '继续' }] } } as never),
+      tail: async () => ({ rows: [{ kind: 'user', text: '继续', seq }], hasMore: false } as never),
+      sleep: noSleep, accepted: async () => false, afterSeq: 14, priorQueue: new Set(['existing']),
+    })
+    expect(await verify(14)).toBe('absent')
+    expect(await verify(15)).toBe('delivered')
+    expect(await verify(14, 'added')).toBe('delivered')
+  })
+
+  it('同文但明确属于其它请求的队列项不能确认本次投递', async () => {
+    const inbox = inboxWith([{ text: '继续', requestId: 'other' }])
+    expect(await probeQueueForRequest('s1', 'new', inbox, '继续')).toBe('no')
+  })
+
+  it.each([['好', '好的，继续'], ['请继续工作', '继续'], ['一'.repeat(40) + '甲', '一'.repeat(40) + '乙']])(
+    '另一条消息的片段不算送达 %s', async (text, previous) => {
+      const check = await verifyDelivered('s1', text, 'new', {
+        inbox: inboxWith([]), tail: tailWith([{ kind: 'user', text: previous }]), sleep: noSleep, accepted: async () => false,
+      })
+      expect(check).toBe('absent')
+    })
+
+  it('队列与历史必须都读到才能确认未投递', async () => {
+    const fail = async (): Promise<never> => { throw new Error('offline') }
+    const probe = { sleep: noSleep, accepted: async () => false }
+    expect(await verifyDelivered('s1', 'ok', 'new', { ...probe, inbox: inboxWith([]), tail: fail })).toBe('unknown')
+    expect(await verifyDelivered('s1', 'ok', 'new', { ...probe, inbox: fail, tail: tailWith([]) })).toBe('unknown')
+  })
+
+  it('核实过程中宿主补登的受理记录优先于空队列和空历史', async () => {
+    const accepted = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true)
+    expect(await verifyDelivered('s1', 'ok', 'new', {
+      accepted, sleep: noSleep, inbox: inboxWith([]), tail: tailWith([]),
+    })).toBe('delivered')
+  })
+
   it('队列里有这个 requestId：直接算送到', async () => {
     const inbox = vi.fn(inboxWith([{ text: '排队文本', requestId: 'req-1' }]))
     const check = await verifyDelivered('s1', '排队文本', 'req-1', { inbox, tail: vi.fn(), sleep: noSleep })

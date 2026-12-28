@@ -90,6 +90,9 @@ export function useChatStream(options: UseChatStreamOptions): ChatStreamHandle {
   /** 上报用的即时会话号（回调依赖为空，闭包里的会过期）。 */
   const sessionIdRef = useRef(sessionId)
   sessionIdRef.current = sessionId
+  // The animation-frame scheduler lives across sessions. Its writers do not.
+  const writers = useRef({ commitRows, applyMessages })
+  writers.current = { commitRows, applyMessages }
 
   /** 把缓冲里的事件折进列表（幂等，空批直接返回）。rAF、兜底定时器、回前台补刀都调它。 */
   const flushEventBatch = useCallback((): void => {
@@ -104,7 +107,12 @@ export function useChatStream(options: UseChatStreamOptions): ChatStreamHandle {
     // 实时折叠的基线是 EventFolder 的快照，而它只装"页给的行"：日志补回来的报告
     // 行不在里面。以前这一步直接覆盖，于是**下一条消息一来**（用户发送、宿主推帧），
     // 上一轮的交付物卡就被快照吃掉 —— 真机「发送完当前消息，上一条的卡消失」。
-    commitRows(previous => (folder === undefined ? foldEvents(batch, previous) : folder.fold(batch)))
+    if (!folder) {
+      writers.current.commitRows(previous => foldEvents(batch, previous))
+      return
+    }
+    const rows = folder.fold(batch)
+    if (folder.lastFoldSkipped !== batch.length) writers.current.applyMessages(rows, { live: true })
   }, [])
 
   /** 卸掉两种排程（幂等；换会话与卸载都要）。 */
@@ -242,6 +250,11 @@ export function useChatStream(options: UseChatStreamOptions): ChatStreamHandle {
   const reloadEpochRef = useRef(0)
   /** Abort the previous reloadTail when a new one starts (no cross-resolve). */
   const reloadControllerRef = useRef<AbortController | undefined>(undefined)
+  useEffect(() => () => {
+    reloadEpochRef.current++
+    reloadControllerRef.current?.abort()
+    reloadControllerRef.current = undefined
+  }, [sessionId])
 
   /**
    * 重载尾页：实现已搬到 data/reload-tail.ts（纯逻辑 + 显式注入），这里只把当前会话的

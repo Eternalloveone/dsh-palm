@@ -25,7 +25,20 @@ export async function workspaceList(ctx: WorkspaceListContext): Promise<unknown>
   if (cached !== undefined && cached.proxy === apiProxy && Date.now() - cached.at < ROSTER_TTL_MS) {
     return wrap(rpcId, cached.response)
   }
-  const response = await apiProxy.workspace.list(request as never)
-  processState.workspaceListTtlCache = { at: Date.now(), proxy: apiProxy, response }
-  return wrap(rpcId, response)
+  const pending = processState.workspaceListInFlight
+  if (pending?.proxy === apiProxy) return wrap(rpcId, await pending.task)
+  const task = apiProxy.workspace.list(request as never)
+  processState.workspaceListInFlight = { proxy: apiProxy, task }
+  try {
+    const response = await task
+    // Follow already maintains an up-to-date snapshot. A second TTL here hides
+    // membership, environment and pin changes (including an initial empty list).
+    if (response.result.ok && response.result.value?.archivedChangedAt === undefined
+      && processState.workspaceListInFlight?.task === task) {
+      processState.workspaceListTtlCache = { at: Date.now(), proxy: apiProxy, response }
+    }
+    return wrap(rpcId, response)
+  } finally {
+    if (processState.workspaceListInFlight?.task === task) processState.workspaceListInFlight = undefined
+  }
 }

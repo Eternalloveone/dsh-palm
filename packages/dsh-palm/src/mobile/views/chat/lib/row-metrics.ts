@@ -35,7 +35,7 @@ export interface RecordResult {
 
 export interface RowMetrics {
   /** 声明这一次渲染有多少行、每行是谁（身份键）。 */
-  setRows(total: number, keyOf: (index: number) => string | undefined): void
+  setRows(total: number, keyOf: (index: number) => string | undefined, unchanged?: number): void
   /** 视口顶部落在第几行：它的上方不再接受新测量值。 */
   setAnchor(index: number): void
   /**
@@ -70,44 +70,49 @@ export function createRowMetrics(estimateOf: () => (index: number) => number): R
   /** 按下标存：有实测就存数字，没有就是 undefined。 */
   let heights: Array<number | undefined> = []
   let prefix: number[] = [0]
-  let dirty = true
+  let dirtyFrom = 0
   /** 当前每一行的身份键（setRows 的快路径要比**全部** key，不能只比首尾）。 */
   let keys: Array<string | undefined> = []
   const byKey = new Map<string, number>()
   const indexOfKey = new Map<string, number>()
 
-  const rebuild = (count: number, keyOf: (index: number) => string | undefined): void => {
-    total = count
-    heights = new Array<number | undefined>(count)
-    keys = new Array<string | undefined>(count)
-    indexOfKey.clear()
-    for (let index = 0; index < count; index += 1) {
-      const key = keyOf(index)
-      keys[index] = key
-      if (key === undefined) continue
-      indexOfKey.set(key, index)
-      const measured = byKey.get(key)
-      if (measured !== undefined) heights[index] = measured
+  const rebuild = (count: number, keyOf: (index: number) => string | undefined, from = 0): void => {
+    // Remove old suffix mappings before inserting new ones (keys may have moved).
+    for (let i = from; i < total; i++) {
+      const key = keys[i]
+      if (key !== undefined) indexOfKey.delete(key)
     }
-    dirty = true
+    total = heights.length = keys.length = count
+    for (let i = from; i < count; i++) {
+      const key = keys[i] = keyOf(i)
+      if (key !== undefined) indexOfKey.set(key, i)
+      heights[i] = key === undefined ? undefined : byKey.get(key)
+    }
+    if (byKey.size > Math.max(500, 2 * count)) {
+      for (const key of byKey.keys()) if (!indexOfKey.has(key)) byKey.delete(key)
+    }
+    dirtyFrom = Math.min(dirtyFrom, from)
   }
 
   const ensure = (): void => {
-    if (!dirty) return
-    prefix = new Array<number>(total + 1)
+    if (dirtyFrom === Infinity) return
+    prefix.length = total + 1
     prefix[0] = 0
     const estimate = estimateOf()
-    for (let index = 0; index < total; index += 1) {
+    for (let index = dirtyFrom; index < total; index += 1) {
       const measured = heights[index]
       prefix[index + 1] = prefix[index]! + (measured ?? estimate(index))
     }
-    dirty = false
+    dirtyFrom = Infinity
   }
 
   return {
-    setRows(count, keyOf) {
-      // 行数 + 每一行的 key 都没变才走快路径（一次 O(n) 比较，不重建 Map）。
-      // 以前只比首尾 key：中间行身份变了看不出来 → indexOfKey 还是旧的，record() 可能写错行。
+    setRows(count, keyOf, unchanged) {
+      if (unchanged !== undefined && Number.isInteger(unchanged) && unchanged >= 0 && unchanged <= Math.min(count, total)) {
+        if (unchanged !== total || count !== total) rebuild(count, keyOf, unchanged)
+        return
+      }
+      // Without a producer guarantee even the middle key may have changed.
       if (count === total) {
         let same = true
         for (let index = 0; index < count; index += 1) {
@@ -129,7 +134,7 @@ export function createRowMetrics(estimateOf: () => (index: number) => number): R
       if (Math.abs(delta) < HEIGHT_EPSILON_PX) return { changed: false, shift: 0 }
       heights[index] = height
       byKey.set(key, height)
-      dirty = true
+      dirtyFrom = Math.min(dirtyFrom, index)
       // 视口顶部以上的行变高/变矮，下面所有内容都会跟着位移：把差值交回去补 scrollTop。
       return { changed: true, shift: index < anchor ? delta : 0 }
     },
@@ -171,7 +176,8 @@ export function createRowMetrics(estimateOf: () => (index: number) => number): R
       total = 0
       anchor = 0
       keys = []
-      dirty = true
+      indexOfKey.clear()
+      dirtyFrom = 0
     },
   }
 }

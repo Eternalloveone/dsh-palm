@@ -14,14 +14,8 @@ import type { ServerResponse } from 'node:http'
 import { writeJson } from '../../http.ts'
 import { MAX_ATTACHMENT_BASE64_CHARS } from './constants.ts'
 
-/** 附件服务里本域用到的最小面。 */
-interface FileUploadsView {
-  upload: (
-    agent: unknown,
-    input: { data: string; name?: string },
-    signal: AbortSignal,
-  ) => Promise<{ receiptId: string; file?: { name?: string; bytes?: number } }>
-}
+import { resolveSessionAgent, type SessionAgentDeps } from '../../host/session-agent.ts'
+import type { FileUploadsLike } from '../../host/commands-goals.ts'
 
 /** 处理器上下文。 */
 export interface UploadAttachmentContext {
@@ -34,33 +28,18 @@ export interface UploadAttachmentContext {
 /** 上传一个附件，拿回 receiptId。 */
 export async function mobileUploadAttachment(ctx: UploadAttachmentContext): Promise<void> {
   const { res, parsed, rpcId } = ctx
-  const deps = ctx.deps as {
-    fileUploads?: FileUploadsView
-    agents?: { get: (sessionId: string) => unknown }
-  }
+  const deps = ctx.deps as SessionAgentDeps & { fileUploads?: FileUploadsLike }
   const body = parsed.payload as { sessionId?: unknown; name?: unknown; data?: unknown } | undefined
   const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : undefined
   const data = typeof body?.data === 'string' ? body.data : ''
   const rawName = typeof body?.name === 'string' ? body.name.trim() : ''
   const name = rawName === '' ? undefined : rawName
   const uploads = deps.fileUploads
-  const agent = sessionId === undefined || deps.agents === undefined
-    ? undefined
-    : deps.agents.get(sessionId)
-
   if (uploads === undefined) {
     writeJson(res, 200, {
       type: 'server-response',
       rpcId,
       result: { ok: false, error: { code: 'upload-unavailable', message: '当前宿主不支持添加附件' } },
-    })
-    return
-  }
-  if (agent === undefined || agent === null) {
-    writeJson(res, 200, {
-      type: 'server-response',
-      rpcId,
-      result: { ok: false, error: { code: 'session-cold', message: '这个会话还没准备好，稍后再试' } },
     })
     return
   }
@@ -83,6 +62,13 @@ export async function mobileUploadAttachment(ctx: UploadAttachmentContext): Prom
   // 设备中途离开就取消这次落盘，不留半份文件。
   const abort = new AbortController()
   res.on('close', () => { if (!res.writableEnded) abort.abort() })
+  const agent = await resolveSessionAgent(deps, sessionId).catch(() => undefined)
+  if (abort.signal.aborted) return
+  if (agent == null) {
+    writeJson(res, 200, { type: 'server-response', rpcId,
+      result: { ok: false, error: { code: 'session-cold', message: '这个会话还没准备好，稍后再试' } } })
+    return
+  }
   try {
     const value = await uploads.upload(agent, { data, ...(name === undefined ? {} : { name }) }, abort.signal)
     writeJson(res, 200, {

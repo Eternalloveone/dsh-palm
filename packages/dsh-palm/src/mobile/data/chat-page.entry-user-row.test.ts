@@ -123,6 +123,7 @@ describe('首屏补到一条用户消息', () => {
 
     expect(chatMock).toHaveBeenCalledTimes(1)
     expect(page.rows.map(item => item.id)).toEqual(['a-9', 'a-10'])
+    expect(page.hasMore).toBe(false)
   })
 
   it('补页报错：不抛错，按尾页原样交出', async () => {

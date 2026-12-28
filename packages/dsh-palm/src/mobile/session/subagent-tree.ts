@@ -12,11 +12,13 @@
  * explains "why is the parent still processing".
  */
 
+import type { SubagentParent } from '../../api-proxy-types.ts'
 import { subagentsList } from '../api.ts'
 
 /** One flat foreground-subagent row. */
 export interface SubagentFlatNode {
   id: string
+  child?: SubagentParent
   label: string
   activity: 'running' | 'inactive'
   /** 这一轮开始的时间：卡片上显示"已跑 2分10秒"。 */
@@ -46,15 +48,21 @@ export async function fetchSubagents(parentId: string): Promise<SubagentFlatNode
   } catch {
     return undefined
   }
+  if (!catalog || catalog.parentAvailable === false || !Array.isArray(catalog.entries)) return undefined
   const nodes: SubagentFlatNode[] = []
   for (const entry of catalog.entries) {
-    if (entry.kind !== 'child') continue
+    if (entry?.kind === 'diagnostic') continue
+    if (entry?.kind !== 'child' || typeof entry.id !== 'string' || !entry.id
+      || (entry.activity !== 'running' && entry.activity !== 'inactive')
+      || (entry.mode !== undefined && entry.mode !== 'one-shot' && entry.mode !== 'continuable')
+      || (entry.label !== undefined && typeof entry.label !== 'string')) return undefined
     nodes.push({
       id: entry.id,
+      ...(entry.mode === undefined ? {} : { child: { parentSessionId: parentId, mode: entry.mode } }),
       label: entry.label ?? entry.id,
       activity: entry.activity,
-      ...(entry.turnStartAt === undefined ? {} : { turnStartAt: entry.turnStartAt }),
-      ...(entry.lastEventAt === undefined ? {} : { lastEventAt: entry.lastEventAt }),
+      ...(entry.turnStartAt !== undefined && Number.isFinite(entry.turnStartAt) ? { turnStartAt: entry.turnStartAt } : {}),
+      ...(entry.lastEventAt !== undefined && Number.isFinite(entry.lastEventAt) ? { lastEventAt: entry.lastEventAt } : {}),
     })
   }
   return nodes

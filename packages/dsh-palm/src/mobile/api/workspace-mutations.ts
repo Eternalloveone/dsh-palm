@@ -8,6 +8,7 @@
  */
 import type { ApiProxy } from '../../api-proxy-types.ts'
 import { patchRosterAfterArchive, recordArchivedIds } from '../../host/session-roster.ts'
+import { detachRosterReads } from './process-state.ts'
 import { wrap } from './wrap.ts'
 
 /** 写操作需要的最小上下文。 */
@@ -22,8 +23,21 @@ export interface WorkspaceMutationContext {
 }
 
 async function mutate(ctx: WorkspaceMutationContext, run: () => Promise<unknown>): Promise<unknown> {
-  ctx.invalidateRosterCaches()
-  return wrap(ctx.rpcId, (await run()) as { result: unknown })
+  try { return wrap(ctx.rpcId, (await run()) as { result: unknown }) }
+  finally { ctx.invalidateRosterCaches() }
+}
+
+/** Shared DSH pins are explicit writes, independent of this phone's local preferences. */
+export async function workspaceSetPin(
+  ctx: Pick<WorkspaceMutationContext, 'apiProxy' | 'rpcId' | 'request'>, pinned: boolean,
+): Promise<unknown> {
+  const host = ctx.apiProxy.workspace
+  const write = pinned ? host.pinSession : host.unpinSession
+  const id = (ctx.request as { payload?: { sessionId?: unknown } })?.payload?.sessionId
+  if (!write || typeof id !== 'string' || !id.trim()) {
+    return wrap(ctx.rpcId, { result: { ok: false, error: { code: 'pin-unavailable', message: '无法同步置顶' } } })
+  }
+  return wrap(ctx.rpcId, await write.call(host, ctx.request as never))
 }
 
 /** 新建工作区。 */
@@ -50,6 +64,7 @@ export const workspaceArchiveSession = async (ctx: WorkspaceMutationContext): Pr
   // 老宿主没带归档集：拿不到"删完之后长什么样"，只能整份作废等重枚举。
   if (archived === undefined) { ctx.invalidateRosterCaches(); return response }
   recordArchivedIds(archived)
+  detachRosterReads()
   // 还没有快照（进程刚起 / 刚清过）：位置由下一次冷枚举填，作废与否则无差别。
   if (!patchRosterAfterArchive(new Set(archived))) { ctx.invalidateRosterCaches(); return response }
   // 花名册已就地修好；搜索快照里可能还留着这条会话的名字，单独作废它。

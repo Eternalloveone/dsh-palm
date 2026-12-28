@@ -122,6 +122,14 @@
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
+textarea.dialog-input {
+  height: auto;
+  max-height: 35dvh;
+  padding-block: var(--palm-s2);
+  resize: vertical;
+  font-size: 1rem;
+  line-height: 1.5;
+}
 .dialog-input:focus {
   border-color: var(--border-focus);
   box-shadow: 0 0 0 3px var(--accent-soft);

@@ -15,11 +15,6 @@ export const DEFAULT_BASE = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
 /** 配对 cookie（手机端用 dsh_pair 认定已配对设备）。 */
 export const DEFAULT_PAIR = PAIR_DEVICE_ID
 
-/** Playwright 从技能目录里取（本机已有，不额外装包）。 */
-export const PLAYWRIGHT_ENTRY =
-  process.env.PALM_PLAYWRIGHT ??
-  'file:///C:/Users/Administrator/.dsh/skills/feishu-report/node_modules/playwright/index.js'
-
 /** 手机视口：iPhone 12/13/14 的逻辑尺寸，2x 像素比，开触摸与移动端 UA 语义。 */
 export const VIEWPORT = { width: 390, height: 844 }
 

@@ -1,16 +1,6 @@
-/**
- * 会话页顶栏 + 会话内搜索条。
- *
- * S6h 从 `ChatView` 搬出。2026-11-08 架构收敛：会话页是**根**，顶栏只剩三个元素
- * ——`☰`（唯一导航：抽屉）+ 标题（下面一行 10.5px 工作区名）+ `⋯`（操作菜单）。
- * 返回键、列表/设置/搜索/主题四个图标全部删掉：它们要么由抽屉承担，要么进了菜单。
- *
- * 搜索的取词、翻页、命中定位全在会话层（`chatSearch*` 那一组），这里只负责画和把
- * 动作打回去；输入法组字（IME）的两段处理必须留在输入框上，否则中文输入时每个候选
- * 都会被当成一次查询（真机上表现为"打一个字搜一次"）。
- */
+/** 会话页顶栏和搜索条。匹配与翻页由会话层管理，组字期间推迟搜索。 */
 import type { MutableRefObject, ReactNode } from 'react'
-import { ChevronDownIcon, ChevronUpIcon, CloseIcon, MenuIcon, MoreIcon } from '../../../components/icons.tsx'
+import { ChevronDownIcon, ChevronUpIcon, CloseIcon, MenuIcon, MoreIcon, SearchIcon } from '../../../components/icons.tsx'
 import { Button } from '../../../ui/primitives.tsx'
 
 export interface ChatHeaderProps {
@@ -19,27 +9,17 @@ export interface ChatHeaderProps {
   workspaceName?: string | undefined
   /** 打开会话抽屉；不给就不画入口。 */
   onOpenDrawer?: (() => void) | undefined
-  /**
-   * 左上角改成「返回」。
-   *
-   * 2026-11-11 用户：「从任务页面进去的会话，为什么不能返回」—— 会话页原来左上角只有
-   * 抽屉按钮，从任务 / 搜索 / 产物页点进来的会话就再也回不去那一页。给了这个回调就画 ‹。
-   */
+  /** 从任务或搜索进入时，返回原页面优先于打开抽屉。 */
   onBack?: (() => void) | undefined
-  /** 打开 ⋯ 菜单（底部 sheet）。 */
+  onSearch?: () => void
   onMore: () => void
-  /**
-   * 运行徽标（任务进度 / 子代理 / 后台任务）：没有在跑的东西时传 undefined。
-   *
-   * 2026-11-10：以前这些信息是输入框上方一行句子（还有「已 N 秒没有新输出」的
-   * 卡顿提示）。用户要求那条整行去掉 —— 信息收进顶栏这个小徽标，点开看明细。
-   */
+  /** 仅有活动任务时显示运行徽标。 */
   run?: ReactNode
 }
 
-export function ChatHeader({ title, workspaceName, onOpenDrawer, onBack, onMore, run }: ChatHeaderProps) {
+export function ChatHeader({ title, workspaceName, onOpenDrawer, onBack, onMore, onSearch, run }: ChatHeaderProps) {
   return (
-    <header className="mobile-header">
+    <header className="mobile-header" data-searchable={onSearch ? true : undefined}>
       <div className="mobile-headerSlot">
         {onBack === undefined ? null : (
           <Button type="button" className="mobile-iconbtn" aria-label="返回" onClick={onBack}>‹</Button>
@@ -75,6 +55,11 @@ export function ChatHeader({ title, workspaceName, onOpenDrawer, onBack, onMore,
         </div>
       </div>
       <div className="mobile-headerSlot mobile-headerSlot-right">
+        {onSearch && (
+          <Button type="button" className="mobile-iconbtn" aria-label="搜索当前会话" onClick={onSearch}>
+            <SearchIcon />
+          </Button>
+        )}
         <Button type="button" className="mobile-iconbtn" aria-label="更多" onClick={onMore}>
           <MoreIcon />
         </Button>

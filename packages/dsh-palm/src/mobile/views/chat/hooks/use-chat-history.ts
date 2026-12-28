@@ -1,56 +1,34 @@
-﻿/**
- * Paginated history loading for one chat.
- *
- * Owns the bookkeeping (in-flight latch, coalesced queue, page cache, timeout,
- * `hasOlder`, silent auto-extend) **and** the scroll anchoring that goes with a
- * prepend:
- *
- * - `captureAnchor()` before the request (scrollTop + height + the row at the
- *   viewport top);
- * - a layout effect after the commit that restores the reader's position by
- *   height delta, then by that row's real movement (windowed rendering makes
- *   the height delta unreliable);
- * - the silent auto-extend's re-follow, deferred to commit time for the same
- *   reason.
- *
- * The page content itself stays with the caller: `preparePage` renders + card-
- * recovers a host page and `adoptPage` folds it into the row model. ChatView
- * supplies those because it owns the fold.
- *
- * @module dsh-palm/mobile/views/chat/use-chat-history
- */
+﻿/** Session history, page coalescing and scroll restoration across prepends. */
 
 import { useCallback, useLayoutEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
 import { loadChatPage, type ChatPageResult } from '../../../data/chat-page.ts'
-import type { RenderMessage } from '../../../render/messages.ts'
+import { historyCursor, type RenderMessage } from '../../../render/messages.ts'
 import { recallChatSnapshot } from '../../../session/chat-snapshot.ts'
 import { FOLLOW_THRESHOLD_PX } from '../../../stream/scroll-machine.ts'
 import { capturePrependAnchor, restorePrependScrollTop, type ChatScrollHandle, type PrependAnchor } from '../../../ui/hooks/use-stick-to-bottom.ts'
 import { createPagePrefetchCache, type PagePrefetchCache } from '../../../history/page-prefetch-cache.ts'
+import { OPEN_HISTORY_MAX_PAGES, OPEN_HISTORY_TARGET_ROWS } from '../lib/chat-entry.ts'
+export { OPEN_HISTORY_MAX_PAGES, OPEN_HISTORY_TARGET_ROWS } from '../lib/chat-entry.ts'
 
+
+/** Missing half-open seq intervals between a locate page and a later page. */
+export interface HistoryGap { from: number; before: number }
+
+function coverPage(gaps: readonly HistoryGap[], first: number, start: number, end: number): HistoryGap[] {
+  const next: HistoryGap[] = []
+  if (end < first) next.push({ from: end, before: first })
+  for (const gap of gaps) {
+    if (end <= gap.from || start >= gap.before) next.push(gap)
+    else {
+      if (gap.from < start) next.push({ from: gap.from, before: start })
+      if (end < gap.before) next.push({ from: end, before: gap.before })
+    }
+  }
+  return next
+}
 
 /** Abort an older-page request that never answers (weak links hang, not fail). */
 export const LOAD_OLDER_TIMEOUT_MS = 90_000
-/**
- * How many silent pages the open-time auto-extend may load.
- *
- * 2026-11-15 恢复为 4：曾试过降到 2（想少拉点历史），但补页都发生在**首屏落地之后**，
- * 对"点下去多久看到内容"没有帮助，反而让"进会话一次铺开"的既有契约（ChatView 里
- * 「一次提交而不是一页页长出来」那组用例）失败。真正治首屏的是尾读合并与首屏闸门。
- */
-export const OPEN_HISTORY_MAX_PAGES = 4
-/**
- * Target row count for the open-time auto-extend.
- *
- * **2026-11-14：120 → 40。** 真机（4x CPU + 4G 仿真）实测一次进会话是
- * `1 次 sessionState + 4 次 session.history` **串行**：先要 120 行，而尾窗只装得下
- * 三四十行，于是链式往上补到 120 行才提交 —— 5 个来回、约 570 KB，首屏 3.1~3.5 s。
- * 但一屏只放得下 5~8 条消息，多出来的 80 行只是"往上滑时省一次请求"。
- * 改成 40 行（≈ 2~3 屏）后进会话只剩 1 个请求；更多的历史仍由原有的
- * hasOlder / 近顶自动补页负责，行为不变。单条特别高的会话不够 40 行时，
- * 下面的链仍会照旧补页（`loaded < OPEN_HISTORY_TARGET_ROWS`）。
- */
-export const OPEN_HISTORY_TARGET_ROWS = 16
 
 /** Context handed to `adoptPage` for one fetched page. */
 export interface OlderPageContext {
@@ -77,7 +55,7 @@ export interface ChatHistoryOptions {
   /** Row count currently loaded (stops the auto-extend chain). */
   loadedRowCount(): number
   /** Render + card-recover one page (ChatView keeps this because it owns the fold). */
-  preparePage(page: ChatPageResult): Promise<RenderMessage[]>
+  preparePage(page: ChatPageResult, signal: AbortSignal): Promise<RenderMessage[]>
   /** Merge the rendered page into the row model (fold/prepend/reseed). */
   adoptPage(older: RenderMessage[], page: ChatPageResult, context: OlderPageContext): void
   /** The scroll layer (used for anchor capture/restore). */
@@ -99,6 +77,7 @@ export function initialSnapshotRows(sessionId: string): { rows: RenderMessage[];
 export interface ChatHistoryHandle {
   /** Whether more history exists (kept in sync with adopted pages). */
   hasOlder: boolean
+  gaps: readonly HistoryGap[]
   setHasOlder: Dispatch<SetStateAction<boolean>>
   /** True while a page is in flight (also gates the near-top auto-load). */
   pendingRef: MutableRefObject<boolean>
@@ -114,7 +93,7 @@ export interface ChatHistoryHandle {
   loadOlder(silent?: boolean, beforeSeq?: number, chain?: boolean, maxRows?: number): void
   /** Capture a predicate that turns false when the session epoch changes. */
   captureSessionGuard(): () => boolean
-  /** Ask the next commit to re-follow the tail (silent auto-extend). */
+  /** Preserve a reading anchor or re-follow the tail on the next silent prepend. */
   markFollowAfterPrepend(): void
   /** The in-memory snapshot for this session (open-time seeding). */
   recallSnapshot(): { rows: RenderMessage[]; hasOlder: boolean } | undefined
@@ -128,6 +107,7 @@ export interface ChatHistoryHandle {
 export function useChatHistory(options: ChatHistoryOptions): ChatHistoryHandle {
   const { sessionId, messages, getFirstRow, loadedRowCount, preparePage, adoptPage, getScroll, actions, onLoading, onError } = options
   const [hasOlder, setHasOlder] = useState(false)
+  const [gaps, setGaps] = useState<HistoryGap[]>([])
   // An overlapping page may reuse the row array but still change header/scroll geometry.
   const [pageCommit, setPageCommit] = useState(0)
   const calibration = useRef(0)
@@ -175,6 +155,7 @@ export function useChatHistory(options: ChatHistoryOptions): ChatHistoryHandle {
     prependAnchorRef.current = undefined
     pageCacheRef.current = createPagePrefetchCache()
     setHasOlder(false)
+    setGaps([])
 
     return () => {
       if (epochRef.current !== epoch) return
@@ -252,10 +233,8 @@ export function useChatHistory(options: ChatHistoryOptions): ChatHistoryHandle {
       loadOlderRef.current(queued.silent, queued.beforeSeq, queued.chain, queued.maxRows)
     }
 
-    // A coalesced turn spans many step rows; page by its FIRST row's seq,
-    // otherwise the request re-fetches steps already shown and prepending
-    // duplicates their text. A locate may override the cursor.
-    const beforeSeq = beforeSeqOverride ?? (first.startSeq ?? first.seq)
+    // Page before the oldest step's first event, not its last tool result.
+    const beforeSeq = beforeSeqOverride ?? historyCursor(first)
     const cached = pageCacheRef.current.get(beforeSeq)
     if (cached !== undefined) pageCacheRef.current.delete(beforeSeq)
 
@@ -265,7 +244,6 @@ export function useChatHistory(options: ChatHistoryOptions): ChatHistoryHandle {
 
     void pageRequest.then(
       async (page) => {
-        clearTimeout(timeout)
         if (!isCurrent()) {
           // **不要在这里清 pendingRef**：这个响应属于上一个会话，而 pendingRef
           // 是跨会话共享的那一个 —— 此刻它代表的可能是新会话正在飞的请求
@@ -275,13 +253,20 @@ export function useChatHistory(options: ChatHistoryOptions): ChatHistoryHandle {
           return
         }
         try {
-          const older = await preparePage(page)
+          if (page.stale) throw new Error('历史记录正在更新，请稍后重试')
+          const older = await preparePage(page, controller.signal)
+          if (controller.signal.aborted) throw controller.signal.reason
           if (!isCurrent()) {
             releaseRequest()
             return
           }
 
           adoptPage(older, page, { silent, maxRows, beforeSeq, first })
+          const head = historyCursor(first)
+          if (older.length && beforeSeqOverride !== undefined) {
+            const start = older.reduce((min, row) => Math.min(min, historyCursor(row)), beforeSeq)
+            setGaps(previous => coverPage(previous, head, start, beforeSeq))
+          }
 
           // Restore the reader's position for a manual prepend; a silent
           // auto-extend instead re-follows the tail at commit time.
@@ -295,12 +280,8 @@ export function useChatHistory(options: ChatHistoryOptions): ChatHistoryHandle {
             setPageCommit(current => current + 1)
           }
 
-          // An empty page must not write `hasOlder`: a skewed cursor also
-          // returns empty, and treating it as "the end" freezes history forever.
-          // 但「空页 + 宿主明确说没有更早的了」是真的到头：必须收起按钮，否则用户
-          // 一直点「加载更早的消息」屏幕上什么都不发生（真机「加载不出来」）。
-          if (older.length > 0) setHasOlder(page.hasMore)
-          else if (page.hasMore !== true) setHasOlder(false)
+          // Filling an interior gap cannot change whether the first page has a predecessor.
+          if (beforeSeq <= head && (older.length || !page.hasMore)) setHasOlder(page.hasMore)
 
           releaseRequest()
           pendingRef.current = false
@@ -346,7 +327,14 @@ export function useChatHistory(options: ChatHistoryOptions): ChatHistoryHandle {
   loadOlderRef.current = loadOlder
 
   const markFollowAfterPrepend = useCallback(() => {
-    followAfterPrependRef.current = true
+    // The reader may have left the tail while opening history was in flight.
+    // Capture the current row just before the prepend, never the row at request time.
+    const scroll = getScrollRef.current()
+    if (scroll && !scroll.scrollStateRef.current.stick) {
+      followAfterPrependRef.current = false
+      prependAnchorRef.current = capturePrependAnchor(scroll, false)
+    } else followAfterPrependRef.current = true
+    setPageCommit(current => current + 1)
   }, [])
 
   // Commit-time anchor restore + silent re-follow. Layout (not passive) so the
@@ -404,5 +392,5 @@ export function useChatHistory(options: ChatHistoryOptions): ChatHistoryHandle {
 
   const recallSnapshot = useCallback(() => recallChatSnapshot(sessionId), [sessionId])
 
-  return { hasOlder, setHasOlder, pendingRef, pageCacheRef, loadOlder, captureSessionGuard, markFollowAfterPrepend, recallSnapshot }
+  return { hasOlder, setHasOlder, gaps, pendingRef, pageCacheRef, loadOlder, captureSessionGuard, markFollowAfterPrepend, recallSnapshot }
 }

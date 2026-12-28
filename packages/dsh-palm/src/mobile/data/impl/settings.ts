@@ -8,6 +8,7 @@
  */
 import { callUnary } from '../../platform/rpc.ts'
 import { announceModelSwitch } from '../../platform/model-switch.ts'
+import { parseModelDirectory } from '../../platform/model-choice.ts'
 import { coalescedRead, invalidateReadCoalescing } from '../read-coalescing.ts'
 import { MODELS_TTL_MS, PREFERENCES_TTL_MS } from '../limits.ts'
 import type { CommandDescriptor, MobilePreferences, MobileSettingsRead, PairedDevicesView } from '../../mobile-types.ts'
@@ -69,7 +70,9 @@ export async function selectModel(
  * 改过选择（selectModel）立刻清窗，所以不会看到旧选中项。
  */
 export async function models(sessionId: string): Promise<SessionModels> {
-  return await coalescedRead<SessionModels>('session.models', { sessionId }, MODELS_TTL_MS)
+  const directory = parseModelDirectory(await coalescedRead<SessionModels>('session.models', { sessionId }, MODELS_TTL_MS))
+  if (!directory) throw new Error('无法读取当前模型，请刷新后重试')
+  return directory
 }
 
 /**

@@ -1,93 +1,99 @@
-# 起 0.3.0-rc.2 金丝雀宿主（独立 DSH_HOME + 独立端口 3099），验证当前 dsh-palm 能不能在目标 SDK 上真跑起来。
-# 注意（PowerShell 5.1 两个坑，之前踩过）：
-#   · $HOME 是只读自动变量 —— 用 $CanaryHome，别用 $Home；
-#   · Set-Content -Encoding utf8 会写 BOM，JSON 读不了 —— 用 .NET 写无 BOM UTF-8。
-param([string]$HostAddress = '127.0.0.1')
-
-$ErrorActionPreference = 'Continue'
-$Canary = 'D:\dsh-canary'
+# Launch an isolated web profile using the SDK installed in the canary directory.
+param(
+  [string]$HostAddress = '127.0.0.1',
+  [string]$Canary = 'D:\dsh-canary',
+  [ValidateRange(1024,65535)][int]$Port = 3099,
+  [switch]$PrepareOnly,
+  [string]$PalmArchive,
+  [string]$PalmDir = (Join-Path $PSScriptRoot '..\..\packages\dsh-palm')
+)
+$ErrorActionPreference = 'Stop'
+$Canary = (Resolve-Path -LiteralPath $Canary).Path
 $CanaryHome = Join-Path $Canary 'home'
+$fixture = Test-Path -LiteralPath (Join-Path $Canary 'qa-session.json') -PathType Leaf
+$launcher = Join-Path $PSScriptRoot 'fixture-host.mjs'
 $ProfileDir = Join-Path $CanaryHome 'profiles\web'
-$Log = Join-Path $Canary 'canary.log'
-$parsedHost = $null
-try { $parsedHost = [System.Net.IPAddress]::Parse($HostAddress) } catch {
-  throw 'HostAddress must be one concrete local IPv4 address; wildcard addresses are not allowed.'
+$bin = Join-Path $Canary 'node_modules\@deepseek-ai\dsh\lib\bin.js'
+$node = (Get-Command node.exe -ErrorAction Stop).Source
+$pkg = Get-Content -Raw -LiteralPath (Join-Path $Canary 'node_modules\@deepseek-ai\dsh\package.json') | ConvertFrom-Json
+if ($PalmArchive) {
+  $palm = (Resolve-Path -LiteralPath $PalmArchive).Path
+  if (!(Test-Path -LiteralPath $palm -PathType Leaf) -or $palm -notlike '*.tgz') { throw 'Expected an npm tarball.' }
+  $dependency = 'file:' + $palm.Replace('\', '/')
+} else {
+  $palm = (Resolve-Path -LiteralPath $PalmDir).Path
+  if (!(Test-Path -LiteralPath "$palm\lib\index.js")) { throw 'Build dsh-palm before starting a canary.' }
+  $dependency = 'link:' + $palm.Replace('\', '/')
 }
+$parsedHost = [System.Net.IPAddress]::Parse($HostAddress)
 if ($parsedHost.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork -or
-    $parsedHost.Equals([System.Net.IPAddress]::Any)) {
-  throw 'HostAddress must be one concrete local IPv4 address; wildcard addresses are not allowed.'
+    $parsedHost.Equals([System.Net.IPAddress]::Any) -or
+    $HostAddress -notin @(Get-NetIPAddress -AddressFamily IPv4 | Select-Object -ExpandProperty IPAddress)) {
+  throw 'HostAddress must be a concrete IPv4 address assigned to this machine.'
 }
-$localAddresses = @(Get-NetIPAddress -AddressFamily IPv4 | Select-Object -ExpandProperty IPAddress)
-if ($HostAddress -notin $localAddresses) {
-  throw "HostAddress $HostAddress is not assigned to a local interface."
+if (!$PrepareOnly -and (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {
+  throw "Port $Port is already in use. Stop the previous canary first."
+}
+if ($PrepareOnly -and ((Test-Path -LiteralPath (Join-Path $Canary 'palm-host.json')) -or
+    !(Test-Path -LiteralPath (Join-Path $Canary 'qa-session.json')) -or $HostAddress -ne '127.0.0.1')) {
+  throw 'PrepareOnly requires a separate loopback fixture without a running profile.'
 }
 New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
-
-function W([string]$m) {
-  $line = '[' + (Get-Date -Format 'HH:mm:ss') + '] ' + $m
-  Write-Output $line
-  Add-Content -Path $Log -Value $line -Encoding UTF8
-}
-function WriteJson([string]$path, [string]$text) {
-  $utf8 = New-Object System.Text.UTF8Encoding($false)
-  [System.IO.File]::WriteAllText($path, $text, $utf8)
-}
-
-$profileJson = '{
-  "name": "dsh-profile-canary",
-  "private": true,
-  "dependencies": {
-    "@deepseek-ai/dsh-settings": "0.3.0-rc.2",
-    "@eternalloveone/dsh-palm": "link:C:/Users/Administrator/dsh-source/dsh-palm/packages/dsh-palm"
-  },
-  "dsh": {
-    "profile": {
-      "bundles": [
-        "@deepseek-ai/dsh-base",
-        "@deepseek-ai/dsh-web-app",
-        "@eternalloveone/dsh-palm"
-      ]
-    }
+$profileJson = @{
+  name = 'dsh-profile-canary'
+  private = $true
+  dependencies = @{
+    '@deepseek-ai/dsh-settings' = $pkg.version
+    '@eternalloveone/dsh-palm' = $dependency
   }
-}
-'
-WriteJson (Join-Path $ProfileDir 'package.json') $profileJson
-W "profile: $ProfileDir\package.json"
-
-$deviceId = 'canary0000000000000000000000000000'
-$now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-$devices = '{"' + $deviceId + '":{"createdAt":' + $now + ',"lastSeenAt":' + $now + ',"userAgent":"canary-probe","primary":true}}'
-WriteJson (Join-Path $CanaryHome 'dsh-palm-devices.json') $devices
-W "预置设备: $deviceId"
+  dsh = @{ profile = @{ bundles = @('@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@eternalloveone/dsh-palm') } }
+} | ConvertTo-Json -Depth 6
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+[IO.File]::WriteAllText((Join-Path $ProfileDir 'package.json'), $profileJson, $utf8)
 
 $env:DSH_HOME = $CanaryHome
+$env:DSH_AGENTS_HOME = Join-Path $CanaryHome 'agents'
 $env:NO_COLOR = '1'
-$bin = Join-Path $Canary 'node_modules\@deepseek-ai\dsh\lib\bin.js'
-W "DSH_HOME=$CanaryHome"
-W "绑定地址: $HostAddress"
-
-W '安装/校验 canary profile 插件'
-& node $bin plugin --profile web install
+Write-Output "DSH $($pkg.version) / $CanaryHome"
+if ($fixture) {
+  & $node $launcher install $Canary
+} else {
+  & $node $bin plugin --profile web install
+}
 if ($LASTEXITCODE -ne 0) { throw "dsh plugin install failed with exit code $LASTEXITCODE" }
+if ($PrepareOnly) { Write-Output 'Fixture installed. No server started.'; return }
 
+$base = "http://$($HostAddress):$Port"
+$argv = @(('"' + $bin + '"'), 'web')
+if ($HostAddress -eq '127.0.0.1') {
+  # Use actual pairing on loopback. Never overwrite the existing device store.
+  $patch = Join-Path $Canary 'palm-loopback.yml'
+  [IO.File]::WriteAllText($patch, "- id: dsh-palm`n  config:`n    publicBaseUrl: $base`n", $utf8)
+  $argv += @('--patch', ('"' + $patch + '"'))
+}
+# DSH parses global options before handing the remaining arguments to web.
+$argv += @('--port', [string]$Port, '--host', $HostAddress, '--trusted-host', "$($HostAddress):$Port", '--no-open')
 $out = Join-Path $Canary 'canary.out.log'
 $err = Join-Path $Canary 'canary.err.log'
-Remove-Item $out, $err -ErrorAction SilentlyContinue
-$trustedHost = "${HostAddress}:3099"
-$p = Start-Process -FilePath 'node' -ArgumentList @($bin, '--profile', 'web', '--port', '3099', '--host', $HostAddress, '--trusted-host', $trustedHost, '--no-open') -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -WindowStyle Hidden
-W "pid=$($p.Id)"
-
-$ready = $false
+if ($fixture) {
+  $childId = & $node $launcher web $Canary $HostAddress ([string]$Port)
+  if ($LASTEXITCODE -ne 0 -or $childId -notmatch '^\d+$') { throw 'Isolated host launch failed.' }
+  $p = Get-Process -Id ([int]$childId) -ErrorAction Stop
+} else {
+  $p = Start-Process -FilePath $node -ArgumentList $argv -WorkingDirectory $Canary -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -WindowStyle Hidden
+}
+Write-Output "pid=$($p.Id)"
 for ($i = 0; $i -lt 60; $i++) {
   Start-Sleep -Seconds 2
-  if ($p.HasExited) { W "进程已退出 code=$($p.ExitCode)"; break }
+  if ($p.HasExited) { throw "Canary exited ($($p.ExitCode)). See $err" }
   try {
-    $r = Invoke-WebRequest -Uri 'http://127.0.0.1:3099/m/' -UseBasicParsing -TimeoutSec 3
-    if ($r.StatusCode -eq 200) { $ready = $true; W "宿主就绪 用时约$($i*2)s"; break }
+    $r = Invoke-WebRequest -Uri "$base/m/" -UseBasicParsing -TimeoutSec 3
+    if ($r.StatusCode -eq 200 -and (Get-NetTCPConnection -LocalPort $Port -OwningProcess $p.Id -State Listen -ErrorAction SilentlyContinue)) {
+      [IO.File]::WriteAllText((Join-Path $Canary 'palm-host.json'), (@{ pid = $p.Id; port = $Port; base = $base; sdk = $pkg.version; package = $palm; isolated = $fixture } | ConvertTo-Json), $utf8)
+      Write-Output "READY=True $base/m/"
+      return
+    }
   } catch { }
 }
-W ('READY=' + $ready)
-W '--- stdout 尾部 ---'
-if (Test-Path $out) { Get-Content $out -Tail 25 | ForEach-Object { W $_ } }
-W '--- stderr 尾部 ---'
-if (Test-Path $err) { Get-Content $err -Tail 15 | ForEach-Object { W $_ } }
+if (!$p.HasExited) { $p.Kill() }
+throw "Canary did not become ready. See $err"

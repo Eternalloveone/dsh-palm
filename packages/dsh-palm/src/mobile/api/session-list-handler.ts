@@ -46,170 +46,119 @@ export interface SessionListContext {
 }
 
 /** 一次枚举：会话全量 + 工作区归属，写进 TTL 缓存与快照。 */
-function refreshSessionRoster(apiProxy: ApiProxy, request: unknown): Promise<{ failure?: unknown }> {
+type Refresh = Promise<{ failure?: unknown; globalOnly?: RosterItem[] }>
+function refreshSessionRoster(apiProxy: ApiProxy, request: unknown): Refresh {
   const existing = processState.sessionRosterInFlight
-  if (existing !== undefined) return existing
-  /**
-   * 枚举开始那一刻。
-   *
-   * `sessions.list` 全量枚举要 6~23 秒；这期间手机删一条会话完全来得及。删完
-   * `invalidateRosterCaches()` 会清掉 TTL 缓存，但**这次已在飞的枚举**还会把结果
-   * 装回去，而它拿到的 `archivedSessionIds` 是删之前的 —— 刚删掉的会话就又进了
-   * 快照（还会落盘），手机随后最多 90 秒都能看到。装快照时按时间戳比一下：
-   * 归档应答比这次枚举新就用应答的那份（见 `preferArchivedIds`）。
-   */
+  if (existing?.proxy === apiProxy) return existing.task
+  // 工作区响应可能比在它之后提交的归档更晚抵达，比较时用请求发出时刻。
   const startedAt = Date.now()
   markRosterRefreshed(startedAt)
-  const run = (async (): Promise<{ failure?: unknown }> => {
-    try {
-      /** `workspace.list` **自己**落地时刻才是归档集的新旧分界：`sessions.list` 慢，
-       *  等它回来时这份归档集早过时了；记成"枚举结束"会把途中那次归档判丢。 */
-      let wsSeenAt: number | undefined
-      const workspaceList = apiProxy.workspace.list(request as never)
-        .then((response) => {
-          if ((response as { result?: { ok?: boolean } } | undefined)?.result?.ok === true) wsSeenAt = Date.now()
-          return response
-        })
-        .catch(() => undefined)
-      const [full, wsList] = await Promise.all([
-        apiProxy.sessions.list(request as never),
-        workspaceList,
-      ])
-      if (!full.result.ok) return { failure: full.result }
-      const wsValue = (wsList?.result.ok === true ? wsList.result.value : undefined) as
-        | {
-            archivedSessionIds?: string[]
-            items?: Array<{ workspaceId: string; path?: string; sessionIds?: string[] }>
-          }
-        | undefined
-      // 顺手留下每行的投影（枚举结果本来就带），尾页读取查表即得，不用为此再枚举一次。
-      // 整体替换而不是合并：删掉的会话不该在表里留下投影。
-      const items = full.result.value.items as Array<{
-        sessionId?: unknown
-        projections?: { asOfSeq?: number; values?: Record<string, unknown> }
-      }>
-      const enumeratedAt = Date.now()
-      const snapshots = new Map<string, { at: number; block: { asOfSeq?: number; values?: Record<string, unknown> } }>()
-      for (const item of items) {
-        if (typeof item.sessionId === 'string' && item.projections !== undefined) {
-          snapshots.set(item.sessionId, { at: enumeratedAt, block: item.projections })
+  async function read() {
+    const workspaceList = apiProxy.workspace?.list?.(request as never).catch(() => undefined)
+    return Promise.all([apiProxy.sessions.list(request as never), workspaceList])
+  }
+  const run: Refresh = read().then(([full, wsList]) => {
+    if (processState.sessionRosterInFlight?.task !== run) return {}
+    if (!full.result.ok) return { failure: full.result }
+    const wsValue = (wsList?.result.ok === true ? wsList.result.value : undefined) as
+      | {
+          archivedSessionIds?: string[]
+          workspaceRevision?: number
+          items?: Array<{ workspaceId: string; path?: string; sessionIds?: string[] }>
         }
+      | undefined
+    // 顺手留下每行的投影（枚举结果本来就带），尾页读取查表即得，不用为此再枚举一次。
+    // 整体替换而不是合并：删掉的会话不该在表里留下投影。
+    if (!Array.isArray(full.result.value?.items)) return { failure: rosterUnavailable }
+    const items = full.result.value.items as Array<{
+      sessionId?: unknown
+      projections?: { asOfSeq?: number; values?: Record<string, unknown> }
+    }>
+    const rawItems = toRosterItems(full.result.value.items as RosterItem[])
+    // No membership evidence. Only a global caller may consume this page, without replacing the last good roster.
+    if (typeof apiProxy.workspace?.list === 'function' && !Array.isArray(wsValue?.items)) return { globalOnly: rawItems }
+    const owned = wsValue === undefined ? undefined : ownedByWorkspaces(wsValue.items ?? [], rawItems)
+    const enumeratedAt = Date.now()
+    const snapshots = new Map<string, { at: number; block: { asOfSeq?: number; values?: Record<string, unknown> } }>()
+    for (const item of items) {
+      if (typeof item.sessionId === 'string' && item.projections !== undefined) {
+        snapshots.set(item.sessionId, { at: enumeratedAt, block: item.projections })
       }
-      processState.sessionProjectionSnapshots = snapshots
-      setRosterTtlCache({
-        at: Date.now(),
-        proxy: apiProxy,
-        rawItems: toRosterItems(full.result.value.items as RosterItem[]),
-        // 枚举途中发生过归档 ⇒ 用归档应答那份（它比这次枚举新），否则用枚举读到的。
-        // 工作区列表这次没拿到时退回最近一次可信值，绝不退回空集。判据见 preferArchivedIds。
-        archivedIds: preferArchivedIds(wsSeenAt, new Set((wsValue?.archivedSessionIds ?? []).map(id => String(id)))),
-      })
-      setRosterOwnedCache(ownedByWorkspaces(
-        wsValue?.items ?? [],
-        toRosterItems(full.result.value.items as RosterItem[]),
-      ))
-      persistSessionRoster()
-      return {}
-    } catch {
-      return {}
-    } finally {
-      processState.sessionRosterInFlight = undefined
     }
-  })()
-  processState.sessionRosterInFlight = run
+    processState.sessionProjectionSnapshots = snapshots
+    setRosterTtlCache({
+      at: Date.now(),
+      proxy: apiProxy,
+      rawItems,
+      archivedIds: preferArchivedIds(wsValue === undefined ? undefined : startedAt, new Set((wsValue?.archivedSessionIds ?? []).map(String))),
+      ...(wsValue?.workspaceRevision === undefined ? {} : { workspaceRevision: wsValue.workspaceRevision }),
+    })
+    setRosterOwnedCache(owned)
+    persistSessionRoster()
+    return {}
+  }).catch(() => ({ failure: rosterUnavailable })).finally(() => {
+    if (processState.sessionRosterInFlight?.task === run) processState.sessionRosterInFlight = undefined
+  })
+  processState.sessionRosterInFlight = { proxy: apiProxy, task: run }
   return run
 }
 
+const rosterUnavailable = { ok: false, error: { code: 'roster-unavailable', message: '会话列表暂时无法读取，请稍后重试' } }
+
 /**
- * 列会话：稳定切面 + 游标分页 + 工作区归属过滤。
- *
- * 三条不变量：
- * - 子代理会话与已归档会话永不出现在手机端；
- * - 同一 contentKey 下排序结果缓存复用，翻页不重排；
- * - 工作区过滤为空时显式收尾，不能变成"永远有下一页的空页"。
+ * 快照同源且有可见记录时可先显示旧数据。冷启动的空快照要等第一次枚举，
+ * 避免尚未显示过的工作区被一次成功空页清空。排序只在同一快照及过滤条件内复用。
  */
 export async function sessionList(ctx: SessionListContext): Promise<unknown> {
   const { apiProxy, payload, rpcId, request } = ctx
   const cursor = (payload as { cursor?: string } | undefined)?.cursor
   const workspaceId = (payload as { workspaceId?: string } | undefined)?.workspaceId
   const now = Date.now()
-  // 重启后的第一次调用：先把落盘快照读回内存，首帧就不必等全量枚举。
   hydrateSessionRoster(apiProxy)
-  const ttl = rosterTtlCache()
-  const needRefresh = ttl !== undefined
-    && (ttl.proxy !== apiProxy || now - ttl.at >= SESSION_LIST_TTL_MS)
-    // 刷新节流：枚举要 6~30 秒，刷太勤会把宿主 CPU 占住、连带拖慢其他界面。
-    && now - rosterLastRefreshAt() >= SESSION_LIST_REFRESH_MIN_MS
-  // 用 RosterItem 而不是就地写窄类型：行上还有 running / blank / cwd / projections，
-  // running 要在下面现场核对。
-  let rawItems: RosterItem[]
-  let archivedIds: Set<string>
-  if (ttl !== undefined) {
-    rawItems = ttl.rawItems
-    archivedIds = ttl.archivedIds
-    if (needRefresh) refreshSessionRoster(apiProxy, request)
-  } else {
-    const { failure } = await refreshSessionRoster(apiProxy, request)
-    // 错误路径也要套 server-response 外壳，否则手机端会当成传输层故障。
-    if (failure !== undefined) return { type: 'server-response' as const, rpcId, result: failure }
-    const snapshot = rosterTtlCache()
-    if (snapshot === undefined) {
-      // 枚举异常且没有任何旧快照：给空页，别把传输层错误抛给手机端。
-      return { type: 'server-response', rpcId, result: { ok: true, value: { items: [], hasMore: false } } }
+  const cached = rosterTtlCache()
+  let snapshot = cached
+  let globalRows: RosterItem[] | undefined
+  const cold = snapshot === undefined || snapshot.proxy !== apiProxy
+  const stale = snapshot !== undefined && now - snapshot.at >= SESSION_LIST_TTL_MS
+  if (cold || (stale && (snapshot?.at === 0 || now - rosterLastRefreshAt() >= SESSION_LIST_REFRESH_MIN_MS))) {
+    const owned = rosterOwnedCache()
+    const scope = workspaceId === undefined ? undefined : owned?.get(workspaceId)
+    const ready = !cold && cached !== undefined && cached.rawItems.some(item =>
+      item.origin !== 'subagent' && item.blank !== true && !cached.archivedIds.has(item.sessionId)
+      && (workspaceId === undefined || owned === undefined || scope?.has(item.sessionId)))
+    const refresh = refreshSessionRoster(apiProxy, request)
+    if (!ready) {
+      const { failure, globalOnly } = await refresh
+      if (failure !== undefined) return { type: 'server-response', rpcId, result: failure }
+      if (globalOnly && workspaceId !== undefined) return { type: 'server-response', rpcId, result: rosterUnavailable }
+      globalRows = globalOnly
+      snapshot = rosterTtlCache()
     }
-    rawItems = snapshot.rawItems
-    archivedIds = snapshot.archivedIds
   }
-  // 归档集取**活值**（比快照新就用它）：治"桌面删的会话在手机上挂一分钟"。
-  const liveArchived = await readLiveArchivedIds(apiProxy, rosterTtlCache()?.at)
-  if (liveArchived !== undefined) archivedIds = liveArchived
-  const mainItems = visibleSessionRows(rawItems, archivedIds)
+  const liveArchived = await readLiveArchivedIds(apiProxy, snapshot?.at)
+  const current = globalRows
+    ? { proxy: apiProxy, rawItems: globalRows, archivedIds: liveArchived ?? preferArchivedIds(undefined, new Set()) }
+    : rosterTtlCache()
+  if (current?.proxy !== apiProxy) return { type: 'server-response', rpcId, result: rosterUnavailable }
+  const rawItems = current.rawItems
+  const archivedIds = current === snapshot && liveArchived !== undefined ? liveArchived : current.archivedIds
   const ownedCache = rosterOwnedCache()
   const ownedIds = workspaceId === undefined ? undefined : ownedCache?.get(workspaceId)
-  /*
-   * 2026-11-10「切换不了工作区 / 会话列表显示失效」的宿主侧一半：
-   *
-   * 原来只有两条路 —— 有归属表就按它过滤，没有就把**全量**发回去。于是归属表
-   * （`workspace.list` 的 `sessionIds`）里没有这个工作区时，手机收到的是"所有工作区
-   * 的会话"，每个工作区看起来都一样，等于没切；而它在表里是空集时又直接空页。
-   *
-   * 现在把三种情况分开：归属表整个没有（老宿主 / 枚举失败）→ 不过滤，保持兼容；
-   * 归属表存在但没有这个工作区 → 回空页（宁可空，也不能把别的会话塞过来 ——
-   * 客户端还会用 `workspace.sessionIds` 再滤一次，见 App.tsx 的 scopedToWorkspace）。
-   */
+  // 老宿主没有归属表时沿用全量。已知的归属表里查不到当前工作区时返回空页。
   const unknownWorkspace = workspaceId !== undefined && ownedCache !== undefined && ownedIds === undefined
-  if (unknownWorkspace || (workspaceId !== undefined && ownedIds !== undefined && ownedIds.size === 0)) {
-    return { type: 'server-response', rpcId, result: { ok: true, value: { items: [], hasMore: false } } }
-  }
-  const scopedItems = ownedIds === undefined
-    ? mainItems
-    : mainItems.filter(item => ownedIds.has(String(item.sessionId)))
-  // contentKey 必须并入 workspaceId，否则切换工作区会复用到另一条（错误的）序列。
-  //
-  // 2026-11-11：3395 个会话时这串 key 约 100 KB，旧实现**每一页**都重拼一遍，
-  // 翻十页就拼十遍。花名册刷新会换掉 `rawItems` 的数组引用，用它当版本号：
-  // 同一份花名册 + 同一工作区 → 直接复用上次的 key。
-  const keyCache = processState.sessionListKeyCache
-  let contentKey: string
-  if (
-    keyCache !== undefined
-    && keyCache.roster === rawItems
-    && keyCache.workspaceId === workspaceId
-    && keyCache.owned === ownedIds
-  ) {
-    contentKey = keyCache.key
+  const sorted = processState.sessionListSortedCache
+  let items: RosterItem[]
+  if (unknownWorkspace || ownedIds?.size === 0) {
+    items = []
+  } else if (sorted?.roster === rawItems && sorted.workspaceId === workspaceId
+    && sorted.owned === ownedIds && sorted.archived === archivedIds) {
+    items = sorted.items
   } else {
-    contentKey = `${workspaceId ?? ''}|${scopedItems.map(item => `${item.sessionId}:${item.updatedAt}`).join(',')}`
-    processState.sessionListKeyCache = { roster: rawItems, workspaceId, owned: ownedIds, key: contentKey }
-  }
-  let items = scopedItems
-  if (processState.sessionListSortedCache?.key !== contentKey) {
-    scopedItems.sort((a, b) => b.updatedAt - a.updatedAt
+    items = visibleSessionRows(rawItems, archivedIds)
+    if (ownedIds !== undefined) items = items.filter(item => ownedIds.has(String(item.sessionId)))
+    items.sort((a, b) => b.updatedAt - a.updatedAt
       || (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0))
-    processState.sessionListSortedCache = { key: contentKey, items: scopedItems }
-    items = scopedItems
-  } else {
-    items = processState.sessionListSortedCache.items
+    processState.sessionListSortedCache = { roster: rawItems, workspaceId, owned: ownedIds, archived: archivedIds, items }
   }
   const position = cursor === undefined ? undefined : parseSessionListCursor(cursor)
   const from = position === undefined ? 0 : items.findIndex(row => afterCursor(row, position))

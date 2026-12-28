@@ -5,11 +5,11 @@
  * 写操作全部在 `data/impl/workspace.ts` 里——失效动作也跟过来，`api.ts` 只 re-export
  * 保持对外 API 不变（`data/session.ts` 等门面还从它导入）。
  *
- * 语义没变：**清掉缓存即可**，在飞的请求不用打断（它回来会写一份新的，时间戳也是新的）。
+ * 旧请求可以返回给原调用者，但不能再被新请求复用或回填缓存。
  *
  * @module dsh-palm/mobile/data/invalidate-roster
  */
-import { setRosterCached } from './workspace-roster.ts'
+import { setRosterCached, setRosterInFlight } from './workspace-roster.ts'
 
 /**
  * 工作区花名册变了的唯一出口。
@@ -19,4 +19,5 @@ import { setRosterCached } from './workspace-roster.ts'
  */
 export function invalidateWorkspaceRoster(): void {
   setRosterCached(undefined)
+  setRosterInFlight(undefined)
 }

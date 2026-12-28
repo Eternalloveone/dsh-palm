@@ -21,6 +21,8 @@ export const MOBILE_ALLOWLIST: ReadonlySet<string> = new Set([
   'workspace.delete',
   // 会话删除（桌面的归档语义）：幂等、可逆、单 id——让手机上删掉的会话刷新后不回来。
   'workspace.archiveSession',
+  'workspace.pinSession',
+  'workspace.unpinSession',
   'agentPreset.list',
   'session.create',
   'session.list',
@@ -30,6 +32,7 @@ export const MOBILE_ALLOWLIST: ReadonlySet<string> = new Set([
   // 送达核实：问宿主"这笔 requestId 你受理过没有"（只读、只回布尔）。
   'session.deliveryCheck',
   'session.updateQueue',
+  'session.resumeQueue',
   'session.models',
   'session.selectModel',
   // 会话页的子代理徽标/树要读它（只读、按 parent 限定）。此前不在名单里，

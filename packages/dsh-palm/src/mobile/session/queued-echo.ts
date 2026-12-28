@@ -1,26 +1,13 @@
-/**
- * Queued messages the host has not delivered yet.
- *
- * A queued message is DURABLE on the host (it lives in the session event log as
- * an `agent/inbox/spliced` event, so a restart replays it back). What is not
- * durable is the window between "queued" and "delivered": the host claims the
- * item as the next turn, it leaves the queue, and the transcript frame that
- * proves delivery lands seconds later. A restart in that window interrupts the
- * turn, which is the case that really loses a message.
- *
- * So the phone keeps its own copy of what it queued and restores it ONLY when
- * the evidence is unambiguous: gone from the queue for a while, never in the
- * transcript, and no turn running right now. Anything less hands a delivered
- * message back to the composer and invites a duplicate send — the phone would
- * say "did not go through" about a message that already went through.
- *
- * @module dsh-palm/mobile/queued-echo
- */
+/** A local recovery copy. The host queue can disappear before its message
+ * reaches the transcript, so missing evidence alone must not start a retry. */
 
 /** One message the phone queued on the host. */
 export interface QueuedEcho {
   /** Session the message was queued into. */
   sessionId: string
+  requestId?: string
+  itemId?: string
+  afterSeq?: number
   /** The text that was queued. */
   text: string
   /** When it was queued (epoch ms). */
@@ -56,6 +43,9 @@ export function readQueuedEchoes(): QueuedEcho[] {
       if (typeof entry !== 'object' || entry === null) return false
       const value = entry as Record<string, unknown>
       if (typeof value.sessionId !== 'string' || typeof value.text !== 'string' || typeof value.at !== 'number') return false
+      if (value.requestId !== undefined && typeof value.requestId !== 'string') return false
+      if (value.itemId !== undefined && typeof value.itemId !== 'string') return false
+      if (value.afterSeq !== undefined && !Number.isFinite(value.afterSeq)) return false
       return value.seenAt === undefined || typeof value.seenAt === 'number'
     })
   } catch {
@@ -67,36 +57,64 @@ function writeQueuedEchoes(echoes: QueuedEcho[]): void {
   try { localStorage.setItem(ECHO_KEY, JSON.stringify(echoes.slice(-MAX_ECHOES))) } catch { /* private mode */ }
 }
 
-/** Remember one queued message (same session + text replaces the earlier copy). */
+type Item = { id?: string; requestId?: string }
+function matches(entry: QueuedEcho, text: string, item: Item): boolean {
+  if (entry.requestId && item.requestId) return entry.requestId === item.requestId
+  if (entry.itemId && item.id) return entry.itemId === item.id
+  // Text is a key only for an explicit operation on an unlabelled legacy copy.
+  return !entry.requestId && !entry.itemId && !item.requestId && !item.id
+    && normalizeEchoText(entry.text) === normalizeEchoText(text)
+}
+
+/** Legacy entries have text only. A fresh identified submission cannot replace them. */
 export function rememberQueuedEcho(echo: QueuedEcho): void {
-  const key = normalizeEchoText(echo.text)
   const echoes = readQueuedEchoes()
-  const existing = echoes.find(entry => entry.sessionId === echo.sessionId && normalizeEchoText(entry.text) === key)
-  const rest = echoes.filter(entry => !(entry.sessionId === echo.sessionId && normalizeEchoText(entry.text) === key))
-  rest.push({
-    sessionId: echo.sessionId,
-    text: echo.text,
-    // 重新排队时保留最早的排队时间，但只在没给新值时才沿用旧的见队时间。
-    at: existing?.at ?? echo.at,
-    seenAt: echo.seenAt ?? existing?.seenAt,
-  })
+  const previous = echoes.find(entry => entry.sessionId === echo.sessionId
+    && !!(entry.requestId || entry.itemId) === !!(echo.requestId || echo.itemId)
+    && matches(entry, echo.text, { id: echo.itemId, requestId: echo.requestId }))
+  const rest = echoes.filter(entry => entry !== previous)
+  rest.push({ ...previous, ...echo, at: previous?.at ?? echo.at })
   writeQueuedEchoes(rest)
 }
 
-/** Bump the last-seen-in-queue time for one copy (it is still pending). */
-export function markQueuedEchoSeen(sessionId: string, text: string, at: number): void {
-  const key = normalizeEchoText(text)
+export function markQueuedEchoSeen(sessionId: string, text: string, at: number, item: Item = {}): void {
   const echoes = readQueuedEchoes()
-  const echo = echoes.find(entry => entry.sessionId === sessionId && normalizeEchoText(entry.text) === key)
+  const echo = echoes.find(entry => entry.sessionId === sessionId && matches(entry, text, item))
   if (echo === undefined) return
   echo.seenAt = at
+  if (item.id) echo.itemId = item.id
   writeQueuedEchoes(echoes)
 }
 
-/** Drop the copies for one session whose text matches. */
-export function forgetQueuedEcho(sessionId: string, text: string): void {
-  const key = normalizeEchoText(text)
-  writeQueuedEchoes(readQueuedEchoes().filter(entry => !(entry.sessionId === sessionId && normalizeEchoText(entry.text) === key)))
+export function forgetQueuedEcho(sessionId: string, text?: string, item: Item = {}): void {
+  writeQueuedEchoes(readQueuedEchoes().filter(entry => entry.sessionId !== sessionId
+    || (text !== undefined && !matches(entry, text, item))))
+}
+
+export function reconcileQueuedEchoes(
+  sessionId: string,
+  rows: readonly (Item & { kind: string; text: string; seq: number; sourceKind?: string })[],
+  queue: readonly (Item & { text: string })[],
+  now: number,
+): QueuedEcho[] {
+  const missing: QueuedEcho[] = []
+  for (const echo of readQueuedEchoes()) {
+    if (echo.sessionId !== sessionId) continue
+    if (!echo.requestId && !echo.itemId) {
+      // Same text in a live queue delays an offer. It cannot identify or retire this copy.
+      if (queue.some(item => normalizeEchoText(item.text) === normalizeEchoText(echo.text))) {
+        markQueuedEchoSeen(sessionId, echo.text, now)
+      } else missing.push(echo)
+      continue
+    }
+    const pending = queue.find(item => matches(echo, item.text, item))
+    if (pending) { markQueuedEchoSeen(sessionId, pending.text, now, pending); continue }
+    const delivered = rows.some(row => row.kind === 'user' && (!row.sourceKind || row.sourceKind === 'user')
+      && (echo.afterSeq === undefined || row.seq > echo.afterSeq) && matches(echo, row.text, row))
+    if (delivered) forgetQueuedEcho(sessionId, echo.text, { id: echo.itemId, requestId: echo.requestId })
+    else missing.push(echo)
+  }
+  return missing
 }
 
 /** Options for {@link lostQueuedEchoes}. */

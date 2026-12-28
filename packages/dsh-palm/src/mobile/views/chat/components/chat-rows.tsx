@@ -1,13 +1,9 @@
-/**
- * 行渲染（S8b 从 `ChatView` 搬出）：把「消息列表 → MessageRow 列表」这一层从视图里
- * 摘出来，连带**行级判定链**（交付卡"已收工证据"、粘性过程条、只给 pending 行播入场
- * 动画）。
- *
- * **纯搬运**：判定顺序与真机结论注释逐字保留。视图只装配一个 props 对象。
- */
-import { memo, useEffect, useState } from 'react'
-import { dedupeById, hasVisibleChatRows, type RenderMessage } from '../../../render/messages.ts'
+import type { HistoryGap } from '../hooks/use-chat-history.ts'
+import { JUMP_PAGE_ROWS } from '../lib/chat-constants.ts'
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { canPaintMessage, dedupeById, type RenderMessage } from '../../../render/messages.ts'
 import { timeVisibility } from '../../../render/ui-text.ts'
+import { uniqueChangedFrom, recordRowChange } from '../../../render/row-change.ts'
 import { MessageRow, type TurnDeliveryFacts } from '../../../render/message-row.tsx'
 import { cardVisible, type CardPhase, type DeliveryRecord } from '../../../session/deliveries.ts'
 import { DeliveryCard, type DeliveryState } from '../../../ui/delivery-card.tsx'
@@ -82,16 +78,18 @@ export interface ChatRowsView {
   rowOfInterrupted: (message: RenderMessage) => RenderMessage
   /** 行的稳定 key（turn.step 组合键，退化为 id）。 */
   rowKeyOf: (message: RenderMessage) => string
-  /** content-visibility 的高度估算。 */
+  /** 未测量行的高度估算。 */
   estimateHeight: (message: RenderMessage) => number
   /** 聚焦定位的命中行与查询串。 */
   focusMsgId: string | undefined
+  focusTick?: number
   chatHitQuery: string
   effectiveFocusQuery: string | undefined
   regenerateFor: (message: RenderMessage) => (() => void) | undefined
   stickyProcRow: RenderMessage | undefined
   hasOlder: boolean
   loading: boolean
+  cachedOnly?: boolean
   /** 正在翻更早的页（只驱动"加载更早"那颗按钮，不参与骨架判断）。 */
   olderLoading?: boolean
   /**
@@ -117,6 +115,7 @@ export interface ChatRowsView {
    * 行被合并/重排/整份替换时那份折叠结果跟着变，卡就一闪一闪、有时候干脆消失。
    */
   delivery?: DeliveryRecord
+  deliveryFailed?: boolean
   /**
    * 刚发出去、宿主还没回执的那条用户消息（幽灵行）。
    *
@@ -133,29 +132,40 @@ export interface ChatRowsView {
    */
   awaitingOutput?: boolean
 
-  loadOlder: () => void | Promise<void>
+  gaps?: readonly HistoryGap[]
+  loadOlder: (silent?: boolean, beforeSeq?: number, chain?: boolean, maxRows?: number) => void | Promise<void>
   onOpenFile: (path: string) => void
 }
 
-/**
- * 消息列表的渲染边界。
- *
- * `memo` 是这里唯一的目的：**任何与消息无关的状态变化都不许把整列表重算一遍**。
- * 点一次上下文弹层、发一条消息（`sending` 翻面）、开关抽屉、1 Hz 秒表心跳 ——
- * 以前这些全会让 ChatRows 重新执行，逐行重建 props，于是 `MessageRow` 的 memo
- * 对每一行都失效（真机 10× CPU 降频实测：一次轻点 400~600 ms 脚本时间）。
- *
- * 它能挡住的前提（改动前必须知道）：
- * 1. 传进来的 props 引用要稳（ChatView 侧一律 `useCallback` / 分桶的 `hostNow*`）；
- * 2. 行级回调不许在 `.map` 里现造闭包（现造 = 每行一个新引用 = 每行必重渲染）。
- * 第 2 条由 `chat-rows-memo.test.tsx` 守着：谁把 `onOpenFile` 改回内联箭头，
- * 那条用例会当场红。
- */
+interface PaintPage {
+  input: readonly RenderMessage[]
+  rows: RenderMessage[]
+  tools: boolean
+  system: boolean
+  unique: boolean
+}
+
+/** Only a certified change to a unique, settled list may reuse the prior visible prefix. */
+function paintPage(view: ChatRowsView, last?: PaintPage): PaintPage {
+  const { messages: input, showToolCalls: tools, showSystemMessages: system } = view
+  const visible = (row: RenderMessage) => canPaintMessage(row, tools, system)
+  const from = last?.unique && tools === last.tools && system === last.system ? uniqueChangedFrom(last.input, input) : undefined
+  if (last && from !== undefined && from > 0) {
+    let keep = last.rows.length
+    for (let i = from; i < last.input.length; i++) if (visible(last.input[i]!)) keep--
+    const rows = last.rows.slice(0, keep)
+    for (let i = from; i < input.length; i++) if (visible(input[i]!)) rows.push(input[i]!)
+    return { input, tools, system, rows: recordRowChange(last.rows, rows, keep, 'paint'), unique: true }
+  }
+  const unique = dedupeRows(input)
+  return { input, tools, system, rows: unique.filter(visible), unique: unique.length === input.length }
+}
+
 export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactElement {
-  const rows = dedupeRows(view.messages)
-  // 时间旗标按**去重后的 row 下标**算（ChatView 的 messages 里可能有 dedupeRows 会收掉的
-  // 重复行；按 messages 下标算再拿来索引 rows 会错位 —— 今天 timeVisibility 恒 true 看不出来）。
-  const timeFlags = timeVisibility(rows.map(row => row.time))
+  const paint = useRef<PaintPage>()
+  const page = useMemo(() => paintPage(view, paint.current), [view.messages, view.showToolCalls, view.showSystemMessages])
+  useLayoutEffect(() => { paint.current = page }, [page])
+  const rows = page.rows
   /** 滚动容器：虚拟窗口要按 scrollTop 反推视口落在第几行。 */
   const [scroller, setScroller] = useState<HTMLElement | null>(null)
   useEffect(() => { setScroller(view.scrollRef?.current ?? null) }, [view.scrollRef])
@@ -165,7 +175,9 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
     : rows.findIndex(row => row.id === view.focusMsgId)
   const win = useRowWindow({
     total: rows.length,
+    rows, keySource: view.rowKeyOf, estimateSource: view.estimateHeight,
     focusIndex,
+    focusTick: view.focusTick ?? 0,
     sessionKey: view.sessionId,
     estimate: (index) => {
       const row = rows[index]
@@ -179,6 +191,9 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
     scroller, onRowsResized: view.onRowsResized,
     ...(view.onGeometryShift === undefined ? {} : { onGeometryShift: view.onGeometryShift }),
   })
+  // Include each neighbor so local time separators have the same context as a full list.
+  const contextStart = Math.max(0, win.start - 1)
+  const timeFlags = timeVisibility(rows.slice(contextStart, win.end + 1).map(row => row.time))
   /** 占位高度用 ref 写样式：JSX 内联 style 会撞质量预算（inlineStyles ≤ 8）。 */
   const bindSpacer = (height: number) => (node: HTMLDivElement | null): void => {
     if (node !== null) node.style.blockSize = `${height}px`
@@ -196,7 +211,18 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
    * 相位 + 账本最新一条 + 屏上行数。跑着不画、没结论不画、空屏不画，
    * 三条规则全在函数里，这里不再各自为政地叠门。
    */
-  const deliveryVisible = cardVisible({ phase: phaseOf(view), delivery, rowCount: hasVisibleChatRows(rows) ? 1 : 0 })
+  const deliveryVisible = cardVisible({ phase: phaseOf(view), delivery, rowCount: rows.length })
+  // 交付卡是列表外的固定槽位，可能比最后一条消息晚几秒出现。只通知原滚动所有者。
+  const cardRef = useRef<HTMLDivElement>(null)
+  const resized = view.onRowsResized
+  useLayoutEffect(() => {
+    if (!deliveryVisible || !cardRef.current || !resized) return
+    resized()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(resized)
+    observer.observe(cardRef.current, { box: 'border-box' })
+    return () => observer.disconnect()
+  }, [deliveryVisible, view.sessionId, resized])
   /**
    * 账本 → 卡面：`presented` 里带 `description` 的才是 `present` 声明过的交付物；
    * 其余按「改动」行显示（已有 diff 统计的以账本 `changes` 为准，带 +A −D）。
@@ -217,14 +243,9 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
    * （历史卡是补读回来的）按正常收工。
    */
   const cardState: DeliveryState = delivery !== undefined
-    && view.messages.some(message => message.kind === 'turn' && message.turn === delivery.turn && message.failed === true)
+    && (view.deliveryFailed ?? view.messages.some(message => message.kind === 'turn' && message.turn === delivery.turn && message.failed === true))
     ? 'failure'
     : 'success'
-  /*
-   * 渲染耗时记账（2026-11-15）：真机 31 秒里主线程被占 23 秒（74%），而 RPC 解析、
-   * 缓存写、帧分发三处埋点全是空的 —— 那这段时间最可能就在反复渲染。只有先量到这个，
-   * 才能回答"是不是渲染"，而不是继续换方向试。
-   */
   const renderStartedAt = performance.now()
   const out = (
     <>
@@ -236,37 +257,24 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
         </Button>
       )}
       {/* 上方占位：被窗口挡在外面的行，只留高度（虚拟窗口见 use-row-window）。 */}
-      {win.topSpacer > 0 ? <div ref={bindSpacer(win.topSpacer)} className="chat-window-spacer" aria-hidden="true" /> : null}
-      {rows.map((message, index) => {
-        // 窗口之外的行不进 DOM：97 行时 20× 降频下 max 3333ms，18 行时 206ms。
-        if (index < win.start || index >= win.end) return null
-        // 收尾行（kind === 'turn'）在这里**一行都不画**：交付卡由列表末尾的固定槽位渲染
-        // （见下面的 `deliveryVisible`）。卡挂在行上时，行一被合并/重排/整份替换，
-        // 卡就跟着重挂或消失 —— 真机反复出现过「一闪一闪」「点进来又没了」。
-        //
-        // `as string` 是故意的：阻止 TS 把 kind 收窄成"不是 turn"，后面还要按 kind
-        // 分支取时间/动画等字段（收窄后那些比较会被判成 never）。
-        if ((message.kind as string) === 'turn') return null
-        // 只在「正在流式落地」的行上播入场动画：历史行不播。
-        //
-        // 原来动画无条件挂在每一行上，而打开会话是"先粗后细"两轮提交（第一轮的行还
-        // 没有 turn/step → key 退化成 id，折完之后 key 变成 turn.step 组合键），
-        // React 把整屏行卸了重挂（实测 113/114 行 remount）→ 动画整屏重播一遍，
-        // 肉眼就是「一打开会话正文闪一下」（2026-10-30 真机）。
+      {win.topSpacer > 0 ? <div data-window-edge="before" ref={bindSpacer(win.topSpacer)} className="chat-window-spacer" aria-hidden="true" /> : null}
+      {rows.slice(win.start, win.end).map((message, relative) => {
+        const index = win.start + relative
         const animateIn = message.pending === true
-        // 这里原本还有一条 content-visibility 分支（尾部 1 万行保持真实布局）。
-        // 2026-11-17 删除：门槛是 `length - 10000`，单会话不足一万行时它**一行都不生效**，
-        // 却让"总高到底是谁算的"多出第三个来源。窗口化 + 行高账本已经在管这件事。
-        //
         // 卡只在末尾那一个槽位画（`deliveryVisible`），行这里不再有第二套判定。
         const interrupted = view.rowOfInterrupted(message)
         /** 行身份只算一次：高度账本仍按 rowKey 记，React key 再加会话范围隔离行内 UI 状态。 */
         const rowKey = view.rowKeyOf(message)
         /** 只算一次：它同时决定秒表粒度（用哪个时间桶）和要不要带心跳。 */
         const rowRunning = view.isRowRunning(interrupted)
+        const gap = view.gaps?.find(({ before }) => index > 0 && rows[index - 1]!.seq < before && message.seq >= before)
         return (
+          <Fragment key={`${view.sessionId}:${rowKey}`}>
+          {gap && (
+            <Button type="button" className="chat-load-older" disabled={view.olderLoading || view.cachedOnly}
+              onClick={() => { void view.loadOlder(false, gap.before, false, JUMP_PAGE_ROWS) }}>加载中间消息</Button>
+          )}
           <MessageRow
-            key={`${view.sessionId}:${rowKey}`}
             rowKey={rowKey}
             enter={animateIn}
             message={interrupted}
@@ -279,8 +287,9 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
             liveTurn={view.liveTurn}
             settled={view.settledOf(message)}
             hydrated={hydrated}
+            cachedOnly={view.cachedOnly}
             rowRunning={rowRunning}
-            showTime={timeFlags[index] === true}
+            showTime={timeFlags[index - contextStart] === true}
             focused={message.id === view.focusMsgId}
             // 会话内搜索期间**所有行**都渲染高亮：计数直接数屏幕上的 <mark>，
             // 不再"一行一处地推算"。只给焦点行高亮时，别的命中在屏幕上根本不存在，
@@ -297,10 +306,11 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
             onRegenerate={view.regenerateFor(message)}
             {...(view.goal === undefined || view.goal === '' ? {} : { turnGoal: view.goal })}
           />
+          </Fragment>
         )
       })}
       {/* 下方占位：往上翻时窗口后面那些行只留高度。 */}
-      {win.bottomSpacer > 0 ? <div ref={bindSpacer(win.bottomSpacer)} className="chat-window-spacer" aria-hidden="true" /> : null}
+      {win.bottomSpacer > 0 ? <div data-window-edge="after" ref={bindSpacer(win.bottomSpacer)} className="chat-window-spacer" aria-hidden="true" /> : null}
       {view.stickyProcRow !== undefined && (
         <MessageRow
           key={`${view.sessionId}:${view.stickyProcRow.id}`}
@@ -315,6 +325,7 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
           liveTurn={view.liveTurn}
           settled={false}
           hydrated={hydrated}
+          cachedOnly={view.cachedOnly}
           rowRunning={true}
           showTime={false}
           focused={false}
@@ -335,15 +346,11 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
         </div>
       )}
       {/*
-       * 交付卡：列表**末尾的固定槽位**。一页只此一张，数据来自账本（`view.delivery`），
-       * 不是某一行。
-       *
-       * 为什么不挂在收尾行里：行会被合并/重排/整份替换（缓存页 → 网络页 → 补页），
-       * 卡于是跟着重挂或消失 —— 真机反复出现的「卡一闪一闪」「点进会话卡又没了」。
-       * 槽位只认 turn 号，行怎么抖都不动它。
+       * 账本按轮次保存交付卡，避免页面合并或回放时重复挂载。
        */}
       {deliveryVisible && delivery !== undefined && (
         <div
+          ref={cardRef}
           className="chat-turn-tail-row"
           data-turn={delivery.turn}
           data-message-id={`turn-tail:${delivery.turn}`}
@@ -386,7 +393,7 @@ export const ChatRows = memo(function ChatRows(view: ChatRowsView): React.ReactE
        * 空态判据保持单一来源。
        */}
       {/* 幽灵行 / 等待态在时也不许画空态：用户刚发过话，屏幕上却有"还没有消息"。 */}
-      {!hasVisibleChatRows(rows) && view.outgoing === undefined && view.awaitingOutput !== true
+      {rows.length === 0 && view.outgoing === undefined && view.awaitingOutput !== true
         && (view.entryAnswered === false || (view.entryAnswered === undefined && view.loading)
           ? <TurnHeadSkeleton />
           : <p className="chat-typing">还没有消息，发一句话开始吧</p>)}

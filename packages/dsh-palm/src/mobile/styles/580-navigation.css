@@ -1,0 +1,195 @@
+/* ── 抽屉：工作区和入口固定，只有会话列表滚动。 */
+.palm-drawer-avatar-btn {
+  display: grid;
+  place-items: center;
+  flex: none;
+  min-block-size: var(--palm-hit);
+  min-inline-size: var(--palm-hit);
+  padding: 0;
+  border: none;
+  background: transparent;
+  border-radius: var(--palm-r-m);
+}
+.palm-drawer-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--palm-hit);
+  gap: var(--palm-s2);
+}
+.palm-drawer-actions .palm-drawer-search { justify-content: center; color: var(--palm-accent); }
+.palm-drawer-search > span:not(.skin-icon) { display: none; }
+.palm-drawer-bucket { padding-inline: var(--palm-s2); font-weight: var(--palm-w-bold); }
+.palm-drawer-row { padding-block: var(--palm-s2); min-block-size: calc(var(--palm-hit) + var(--palm-s2)); }
+.palm-drawer-row-current {
+  background: var(--palm-tint-accent);
+  box-shadow: none;
+}
+.palm-drawer-row-current .palm-drawer-title { color: var(--palm-accent); font-weight: var(--palm-w-bold); }
+.palm-drawer-row > [data-part='attention'] {
+  color: var(--palm-warn);
+  background: var(--palm-tint-warn);
+  padding: var(--palm-s1) var(--palm-s2);
+  border-radius: var(--palm-r-s);
+}
+.palm-drawer-tools { background: transparent; }
+.palm-drawer-tool {
+  border: 0;
+  gap: var(--palm-s3);
+  color: var(--palm-fg);
+  font-weight: var(--palm-w-bold);
+}
+.palm-drawer-tool > .skin-icon:first-child {
+  background: var(--palm-tint-accent);
+  color: var(--palm-accent);
+  border-radius: var(--palm-r-s);
+  box-shadow: 0 0 0 var(--palm-s1) var(--palm-tint-accent);
+}
+
+/* 任务状态由分组提供，筛选不改变轮询与待处理优先级。 */
+.tasks-filters {
+  display: flex;
+  align-items: center;
+  gap: var(--palm-s1);
+  padding-inline: var(--palm-s2);
+  overflow-x: auto;
+  flex: none;
+}
+.tasks-filters button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--palm-s1);
+  flex: 1 0 auto;
+  min-inline-size: var(--palm-hit);
+  min-block-size: var(--palm-hit);
+  padding-inline: var(--palm-s2);
+  border-radius: var(--palm-r-full);
+  border: var(--palm-hair) solid var(--palm-line);
+  background: var(--palm-sur-1);
+  color: var(--palm-fg-2);
+  font: inherit;
+  font-size: var(--palm-t-s);
+  white-space: nowrap;
+}
+.tasks-filters button[aria-pressed='true'] {
+  background: var(--palm-accent);
+  color: var(--palm-on-accent);
+  font-weight: var(--palm-w-bold);
+}
+.tasks-group-head { font-weight: var(--palm-w-bold); color: var(--palm-fg-2); }
+.tasks-list, .search-page .palm-spec-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--palm-s3);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.tasks-list { padding-inline: var(--palm-s3); }
+.tasks-list .tasks-row, .search-page .palm-spec-group .palm-spec-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--palm-s2);
+  padding: var(--palm-s4);
+  border: var(--palm-hair) solid var(--palm-line);
+  border-radius: var(--palm-r-l);
+  background: var(--palm-sur-1);
+}
+.tasks-list .tasks-row:active, .search-page .palm-spec-group .palm-spec-row:active {
+  background: var(--palm-sur-2);
+}
+.tasks-list .tasks-row { grid-template-areas: 'state project' 'name name' 'arrow arrow'; }
+.tasks-title {
+  grid-area: name;
+  font-weight: var(--palm-w-bold);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.tasks-where { grid-area: project; max-inline-size: 35vw; text-align: end; }
+.tasks-meta {
+  grid-area: state;
+  justify-self: start;
+  max-inline-size: 100%;
+  border-radius: var(--palm-r-s);
+  padding: var(--palm-s1) var(--palm-s2);
+  color: var(--palm-accent);
+  background: var(--palm-tint-accent);
+  overflow-wrap: anywhere;
+}
+.tasks-group[data-state='waiting'] .tasks-meta { color: var(--palm-warn); background: var(--palm-tint-warn); }
+.tasks-group[data-state='finished'] .tasks-meta { color: var(--palm-fg-2); background: var(--palm-sur-2); }
+.tasks-chev, .search-open { grid-area: arrow; justify-self: end; color: var(--palm-accent); font-size: var(--palm-t-s); }
+
+/* 搜索命中卡片：片段占满一行，时间与动作放在下方。 */
+.search-page .palm-spec-row-main, .search-page .palm-spec-row-value { grid-column: 1 / -1; }
+.search-page .palm-spec-row-main { gap: var(--palm-s2); }
+.search-page .palm-spec-row-title { font-weight: var(--palm-w-bold); }
+.search-page mark { color: var(--palm-accent); background: var(--palm-search-mark); font-weight: var(--palm-w-bold); }
+.search-page .palm-spec-row-sub { font-size: var(--palm-t-m); color: var(--palm-fg); line-height: var(--palm-lh-body); }
+.search-page .palm-spec-row-value { max-width: none; justify-content: space-between; flex-wrap: wrap; }
+.search-page .palm-spec-group-head { font-weight: var(--palm-w-bold); color: var(--palm-fg); }
+.settings-home .palm-spec-search, .search-page .palm-spec-search {
+  background: var(--palm-sur-1);
+  min-block-size: var(--palm-hit);
+  border-radius: var(--palm-r-m);
+  box-shadow: inset 0 0 0 var(--palm-hair) var(--palm-line);
+}
+.settings-home .palm-spec-group, .notify-center .settings-card {
+  border: var(--palm-hair) solid var(--palm-line);
+  border-radius: var(--palm-r-l);
+  box-shadow: none;
+}
+.settings-home .palm-spec-row { min-height: calc(var(--palm-hit) + var(--palm-s3)); }
+.settings-home .palm-spec-row-ico { color: var(--palm-accent); background: var(--palm-tint-accent); }
+.settings-home .palm-spec-row-text { font-weight: var(--palm-w-bold); }
+.notify-center [role='alert'] {
+  background: var(--palm-danger-band);
+  border-radius: var(--palm-r-m);
+  color: var(--palm-danger);
+  padding: var(--palm-s3);
+  gap: var(--palm-s2);
+}
+.notify-center [role='alert'] > button { margin-inline-start: auto; flex: none; min-block-size: var(--palm-hit); }
+.notify-center .settings-inboxRow { padding-block: var(--palm-s3); }
+.skin-store-hint { display: flex; gap: var(--palm-s1); flex-direction: column; }
+.skin-store-hint strong { color: var(--palm-accent); font-size: var(--palm-t-m); }
+.skin-store-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.skin-store-grid .skin-card { border-radius: var(--palm-r-l); }
+.skin-store-grid .skin-card-on { background: var(--palm-tint-accent); }
+.skin-card-source { overflow-wrap: anywhere; }
+
+/* 预览模式只改变换行，复制始终使用宿主原文。 */
+.diff-summary, .fp-actions {
+  display: flex;
+  gap: var(--palm-s2);
+  flex-wrap: wrap;
+  align-items: center;
+}
+.diff-summary {
+  justify-content: space-between;
+  padding: var(--palm-s1) var(--palm-s3);
+  color: var(--palm-fg-2);
+  background: var(--palm-sur-2);
+  font-size: var(--palm-t-s);
+  border-bottom: var(--palm-hair) solid var(--palm-line);
+}
+.file-wrap {
+  min-block-size: var(--palm-hit);
+  padding: var(--palm-s2);
+  background: transparent;
+  color: var(--palm-fg-2);
+  border-radius: var(--palm-r-m);
+  border: var(--palm-hair) solid var(--palm-line);
+  font-size: var(--palm-t-s);
+  white-space: nowrap;
+}
+.file-wrap[aria-pressed='true'] { background: var(--palm-tint-accent); color: var(--palm-accent); }
+.fp-actions .fp-path { flex: 1 0 100%; order: -1; }
+.fp-document { min-block-size: 0; min-inline-size: 0; }
+.fp-document[data-overflow='wrap'] :is(.fp-plain, .fp-body pre.shiki, .fp-body pre.shiki code) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.fp-document[data-overflow='scroll'] :is(.fp-plain, .fp-body pre.shiki) { white-space: pre; overflow-x: auto; }
+.diff-page-block[data-overflow='scroll'] .diff-page-lines { overflow-x: auto; }
+.diff-page-block[data-overflow='scroll'] .diff-page-row { width: max-content; min-width: 100%; }
+.diff-page-block[data-overflow='scroll'] .diff-page-text { white-space: pre; }

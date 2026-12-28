@@ -1,17 +1,13 @@
 /**
  * 子代理详情的数据层：把一个子会话的渲染行折成「过程 + 输出」。
  *
- * 背景（2026-11-11）：子代理在 DSH 里**本身就是一个会话**——
- * `SubagentListEntry.id` 的类型就是 `SessionId`（api-proxy-types.ts）。所以
- * 「点进去看内容」不需要另造一套执行树，直接打开那个子会话读它的尾部一页即可：
- * 读消息的通道（`loadChatPage`）、折叠、渲染全都是现成的。
- *
- * 这一层只做「把行压成手机屏能看的几步」，不碰 React、不 import render/ui
- * （用结构化的最小输入，保持成环检查干净）。
+ * 有父地址的目录行必须走 SDK 的子会话读取，拒绝后不降级到普通日志。
+ * 旧目录没有父地址时沿用普通会话读取。
  *
  * @module dsh-palm/mobile/session/subagent-detail
  */
-import { loadChatPage } from '../data/chat-page.ts'
+import { loadChatPage, loadSubagentPage } from '../data/chat-page.ts'
+import type { SubagentFlatNode } from './subagent-tree.ts'
 
 /** 一步：它调了一个工具，或者写了一段话。 */
 export interface SubagentStep {
@@ -136,11 +132,13 @@ export const SUBAGENT_TAIL_ROWS = 60
 /**
  * 打开一个子会话并摘要。
  *
- * @param sessionId - 子代理的会话 id（`SubagentFlatNode.id`）
+ * @param node - 子代理的会话 id 和目录给出的父地址
  * @param signal - 取消信号（离开页面即中止）
  * @returns 详情页数据
  */
-export async function loadSubagentDetail(sessionId: string, signal?: AbortSignal): Promise<SubagentDigest> {
-  const page = await loadChatPage(sessionId, undefined, signal, undefined, undefined, SUBAGENT_TAIL_ROWS)
+export async function loadSubagentDetail(node: Pick<SubagentFlatNode, 'id' | 'child'>, signal?: AbortSignal): Promise<SubagentDigest> {
+  const page = node.child
+    ? await loadSubagentPage(node.id, node.child, SUBAGENT_TAIL_ROWS, signal)
+    : await loadChatPage(node.id, undefined, signal, undefined, undefined, SUBAGENT_TAIL_ROWS)
   return digestRows(page.rows)
 }

@@ -12,9 +12,9 @@
  *
  * @module dsh-palm/mobile/views/chat/use-chat-subagents
  */
-import { useCallback, useEffect, type MutableRefObject } from 'react'
+import { useCallback, useEffect, useRef, type MutableRefObject } from 'react'
 
-import { SUBAGENT_POLL_MS, fetchSubagentsFlat, type SubagentFlatNode } from '../../../session/subagent-tree.ts'
+import { SUBAGENT_POLL_MS, fetchSubagents, type SubagentFlatNode } from '../../../session/subagent-tree.ts'
 
 /** 依赖。 */
 export interface ChatSubagentsDeps {
@@ -31,16 +31,18 @@ export interface ChatSubagentsDeps {
 export function useChatSubagents(deps: ChatSubagentsDeps): { refreshSubagents: () => void } {
   const { sessionId, running, foreground, setSubagents, startTransition, refreshSubagentsRef } = deps
 
+  const version = useRef(0)
   const refreshSubagents = useCallback(() => {
-    void fetchSubagentsFlat(sessionId).then(
-      (nodes) => { startTransition(() => { setSubagents(nodes) }) },
-      () => { /* 瞬时失败；下一次触发会重试 */ },
-    )
+    const ticket = ++version.current
+    void fetchSubagents(sessionId).then(nodes => {
+      if (nodes !== undefined && version.current === ticket) startTransition(() => { setSubagents(nodes) })
+    })
   }, [sessionId, setSubagents, startTransition])
   refreshSubagentsRef.current = refreshSubagents
 
   useEffect(() => {
     refreshSubagents()
+    return () => { version.current++ }
   }, [refreshSubagents])
 
   // 回合开着又在前台才轮询：宿主不转发子代理事件，新起的只能靠轮询看见。

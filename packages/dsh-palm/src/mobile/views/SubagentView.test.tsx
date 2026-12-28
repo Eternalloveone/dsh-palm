@@ -5,7 +5,7 @@
  * 这一页回答的问题只有一个：「它到底在干什么、结论是什么」。所以断言也围绕这个：
  * 折叠态也得露出最近一步、展开才给全部步骤、结论为空时按钮不能假装能复制。
  */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SubagentDigest } from '../session/subagent-detail.ts'
 import { SubagentView } from './SubagentView.tsx'
@@ -48,6 +48,21 @@ beforeEach(() => {
 afterEach(() => { cleanup() })
 
 describe('子代理详情页', () => {
+  it('切换目标时立即撤掉旧结果，慢查询期间轮询不重复读取', async () => {
+    const pending = Promise.withResolvers<SubagentDigest>()
+    const view = render(<SubagentView node={node} onBack={() => {}} />)
+    await waitFor(() => expect(screen.getByText(/结论：都靠计数/)).toBeTruthy())
+    loadSubagentDetail.mockReturnValue(pending.promise)
+    vi.useFakeTimers()
+    try {
+      view.rerender(<SubagentView node={{ ...node, id: 'next', label: '新任务' }} onBack={() => {}} />)
+      expect(screen.queryByText(/结论：都靠计数/)).toBeNull()
+      await act(async () => { vi.advanceTimersByTime(16_100) })
+      expect(loadSubagentDetail).toHaveBeenCalledTimes(2)
+      await act(async () => { pending.resolve(digest({ output: '新结果' })) })
+      expect(screen.getByText(/新结果/)).toBeTruthy()
+    } finally { vi.useRealTimers() }
+  })
   it('标题、运行状态、工具数都从这一行带过来', async () => {
     render(<SubagentView node={node} onBack={() => {}} />)
     expect(screen.getByText('调研搜索定位的业界方案')).toBeDefined()

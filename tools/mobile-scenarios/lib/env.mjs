@@ -6,10 +6,8 @@ import { PAIR_DEVICE_ID } from '../../lib/pair-cookie.mjs'
 export const BASE = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
 export const PAIR = PAIR_DEVICE_ID
 export const WORKSPACE = process.env.PALM_WORKSPACE ?? '469ac44d-a832-4cae-8511-75796e59852d'
-const PLAYWRIGHT = process.env.PALM_PLAYWRIGHT
-  ?? 'file:///C:/Users/Administrator/.dsh/skills/feishu-report/node_modules/playwright/index.js'
-
-export const pw = (await import(PLAYWRIGHT)).default
+import { launchBrowser } from '../../lib/mobile-browser.mjs'
+export { pw, launchBrowser } from '../../lib/mobile-browser.mjs'
 
 /** 调宿主 RPC（与手机端同一条通道）。 */
 export async function rpc(method, payload = {}) {
@@ -28,9 +26,9 @@ export async function rpc(method, payload = {}) {
 
 /** 手机视口 + 配对 cookie 的浏览器上下文。 */
 export async function launch({ headed = false } = {}) {
-  const browser = await pw.chromium.launch({ channel: 'chrome', headless: !headed })
+  const browser = await launchBrowser(headed)
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
-  await context.addCookies([{ name: 'dsh_pair', value: PAIR, domain: '127.0.0.1', path: '/' }])
+  await context.addCookies([{ name: 'dsh_pair', value: PAIR, url: BASE }])
   return { browser, context }
 }
 

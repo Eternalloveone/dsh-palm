@@ -6,16 +6,16 @@
  *
  * @module dsh-palm/mobile/data/impl/session
  */
-import { callUnary } from '../../platform/rpc.ts'
-import { coalescedRead, dedupeRead, invalidateReadCoalescing } from '../read-coalescing.ts'
+import { callUnary, RpcTransportError } from '../../platform/rpc.ts'
+import { coalescedRead, currentReadGeneration, dedupeRead, invalidateReadCoalescing } from '../read-coalescing.ts'
 import { READ_CHAT_TIMEOUT_MS, queueBlockLabel } from '../chat-helpers.ts'
 import { OBSERVE_ASSERT_MIN_MS } from '../limits.ts'
 import { lastObserveAt, setLastObserveAt } from '../observe-latch.ts'
 import { invalidateWorkspaceRoster } from '../invalidate-roster.ts'
-import { applyArchivedSessionIds } from '../../session/list-persist.ts'
+import { applyArchivedSessionIds, isArchivedSessionId } from '../../session/list-persist.ts'
 import type { ChatOpenInclude, ChatPage, CommandExecOutcome, CreatedSession, HistoryPage, IndexedSearchResult, MobileGoalAction, PromptMode, QueueAction, QueueItemView, SessionFoldersView, SessionFolderView, SessionMessageHit, SessionPage, SessionSearchHit, TurnState } from '../../mobile-types.ts'
 import type { RenderMessage } from '../../render/messages.ts'
-import type { SubagentCatalog } from '../../../api-proxy-types'
+import type { HistoryCut, SubagentParent, SubagentCatalog } from '../../../api-proxy-types'
 import type { PromptPart } from '../../platform/image.ts'
 
 /**
@@ -27,28 +27,15 @@ export async function turnOutlineOf(sessionId: string): Promise<{ turns: unknown
   return await callUnary<{ turns: unknown }>('mobile.turnOutline', { sessionId })
 }
 
-/**
- * 一次原子的会话快照：行 + 队列 + 回合 + 队列版本都在同一个切面上。
- *
- * 手机端以前要 logTail / inbox / turnState 三次调用才能拼出一屏，三次落在不同时刻，
- * 于是"队列说还有一条、回合说已经开始了"这类矛盾随时可见。这条通道把三者收成一份，
- * 由 `session-store.ts` 按 seq / revision 单调合并（低水位的一律丢弃）。
- */
-/**
- * 正在读首屏行的会话 → 到达时要放行的等待者。
- *
- * 只在这个模块里用：`sessionState` 是所有快照请求的唯一出口，闸门放这里才能覆盖
- * 收件箱、回合对账、语音、附件等全部调用点（它们各自都不知道别人在问）。
- */
-const entryLoads = new Map<string, Array<() => void>>()
-/**
- * 别的会话正在读首屏时，非首屏请求排在这里等。
- *
- * 2026-11-15 真机/20× 实测：切走一个会话后，**旧会话**的 `rows:false` 还在飞，
- * 和新会话的首屏一起挤进宿主单线程 —— 同一个 73 字节的响应，单独跑 TTFB 1.3ms，
- * 切会话时排队 1508ms，而首屏排在它后面。原来的闸门只挡「同会话」，挡不住这种。
- */
-const anyEntryWaiters: Array<() => void> = []
+// 轮询先发时允许同一轮挂载的正文读取提供状态，不向轮询方传递正文水位。
+type Waiters = Set<() => void>
+interface EntryLoad {
+  pending: number
+  waiters: Waiters
+  snapshot?: Awaited<ReturnType<typeof sessionState>>
+}
+const entryLoads = new Map<string, EntryLoad>()
+const anyEntryWaiters: Waiters = new Set()
 
 /** @param options.rows - 传 `false` 就**不要行**（C2）：整页行是这份快照里最贵的一段
  *  （一次 129 KB），回合对账只读 `turn`；老宿主忽略该字段、照旧回行，两端都不破。 */
@@ -68,13 +55,17 @@ export async function sessionState(
     /** 尾部字节窗口（宿主夹在 128 KB ~ 4 MB）。 */
     windowBytes?: number
   } = {},
-): Promise<{
+): Promise<HistoryCut & {
   sessionId: string
-  rows: RenderMessage[]
+  rows?: RenderMessage[]
   maxSeq: number
   queue: QueueItemView[]
+  queueKnown?: boolean
+  canResumeQueue?: boolean
+  stateSeq?: number
+  pendingInput?: Array<'approval' | 'question' | 'other'>
   queueRevision: number
-  /** 队列内容指纹（任何客户端改动队列它都会变；老宿主缺省）。 */
+  /** 宿主提供的内容版本标识，老宿主缺省。 */
   queueToken?: string
   /**
    * 队列的**单调版本**（2026-11-10 架构修法）：宿主只在「队列事件」发生时 +1，
@@ -96,54 +87,53 @@ export async function sessionState(
   todo?: { seq: number; items: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> }
   asOf: number
 }> {
-  /*
-   * 首屏闸门（2026-11-15）：首屏那条还在读日志时，让「只要回合/队列」的那些请求等一下。
-   *
-   * 真机时间线（冷会话）：点下去同一毫秒发六条，其中 `rows:false`（收件箱/回合对账）
-   * 和 `maxRows:40`（首屏）读的是**同一份日志**。宿主单线程只能排队，首屏排在后面 ——
-   * 实测 `rows:false` 708ms 完成后首屏才 1682ms 返回，用户在等的是这段排队。
-   * 队列状态晚几百毫秒到不影响任何操作（写操作本身是乐观的），但首屏能少排一次队。
-   *
-   * 用「等首屏落地」而不是定时轮询：首屏成功/失败/超时都会把等待者放出去。
-   */
-  const isEntryRead = options.maxRows !== undefined
-  let entryWaiters: Array<() => void> | undefined
-  if (isEntryRead) {
-    entryWaiters = entryLoads.get(sessionId) ?? []
-    entryLoads.set(sessionId, entryWaiters)
-  } else if (options.rows === false && entryLoads.has(sessionId)) {
-    await new Promise<void>((resolve) => {
-      const list = entryLoads.get(sessionId) ?? []
-      list.push(resolve)
-      entryLoads.set(sessionId, list)
-      // 兜底：首屏那条万一卡住/抛错，也不能把对账永久挂在这里。
-      setTimeout(resolve, 3_000)
+  // 不同尺寸的首屏可以同时读，最后一个结束才放行对账。等待最多三秒。
+  // React runs the inbox effect just before the chat-entry effect. Yield only within
+  // this task. A later reconciliation or an explicit refresh still reads its own state.
+  const generation = options.rows === false && !options.fresh && !entryLoads.has(sessionId)
+    ? currentReadGeneration() : undefined
+  if (generation !== undefined) await Promise.resolve()
+  const entry: EntryLoad | undefined = options.maxRows !== undefined && options.rows !== false
+    ? entryLoads.get(sessionId) ?? { pending: 0, waiters: new Set<() => void>() } : undefined
+  if (entry) {
+    entry.pending += 1
+    entryLoads.set(sessionId, entry)
+  } else if (options.rows === false && entryLoads.size) {
+    const pending = entryLoads.get(sessionId)
+    const waiters = pending?.waiters ?? anyEntryWaiters
+    await new Promise<void>(resolve => {
+      const release = (): void => {
+        clearTimeout(timer)
+        waiters.delete(release)
+        resolve()
+      }
+      const timer = setTimeout(release, 3_000)
+      waiters.add(release)
     })
-  } else if (options.rows === false && entryLoads.size > 0) {
-    // 别的会话正在读首屏：让一下，别和它抢宿主单线程。
-    await new Promise<void>((resolve) => {
-      anyEntryWaiters.push(resolve)
-      setTimeout(resolve, 3_000)
-    })
+    const snapshot = pending?.snapshot
+    if (generation === currentReadGeneration() && !pending?.pending && snapshot?.sessionId === sessionId
+      && !snapshot.stale && snapshot.turn && Array.isArray(snapshot.queue)) {
+      const { rows: _rows, ...metadata } = snapshot
+      return metadata
+    }
   }
   try {
     // 同一帧里首屏、回合对账、队列三条链路都会问一次；合并成一个请求
     // （真机：两个 750ms 的同参请求并排飞，宿主单线程里读两遍同一份日志）。
-    return await dedupeRead('mobile.sessionState', {
+    const snapshot = await dedupeRead<Awaited<ReturnType<typeof sessionState>>>('mobile.sessionState', {
       sessionId,
       ...(options.fresh === true ? { fresh: true } : {}),
       ...(options.rows === false ? { rows: false } : {}),
       ...(options.maxRows === undefined ? {} : { maxRows: options.maxRows }),
       ...(options.windowBytes === undefined ? {} : { windowBytes: options.windowBytes }),
     })
+    if (entry) entry.snapshot = snapshot
+    return snapshot
   } finally {
-    if (entryWaiters !== undefined) {
+    if (entry && --entry.pending === 0) {
       entryLoads.delete(sessionId)
-      for (const release of entryWaiters) release()
-      // 首屏都结束了，让排在后面的（含别的会话）继续。
-      if (entryLoads.size === 0) {
-        for (const release of anyEntryWaiters.splice(0)) release()
-      }
+      for (const release of entry.waiters) release()
+      if (!entryLoads.size) for (const release of anyEntryWaiters) release()
     }
   }
 }
@@ -216,7 +206,9 @@ export async function deliveryAccepted(sessionId: string, requestId: string): Pr
 }
 
 /** One session.list page; omit the cursor for the first page. */
+let archiveRevision = 0
 export async function listSessions(cursor?: string, workspaceId?: string): Promise<SessionPage> {
+  const revision = archiveRevision
   // workspaceId 让宿主在切片前就按工作区过滤：每页返回的都是本工作区的会话，
   // 客户端不再需要"连拉多页再丢弃"（那正是"点很多次"与"往深处拉超时"的共同来源）。
   // 同一 (cursor, workspaceId) 的重复调用合并：真机实测首屏同 payload 发 3 次。
@@ -225,13 +217,16 @@ export async function listSessions(cursor?: string, workspaceId?: string): Promi
     ...(workspaceId === undefined ? {} : { workspaceId }),
   })
   // 宿主每页都带归档集：抽屉合并时用它挡掉"别的设备删掉、却还画在行里"的会话。
-  if (page.archivedSessionIds !== undefined) applyArchivedSessionIds(page.archivedSessionIds)
+  if (revision !== archiveRevision) {
+    return { ...page, archivedSessionIds: undefined, items: page.items.filter(row => !isArchivedSessionId(row.sessionId)) }
+  }
+  if (Array.isArray(page.archivedSessionIds)) applyArchivedSessionIds(page.archivedSessionIds)
   return page
 }
 
 /** Search every session's messages across the whole host (with attribution). */
-export async function searchAll(query: string): Promise<{ items: SessionSearchHit[]; hasMore: boolean; partial?: boolean }> {
-  return await callUnary<{ items: SessionSearchHit[]; hasMore: boolean; partial?: boolean }>('mobile.searchAll', { query })
+export async function searchAll(query: string, signal?: AbortSignal): Promise<{ items: SessionSearchHit[]; hasMore: boolean; partial?: boolean }> {
+  return await callUnary<{ items: SessionSearchHit[]; hasMore: boolean; partial?: boolean }>('mobile.searchAll', { query }, signal)
 }
 
 /**
@@ -240,7 +235,7 @@ export async function searchAll(query: string): Promise<{ items: SessionSearchHi
  * 索引是后台建的，刚启动那几分钟还没追上。
  */
 export async function searchSessions(
-  options: { query: string; sessionId?: string; sessions?: number; perSession?: number; offset?: number },
+  options: { query: string; sessionId?: string; sessions?: number; perSession?: number; offset?: number; cursor?: string },
   signal?: AbortSignal,
 ): Promise<IndexedSearchResult> {
   return await callUnary<IndexedSearchResult>('mobile.search', options, signal)
@@ -265,6 +260,7 @@ export async function createSession(
   options: { workspaceId?: string; cwd?: string; agentPreset?: string } = {},
 ): Promise<CreatedSession> {
   const created = await callUnary<CreatedSession>('session.create', options)
+  if (typeof created?.sessionId !== 'string' || !created.sessionId.trim()) throw new Error('新会话缺少有效标识')
   // 新会话必须立刻出现在列表里：清掉读取合并窗口与工作区花名册窗口。
   invalidateReadCoalescing()
   invalidateWorkspaceRoster()
@@ -272,19 +268,19 @@ export async function createSession(
 }
 
 /**
- * 最近读过的历史页（2026-11-15）。
- *
- * 真机实测：切一个会话，`session.history` 被**两条链路各拉三页**、参数逐字相同，
- * 255KB 拉了两遍。一条是分页器往上补，另一条是 `loadTurnReportRows` 补读交付卡片。
- * 会话日志越大越贵（要解压整份日志，52MB 会话实测 34 秒），这 2 倍重复直接翻倍了卡顿。
- * 历史页是过去的记录，十秒内不会变。
+ * 只缓存有 beforeSeq 的历史页。尾页含活动回合与投影，每次都要读取最新值。
+ * 同一页的并发请求共享传输，最后一位读者退出时中止传输。
  */
 const RECENT_HISTORY_TTL_MS = 10_000
 const RECENT_HISTORY_MAX_ENTRIES = 40
 const recentHistory = new Map<string, { at: number; page: HistoryPage }>()
 /** 同参数正在飞的请求：两条链路几乎同时要同一页时合并成一次（缓存来不及写入）。 */
-const inFlightHistory = new Map<string, Promise<HistoryPage>>()
-
+interface HistoryFlight {
+  controller: AbortController
+  task: Promise<HistoryPage>
+  readers: number
+}
+const inFlightHistory = new Map<string, HistoryFlight>()
 /** 清掉短期历史缓存（测试用：同一个进程里多次调用不该互相喂数据）。 */
 export function resetRecentHistoryForTest(): void {
   recentHistory.clear()
@@ -292,59 +288,63 @@ export function resetRecentHistoryForTest(): void {
 }
 
 /**
- * One history window; omit beforeSeq for the tail page, pass a signal to abort.
- * The mobile page size is 25 (the desktop uses 30): a page of 30 messages
- * can exceed 1 MB of JSON for tool-heavy sessions, which over a slow phone
- * link outlives the client's history-load timeout and surfaces as a
- * transport error. 25 keeps the tail page small enough to load reliably
- * while still showing a screen and a half of context on open (the loadOlder
- * button pages further on demand).
+ * Each caller owns its cancellation. Requests with different timeouts cannot share a deadline.
  */
 export async function history(
-  sessionId: string,
+  target: string | { sessionId: string; child: SubagentParent },
   beforeSeq?: number,
   maxMessages = 25,
   signal?: AbortSignal,
   // 冷宿主/大会话的首页与锚定页实测 17~109 s，默认 60 s 会先掐断（见 READ_CHAT_TIMEOUT_MS）。
   timeoutMs: number = READ_CHAT_TIMEOUT_MS,
+  throughSeq?: number,
 ): Promise<HistoryPage> {
-  const key = `${sessionId}|${beforeSeq ?? 'tail'}|${maxMessages}`
-  const cached = recentHistory.get(key)
-  // 浅拷贝：调用方偶尔会挂字段，别让后来者读到被改过的版本。
-  if (cached !== undefined && Date.now() - cached.at < RECENT_HISTORY_TTL_MS) return { ...cached.page }
-  const running = inFlightHistory.get(key)
-  if (running !== undefined) return { ...(await running) }
-  const task = callUnary<HistoryPage>('session.history', {
-    sessionId,
-    maxMessages,
-    ...(beforeSeq !== undefined ? { beforeSeq } : {}),
-  }, signal, timeoutMs).then((page) => {
-    // 临时诊断（2026-11-16）：谁在读历史、拿到什么。
-    const diagStore = globalThis as unknown as { __palmHistoryCalls?: unknown[] }
-    diagStore.__palmHistoryCalls ??= []
-    if (diagStore.__palmHistoryCalls.length < 8) {
-      diagStore.__palmHistoryCalls.push({
-        beforeSeq: beforeSeq ?? null,
-        events: (page?.events ?? []).length,
-        hasMore: page?.hasMore ?? null,
-        stack: (new Error().stack ?? '').split('\n').slice(2, 5).map(line => line.trim().replace(/\(?https?:[^)]*\)?/gu, '').slice(0, 64)),
-      })
-    }
-    if (recentHistory.size >= RECENT_HISTORY_MAX_ENTRIES) {
-      const oldest = recentHistory.keys().next()
-      if (oldest.done !== true) recentHistory.delete(oldest.value)
-    }
-    recentHistory.set(key, { at: Date.now(), page })
-    return page
-  })
-  inFlightHistory.set(key, task)
-  try {
-    return { ...(await task) }
-  } finally {
-    inFlightHistory.delete(key)
+  if (signal?.aborted) throw new RpcTransportError('请求已取消')
+  if (typeof target !== 'string') {
+    return callUnary<HistoryPage>('session.history', {
+      sessionId: target.sessionId, child: target.child, maxMessages,
+      ...(beforeSeq === undefined ? {} : { beforeSeq }), ...(throughSeq === undefined ? {} : { throughSeq }),
+    }, signal, timeoutMs)
   }
+  const sessionId = target
+  const key = JSON.stringify([sessionId, beforeSeq, maxMessages, timeoutMs, throughSeq])
+  const cached = recentHistory.get(key)
+  if (cached && Date.now() - cached.at < RECENT_HISTORY_TTL_MS) return { ...cached.page }
+  let flight = inFlightHistory.get(key)
+  if (!flight) {
+    const controller = new AbortController()
+    const task = callUnary<HistoryPage>('session.history', {
+      sessionId, maxMessages, ...(beforeSeq === undefined ? {} : { beforeSeq }),
+      ...(throughSeq === undefined ? {} : { throughSeq }),
+    }, controller.signal, timeoutMs).then(page => {
+      if (beforeSeq !== undefined && inFlightHistory.get(key)?.task === task) {
+        if (recentHistory.size >= RECENT_HISTORY_MAX_ENTRIES) {
+          const oldest = recentHistory.keys().next()
+          if (!oldest.done) recentHistory.delete(oldest.value)
+        }
+        recentHistory.set(key, { at: Date.now(), page })
+      }
+      return page
+    }).finally(() => {
+      if (inFlightHistory.get(key)?.task === task) inFlightHistory.delete(key)
+    })
+    flight = { controller, task, readers: 0 }
+    inFlightHistory.set(key, flight)
+  }
+  const shared = flight
+  shared.readers += 1
+  return new Promise<HistoryPage>((resolve, reject) => {
+    const cancel = (): void => {
+      if (--shared.readers === 0) {
+        if (inFlightHistory.get(key) === shared) inFlightHistory.delete(key)
+        shared.controller.abort()
+      }
+      reject(new RpcTransportError('请求已取消'))
+    }
+    signal?.addEventListener('abort', cancel, { once: true })
+    shared.task.then(page => resolve({ ...page }), reject).finally(() => signal?.removeEventListener('abort', cancel))
+  })
 }
-
 export async function readChat(
   sessionId: string,
   beforeSeq?: number,
@@ -404,12 +404,15 @@ export async function prompt(
   requestId: string = newRequestId(),
   mode: PromptMode = 'queue',
 ): Promise<QueueAck | undefined> {
-  return await callUnary<QueueAck | undefined>('session.prompt', {
+  const reply = await callUnary<(QueueAck & { accepted?: boolean }) | undefined>('session.prompt', {
     sessionId,
     mode,
     content: parts,
     requestId,
   })
+  if (reply?.accepted !== true) throw new Error('没有收到消息受理回执，请核实发送状态')
+  invalidateReadCoalescing()
+  return reply
 }
 
 /** 一次投递意图的幂等键（碰撞概率可忽略；无需与宿主格式一致）。 */
@@ -440,19 +443,22 @@ export function queueItemViewOf(item: {
   return { id: item.id, placement: item.placement, text, editable, ...(sourceKind === undefined ? {} : { sourceKind }) }
 }
 
-/**
- * 写操作的应答里带回来的**权威队列**（方案 A：读己之写，2026-11-10）。
- *
- * 宿主不发队列变更事件，投影会滞后；所以由插件在写操作返回前读一次活 agent 的
- * 内存 inbox，随应答下发。undefined = 老宿主，没带（此时退回旧判据）。
- */
+/** Successful writes may carry an authoritative, versioned queue snapshot. */
 export interface QueueAck {
   queue?: QueueItemView[]
   queueVersion?: number
 }
+export async function resumeQueue(sessionId: string, headId: string): Promise<QueueAck> {
+  const ack = await callUnary<QueueAck & { accepted?: boolean }>('session.resumeQueue', { sessionId, headId })
+  if (ack?.accepted !== true) throw new Error('未收到恢复队列的受理回执，请核实队列状态')
+  return ack
+}
+
 /** Edit / remove / steer one pending queued message on the host. */
 export async function updateQueue(sessionId: string, itemId: string, action: QueueAction): Promise<QueueAck | undefined> {
-  return await callUnary<QueueAck | undefined>('session.updateQueue', { sessionId, itemId, action })
+  const ack = await callUnary<(QueueAck & { accepted?: boolean }) | undefined>('session.updateQueue', { sessionId, itemId, action })
+  if (ack?.accepted !== true) throw new Error('没有收到队列操作受理回执，请核实队列状态')
+  return ack
 }
 
 /**
@@ -529,7 +535,10 @@ export async function archiveSession(sessionId: string): Promise<{ archivedSessi
   const archived = await callUnary<{ archivedSessionIds: string[] }>('workspace.archiveSession', { sessionId })
   // 应答就是删完之后的归档集：直接当客户端已知的归档集用（抽屉里立刻挡掉这一行）。
   // 老宿主/异常应答可能不带这个字段：没有就跳过，别让一次删除把整个调用打崩。
-  if (Array.isArray(archived.archivedSessionIds)) applyArchivedSessionIds(archived.archivedSessionIds)
+  archiveRevision++
+  if (Array.isArray(archived?.archivedSessionIds) && archived.archivedSessionIds.includes(sessionId)) {
+    applyArchivedSessionIds(archived.archivedSessionIds)
+  }
   invalidateReadCoalescing()
   // 会话从工作区下消失，花名册里的 sessionIds 也变了。
   invalidateWorkspaceRoster()

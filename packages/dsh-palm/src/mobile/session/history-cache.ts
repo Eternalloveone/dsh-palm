@@ -2,9 +2,7 @@
  * IndexedDB history cache: the last-known folded tail page per session, so
  * reopening a session paints instantly (stale-while-revalidate) and an
  * offline reopen still shows the last-known history instead of a blank
- * skeleton. Reuses the `dsh-palm` database that {@link offline.ts} owns (its
- * `outbox` store lives there); this module owns the `history` store and bumps
- * the database to version 2.
+ * skeleton. The outbox and history archive share the Palm database.
  *
  * Storage is best-effort everywhere: quota/private-mode failures disable the
  * cache silently (the network path still serves the chat).
@@ -14,14 +12,13 @@
 import { ensurePersistentStorage } from '../platform/storage.ts'
 import { CACHE_POLICIES } from '../kernels/cache-policies.ts'
 
-const DB_NAME = 'dsh-palm'
-const DB_VERSION = 2
-const STORE = 'history'
-
+import { palmStore } from '../platform/palm-db.ts'
+import { isArchivedSessionId } from './list-persist.ts'
 /** A cached tail page is a boot scaffold; the network refresh replaces it
  *  within seconds, so a generous TTL is safe (stale rows never persist long
  *  in view). 数字来自策略表（W4-5），这里不再各写一份。 */
 import { rowIdentity, type RenderMessage } from '../render/messages.ts'
+import { disconnectedTail } from './history-continuity.ts'
 
 const HISTORY_TTL_MS = CACHE_POLICIES.historyArchive.ttlMs
 /** Entry cap: evict the oldest (by savedAt) past this so a long-lived page
@@ -57,53 +54,39 @@ export function isCurrentCacheEntry(entry: unknown): boolean {
   return typeof candidate.savedAt === 'number' && Number.isFinite(candidate.savedAt)
 }
 
-function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') {
-      reject(new Error('indexedDB unavailable'))
-      return
-    }
-    const request = indexedDB.open(DB_NAME, DB_VERSION)
-    request.onupgradeneeded = () => {
-      const db = request.result
-      // `outbox` is owned by offline.ts (created at v1); create it here too
-      // so a fresh database opened first by this module still has it, and
-      // the v1→v2 upgrade never drops it.
-      if (!db.objectStoreNames.contains('outbox')) db.createObjectStore('outbox', { keyPath: 'id' })
-      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'key' })
-    }
-    request.onsuccess = () => { resolve(request.result) }
-    request.onerror = () => { reject(request.error ?? new Error('indexedDB open failed')) }
-  })
+function fresh<T>(entry: HistoryCacheEntry<T> | undefined): entry is HistoryCacheEntry<T> {
+  if (!entry || !isCurrentCacheEntry(entry)) return false
+  const age = Date.now() - entry.savedAt
+  return age >= 0 && age <= HISTORY_TTL_MS
 }
 
-/** Load one session's cached tail page (undefined when absent/expired/corrupt). */
+/** Cached timestamps are not live clock samples. Accept the old snapshot paging alias. */
+function archive<T>(page: T): T {
+  if (!page || typeof page !== 'object') return page
+  const copy = { ...page } as Record<string, unknown>
+  delete copy['entrySnapshot']
+  delete copy['serverNow']
+  if (copy['hasMore'] === undefined && typeof copy['hasOlder'] === 'boolean') copy['hasMore'] = copy['hasOlder']
+  delete copy['hasOlder']
+  return copy as T
+}
+
 export async function loadCachedHistory<T>(sessionId: string): Promise<T | undefined> {
+  if (isArchivedSessionId(sessionId)) return undefined
   try {
-    const db = await openDb()
-    try {
-      const entry = await new Promise<HistoryCacheEntry<T> | undefined>((resolve, reject) => {
-        const request = db.transaction(STORE, 'readonly').objectStore(STORE).get(sessionId)
-        request.onsuccess = () => { resolve(request.result as HistoryCacheEntry<T> | undefined) }
-        request.onerror = () => { reject(request.error ?? new Error('indexedDB read failed')) }
-      })
-      if (entry === undefined) return undefined
-      if (!isCurrentCacheEntry(entry)) {
-        // 版本对不上（上一版代码写的页）：删掉再当没有，否则每次进会话都要白读一次。
-        await deleteEntry(db, sessionId)
-        return undefined
+    return await palmStore<T | undefined>('history', 'readwrite', (store, result) => {
+      const get = store.get(sessionId)
+      get.onsuccess = () => {
+        const entry = get.result as HistoryCacheEntry<T> | undefined
+        if (fresh(entry)) result(archive(entry.page))
+        else if (entry !== undefined) store.delete(sessionId)
       }
-      if (Date.now() - entry.savedAt > HISTORY_TTL_MS) return undefined
-      return entry.page
-    } finally {
-      db.close()
-    }
+    })
   } catch {
     return undefined
   }
 }
 
-/** Persist one session's tail page (best-effort; LRU-trimmed past the cap). */
 /**
  * 工具参数/推理文本在缓存里的上限（字符）。
  *
@@ -140,73 +123,33 @@ function slimForCache<T>(page: T): T {
 }
 
 export async function saveCachedHistory<T>(sessionId: string, page: T): Promise<void> {
-  let saved = false
+  if (isArchivedSessionId(sessionId)) return
   try {
-    const db = await openDb()
-    try {
-      // 缓存**只许变多**（不变式 I3：单调）。
-      //
-      // 写这份缓存的地方有三处（尾页 120 行 / 宿主权威页 / 通用兜底），后到的那次
-      // 可能是更小的一页。曾经的现场：尾页按 120 行写入后，被一份 25 事件的小页覆盖，
-      // 于是「再进会话」的 cache-first 只画得出 13 行（实测 200ms 13 行 / 稳定 114 行）。
-      // 这里按行合并：同一 seq 以新到的为准，其余保留，然后按 seq 排序截断。
-      // 读旧值（同一连接）再决定写什么：缓存只增不减，见 mergeCachedPage。
-      const previous = await readEntry<T>(db, sessionId)
-      const merged = slimForCache(((): T => {
-        try {
-          return mergeCachedPage(previous?.page, page)
-        } catch {
-          return page
+    // The read, identity merge and eviction must serialize against other writers.
+    await palmStore('history', 'readwrite', store => {
+      const get = store.get(sessionId)
+      get.onsuccess = () => {
+        if (isArchivedSessionId(sessionId)) return
+        const previous = get.result as HistoryCacheEntry<T> | undefined
+        const oldPage = fresh(previous) ? archive(previous.page) : undefined
+        const merged = slimForCache(mergeCachedPage(oldPage, archive(page)))
+        const put = store.put({ key: sessionId, v: CACHE_PAGE_VERSION, savedAt: Date.now(), page: merged })
+        if (previous !== undefined) return
+        // Keys only: deserializing every conversation on each write blocked the UI.
+        put.onsuccess = () => {
+          const keys = store.index('savedAt').getAllKeys()
+          keys.onsuccess = () => {
+            const oldest = keys.result.filter(key => key !== sessionId)
+            for (const key of oldest.slice(0, Math.max(0, oldest.length + 1 - HISTORY_MAX_ENTRIES))) {
+              store.delete(key)
+            }
+          }
         }
-      })())
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE, 'readwrite')
-        const store = tx.objectStore(STORE)
-        store.put({ key: sessionId, v: CACHE_PAGE_VERSION, savedAt: Date.now(), page: merged } satisfies HistoryCacheEntry<T>)
-        tx.oncomplete = () => { resolve() }
-        tx.onerror = () => { reject(tx.error ?? new Error('indexedDB write failed')) }
-        tx.onabort = () => { reject(tx.error ?? new Error('indexedDB write aborted')) }
-      })
-      await trimHistory(db)
-      saved = true
-    } finally {
-      db.close()
-    }
-  } catch {
-    // quota / private mode: cache silently off
-  }
-  // Lazy on purpose: the first successful write is the moment there is something
-  // worth protecting, so the persistent-storage request (which some browsers may
-  // prompt for) happens here rather than on first paint. Deliberately not awaited
-  // — a prompt must never hold up the chat.
-  if (saved) void ensurePersistentStorage()
-}
-
-/** 删一条缓存（同一连接；失败就当没删成，不影响读端降级）。 */
-async function deleteEntry(db: IDBDatabase, sessionId: string): Promise<void> {
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readwrite')
-      tx.objectStore(STORE).delete(sessionId)
-      tx.oncomplete = () => { resolve() }
-      tx.onerror = () => { reject(tx.error ?? new Error('indexedDB delete failed')) }
-      tx.onabort = () => { resolve() }
+      }
     })
+    void ensurePersistentStorage()
   } catch {
-    // 删不掉也不是错误：读端已经返回 undefined 了
-  }
-}
-
-/** 读一条缓存（同一连接；不存在或读失败就是 undefined）。 */
-async function readEntry<T>(db: IDBDatabase, sessionId: string): Promise<HistoryCacheEntry<T> | undefined> {
-  try {
-    return await new Promise<HistoryCacheEntry<T> | undefined>((resolve) => {
-      const request = db.transaction(STORE, 'readonly').objectStore(STORE).get(sessionId)
-      request.onsuccess = () => { resolve(request.result as HistoryCacheEntry<T> | undefined) }
-      request.onerror = () => { resolve(undefined) }
-    })
-  } catch {
-    return undefined
+    // Quota/private mode: storage must never hold up the live chat.
   }
 }
 
@@ -224,92 +167,36 @@ async function readEntry<T>(db: IDBDatabase, sessionId: string): Promise<History
 const CACHE_MAX_ROWS = 120
 
 /**
- * 把「旧缓存」和「这次要写的页」合成一份**只增不减**的页。
- *
- * - 形状不认识（没有 rows 数组 / 行没有数字 seq）→ 直接用新页；
- * - 同一 seq 两行都在 → 新页那行胜出（它更新）；
- * - 合并后按 seq 升序、保留尾部 `CACHE_MAX_ROWS` 行；
- * - `maxSeq` 取大者，`hasMore` 跟新页（它代表"更早还有没有"，只有网络页知道）。
+ * Merge by logical row, never by sequence alone: a final body and its turn
+ * report may share a sequence. On equal row versions trust the newer cut.
  */
 export function mergeCachedPage<T>(existing: T | undefined, incoming: T): T {
-  const previous = existing as unknown as { rows?: unknown; maxSeq?: unknown; hasMore?: unknown } | undefined
-  const next = incoming as unknown as { rows?: unknown; maxSeq?: unknown; hasMore?: unknown }
-  // 没有旧值（或形状不认识）：仍然把这一页按上限截断，别让单条缓存无限长。
-  const capped = (): T => {
-    if (!Array.isArray(next.rows) || next.rows.length <= CACHE_MAX_ROWS) return incoming
-    return { ...(next as object), rows: (next.rows as unknown[]).slice(-CACHE_MAX_ROWS) } as unknown as T
-  }
-  if (
-    previous === undefined
-    || !Array.isArray(previous.rows)
-    || !Array.isArray(next.rows)
-    || typeof previous.maxSeq !== 'number'
-    || typeof next.maxSeq !== 'number'
-  ) return capped()
+  type Page = { rows?: unknown; maxSeq?: number }
+  const previous = existing as Page | undefined
+  const next = incoming as Page
+  if (!Array.isArray(next?.rows)) return incoming
+  const cap = (page: T, rows: unknown[]): T => rows.length > CACHE_MAX_ROWS
+    ? { ...page, rows: rows.slice(-CACHE_MAX_ROWS), hasMore: true }
+    : { ...page, rows }
+  if (!isUsableCachedPage(previous) || !Number.isFinite(next.maxSeq)) return cap(incoming, next.rows)
 
-  type SeqRow = { seq?: unknown }
-  const bySeq = new Map<number, unknown>()
-  const seqOf = (row: unknown): number | undefined => {
-    if (typeof row !== 'object' || row === null) return undefined
-    const seq = (row as SeqRow).seq
-    return typeof seq === 'number' && Number.isFinite(seq) ? seq : undefined
+  const later = previous.maxSeq! > next.maxSeq!
+  const newest = later ? existing! : incoming
+  const [olderRows, newerRows] = later ? [next.rows, previous.rows] : [previous.rows, next.rows]
+  if (olderRows.every(Boolean) && newerRows.every(Boolean)
+    && disconnectedTail(olderRows, Math.min(previous.maxSeq!, next.maxSeq!), newerRows)) {
+    return cap(newest, newerRows)
   }
-  for (const row of previous.rows as unknown[]) {
-    const seq = seqOf(row)
-    if (seq === undefined) return incoming
-    bySeq.set(seq, row)
-  }
-  for (const row of next.rows as unknown[]) {
-    const seq = seqOf(row)
-    if (seq === undefined) return incoming
-    bySeq.set(seq, row)
-  }
-  const rows = collapseByIdentity(
-    [...bySeq.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([, row]) => row),
-  ).slice(-CACHE_MAX_ROWS)
-  const maxSeq = typeof previous.maxSeq === 'number' ? Math.max(previous.maxSeq, next.maxSeq) : next.maxSeq
-  return {
-    ...(next as object),
-    rows,
-    maxSeq,
-  } as unknown as T
-}
-
-/**
- * 按**逻辑身份**再收一次（seq 去重不够）。
- *
- * 同一行在"流式快照"里可能带 seq=120，在宿主那一页里带 seq=118（或 startSeq 不同）——
- * 只按 seq 合并会把它留成两行，界面上就是同一条消息出现两次、id 还相同（历史上那次
- * 13 处重复 id 正是这个成因）。这里保留 **seq 较大**的那份：它更接近宿主的最终形态。
- *
- * 注意：没有数字 seq 的行原样保留（形状不认识就不猜，交给上层 dedupeById 兜底）。
- */
-function collapseByIdentity(rows: unknown[]): unknown[] {
-  const byIdentity = new Map<string, unknown>()
-  const passthrough: unknown[] = []
-  for (const row of rows) {
-    if (typeof row !== 'object' || row === null) { passthrough.push(row); continue }
-    const seq = (row as { seq?: unknown }).seq
-    if (typeof seq !== 'number' || !Number.isFinite(seq)) { passthrough.push(row); continue }
-    const key = rowIdentity(row as RenderMessage)
-    const previous = byIdentity.get(key)
-    if (previous === undefined) {
-      byIdentity.set(key, row)
-      continue
+  const byIdentity = new Map<string, RenderMessage>()
+  for (const rows of [olderRows, newerRows]) {
+    for (const row of rows as RenderMessage[]) {
+      if (!Number.isFinite(row?.seq)) return cap(incoming, next.rows)
+      const key = rowIdentity(row)
+      const saved = byIdentity.get(key)
+      if (saved === undefined || saved.seq <= row.seq) byIdentity.set(key, row)
     }
-    const previousSeq = (previous as { seq?: unknown }).seq
-    if (typeof previousSeq === 'number' && previousSeq > seq) continue
-    byIdentity.set(key, row)
   }
-  // 折叠会打乱"第一次出现"的顺序（保留的是后到但 seq 更大的那份），所以按 seq 重排一次：
-  // 调用方（renderRows / 缓存读端）都假定行是 seq 升序。
-  const seqOfRow = (row: unknown): number => {
-    const seq = (row as { seq?: unknown }).seq
-    return typeof seq === 'number' && Number.isFinite(seq) ? seq : Number.POSITIVE_INFINITY
-  }
-  return [...byIdentity.values(), ...passthrough].sort((a, b) => seqOfRow(a) - seqOfRow(b))
+  return cap(newest, [...byIdentity.values()].sort((a, b) => a.seq - b.seq))
 }
 
 /**
@@ -319,61 +206,52 @@ function collapseByIdentity(rows: unknown[]): unknown[] {
  * 没有这道闸，坏形状会一路流到 `new EventFolder(...)` 里抛 TypeError ——
  * 界面上只是"没画出来"，但那是**没被抓住的 rejection**，不是设计好的降级。
  *
- * 判据只看"够不够画"：有 rows 数组、每行是对象、maxSeq 是数字。
+ * 行和嵌套内容都要能安全地交给渲染器。
  * 不认识的形状一律当没有（宁可白屏 200ms 等网络页，也不要画出半页错行）。
  */
-export function isUsableCachedPage(page: unknown): page is { rows: unknown[]; maxSeq: number; hasMore?: boolean } {
+export function isUsableCachedPage(page: unknown): page is { rows: RenderMessage[]; maxSeq: number; hasMore?: boolean } {
   if (typeof page !== 'object' || page === null) return false
-  const candidate = page as { rows?: unknown; maxSeq?: unknown }
-  if (!Array.isArray(candidate.rows)) return false
-  if (typeof candidate.maxSeq !== 'number' || !Number.isFinite(candidate.maxSeq)) return false
-  return candidate.rows.every(row => typeof row === 'object' && row !== null)
+  const candidate = page as { rows?: unknown; maxSeq?: unknown; hasMore?: unknown }
+  if (!Array.isArray(candidate.rows) || !Number.isFinite(candidate.maxSeq)) return false
+  if (candidate.hasMore !== undefined && typeof candidate.hasMore !== 'boolean') return false
+  return candidate.rows.every(isCachedRow)
 }
 
-/** Evict the oldest entries past the cap (by savedAt). */
-async function trimHistory(db: IDBDatabase): Promise<void> {
-  try {
-    const entries = await new Promise<Array<{ key: string; savedAt: number }>>((resolve, reject) => {
-      const request = db.transaction(STORE, 'readonly').objectStore(STORE).getAll()
-      request.onsuccess = () => {
-        const all = (request.result as Array<{ key: string; savedAt: number }> | undefined) ?? []
-        resolve(all.map(entry => ({ key: entry.key, savedAt: entry.savedAt })))
-      }
-      request.onerror = () => { reject(request.error ?? new Error('indexedDB read failed')) }
-    })
-    if (entries.length <= HISTORY_MAX_ENTRIES) return
-    const doomed = entries
-      .sort((a, b) => a.savedAt - b.savedAt)
-      .slice(0, entries.length - HISTORY_MAX_ENTRIES)
-      .map(entry => entry.key)
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readwrite')
-      const store = tx.objectStore(STORE)
-      for (const key of doomed) store.delete(key)
-      tx.oncomplete = () => { resolve() }
-      tx.onerror = () => { reject(tx.error ?? new Error('indexedDB trim failed')) }
-      tx.onabort = () => { reject(tx.error ?? new Error('indexedDB trim aborted')) }
-    })
-  } catch {
-    // non-fatal
-  }
+function list<T>(items: readonly T[] | undefined, valid: (item: T) => boolean): boolean {
+  return items === undefined || (Array.isArray(items) && items.every(item => item != null && valid(item)))
 }
 
+const string = (value: unknown): value is string => typeof value === 'string'
+const image = (item: NonNullable<RenderMessage['images']>[number]): boolean =>
+  string(item.attachmentId) && string(item.mediaType) && Number.isFinite(item.width) && Number.isFinite(item.height)
+
+function isCachedRow(row: Partial<RenderMessage> | null): boolean {
+  if (!row || !string(row.id) || !string(row.text) || typeof row.seq !== 'number' || !Number.isFinite(row.seq) || !Number.isFinite(row.time)
+    || !row.kind || !['user', 'assistant', 'command', 'turn'].includes(row.kind)) return false
+  return [row.requestId, row.reasoning, row.searchText, row.commandLine, row.toolSummary].every(value => value === undefined || string(value))
+    && [row.turn, row.step, row.startSeq].every(value => value === undefined || Number.isFinite(value))
+    && (row.historySeq === undefined || (Number.isSafeInteger(row.historySeq) && row.historySeq >= 0 && row.historySeq <= (row.startSeq ?? row.seq)))
+    && list(row.stepSeqs, Number.isFinite) && list(row.stepTexts, string) && list(row.produced, string)
+    && list(row.deliverables, item => string(item.path) && (item.description === undefined || string(item.description)))
+    && list(row.images, image)
+    && list(row.files, file => string(file.attachmentId) && string(file.name) && Number.isFinite(file.bytes))
+    && list(row.flow, part => part.kind === 'tool' ? string(part.callId)
+      : (part.kind === 'text' || part.kind === 'reasoning') && string(part.text))
+    && (row.plan === undefined || (Array.isArray(row.plan?.items) && list(row.plan.items, item => string(item.content))))
+    && list(row.tools, tool => string(tool.callId) && string(tool.name)
+      && (tool.arguments === undefined || string(tool.arguments)) && (tool.output === undefined || string(tool.output))
+      && list(tool.metaPaths, string) && list(tool.images, image)
+      && (tool.view === undefined || (tool.view?.card === 'diff' && Array.isArray(tool.view.diffs)
+        && list(tool.view.diffs, diff => string(diff.path) && string(diff.newText)
+          && (diff.oldText === null || string(diff.oldText))))))
+}
 /** Drop every cached tail page (pairing eviction / re-pair on this device). */
-export async function clearHistoryCache(): Promise<void> {
+export async function clearHistoryCache(sessionId?: string): Promise<void> {
   try {
-    const db = await openDb()
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE, 'readwrite')
-        tx.objectStore(STORE).clear()
-        tx.oncomplete = () => { resolve() }
-        tx.onerror = () => { reject(tx.error ?? new Error('indexedDB clear failed')) }
-        tx.onabort = () => { reject(tx.error ?? new Error('indexedDB clear aborted')) }
-      })
-    } finally {
-      db.close()
-    }
+    await palmStore('history', 'readwrite', store => {
+      if (sessionId === undefined) store.clear()
+      else store.delete(sessionId)
+    })
   } catch {
     // non-fatal
   }

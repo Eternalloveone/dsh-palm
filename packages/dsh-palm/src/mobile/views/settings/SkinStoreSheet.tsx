@@ -1,16 +1,6 @@
 /**
- * 皮肤商店（全屏浮层）：点卡片当场试穿，退出前不保存。
- *
- * 入口在设置首屏第一组（2026-11-11 用户选定 A 方案：不加抽屉第 4 行）。
- *
- * 交互只有三种结局：
- * - 点卡片 → `previewSkin()`：整屏立刻换成那套，但**不落盘**；
- * - 「取消」/左上返回 / 系统返回 → 还原进店时那套；
- * - 「用这一套」→ `setSkin()` 落盘并退出。
- *
- * 为什么要试穿：皮肤决定整屏的底色、气泡、强调色，光看缩略图选不准。
- *
- * @module dsh-palm/mobile/views/settings/SkinStoreSheet
+ * 试穿只改变本页外观。确认才保存，取消、系统返回或卸载均还原。
+ * 保留皮肤来源和许可信息。
  */
 import { useEffect, useRef, useState } from 'react'
 import type { MobileSkin } from '../../platform/skin.ts'
@@ -60,7 +50,10 @@ export function SkinStoreSheet({ onClose }: SkinStoreSheetProps) {
 
   return (
     <Sheet title="皮肤" onClose={cancel}>
-      <p className="skin-store-hint">点一下就当场换，退出前不会保存</p>
+      <p className="skin-store-hint">
+        <strong>试穿 · {SKIN_CATALOG.find(entry => entry.id === picked)?.label}</strong>
+        <span>点一下就当场换，退出前不会保存</span>
+      </p>
       <div className="skin-store-grid" role="list">
         {SKIN_CATALOG.map(entry => (
           <SkinCard

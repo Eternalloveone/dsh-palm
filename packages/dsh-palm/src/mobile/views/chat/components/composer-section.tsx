@@ -5,11 +5,13 @@
  * 为什么不把这些状态也一起搬走：草稿、附件、发送本身都是会话层的东西，
  * 组件只做「把用户的选择画出来、把动作打回去」，这样以后改样式不会牵动会话逻辑。
  */
+import { typedCommand } from '../../../../commands/slash.ts'
+import { CommandPicker } from '../../../commands/command-picker.tsx'
 import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from 'react'
 import type { CommandDescriptor } from '../../../api.ts'
 import { imageFromClipboard } from '../../../platform/image.ts'
 import type { AttachedImage } from '../../../platform/image.ts'
-import { CloseIcon, MicIcon, PlusIcon, SendIcon } from '../../../components/icons.tsx'
+import { ChevronDownIcon, CloseIcon, MicIcon, PlusIcon, SendIcon } from '../../../components/icons.tsx'
 import { Sheet } from '../../../ui/sheet.tsx'
 import { longestIdlePlaceholder, pickIdlePlaceholder } from './composer-placeholder.ts'
 import type { StagedFile } from '../hooks/use-chat-attachments.ts'
@@ -20,11 +22,9 @@ import { truncate } from '../../../shared/text.ts'
 import { Button } from '../../../ui/primitives.tsx'
 import { useOverflowFade } from '../../../ui/overflow-fade.ts'
 
-/** 输入框长高的上限（与 CSS 的 max-height: 168px 对齐，6 行整行高）。`r`n * 2026-11-12：4 行 → 6 行（用户：「写长一点就得翻」）。 */
-const COMPOSER_MAX_H = 168
-
-/** 单行高度：12 + 12 内边距 + 22 行高。 */
-const COMPOSER_MIN_H = 46
+/** 一至六行，和 .chat-field > .chat-input 的行高、上下内边距一致。 */
+const COMPOSER_MIN_H = 11 + 22 + 4
+const COMPOSER_MAX_H = COMPOSER_MIN_H + 5 * 22
 
 /** 发送意图：排队（默认）／插进当前回合／先中断再排队。 */
 export type SendIntent = 'queue' | 'steer' | 'interrupt'
@@ -49,6 +49,7 @@ export interface ComposerAttachments {
 /** 命令 chip 的认领与「+」面板的开合（斜杠/语音入口都收进了 + 面板）。 */
 export interface ComposerCommands {
   commands: CommandDescriptor[] | undefined
+  retry?: (() => void) | undefined
   claimedCommand: string | undefined
   claimCommand: (name: string, argument?: string) => void
   releaseCommand: () => void
@@ -57,6 +58,7 @@ export interface ComposerCommands {
 
 /** 当前回合的发送/停止状态与动作。 */
 export interface ComposerTurn {
+  offline?: boolean
   running: boolean
   stopArmed: boolean
   setStopArmed: Dispatch<SetStateAction<boolean>>
@@ -115,6 +117,7 @@ export interface ComposerVoice {
 }
 
 export interface ComposerSectionProps {
+  meta?: { modelButton: ReactNode; renderMeta: (delivery: ReactNode) => ReactNode }
   draft: ComposerDraft
   attachments: ComposerAttachments
   commands: ComposerCommands
@@ -149,6 +152,25 @@ export function ComposerSection(props: ComposerSectionProps) {
   const [sendIntentOpen, setSendIntentOpen] = useState(false)
   const sendHoldTimerRef = useRef<number | undefined>(undefined)
   const sendHoldFiredRef = useRef(false)
+  const canChoose = running && !draftEmpty && !turn.offline && !voice.open && !claimedCommand && !sending && !stopping
+  const cancelHold = () => {
+    window.clearTimeout(sendHoldTimerRef.current)
+    sendHoldTimerRef.current = undefined
+  }
+  useEffect(() => {
+    setSendIntentOpen(false)
+    return cancelHold
+  }, [canChoose, draftSessionId])
+  useEffect(() => {
+    if (!stopArmed) return
+    if (!running) { setStopArmed(false); return }
+    const timer = window.setTimeout(() => setStopArmed(false), 2500)
+    return () => window.clearTimeout(timer)
+  }, [stopArmed, running, setStopArmed])
+  const requestStop = () => {
+    setStopArmed(!stopArmed)
+    if (stopArmed) void stopTurn()
+  }
   /** 输入框是否有焦点：目前只用于跟随键盘的快捷命令条（保留原行为）。 */
   const [, setComposerFocused] = useState(false)
   /** 附件横排的溢出提示（2026-11-10，390px 三件附件实拍：第二件被切掉一半且看不出能滑）。 */
@@ -314,10 +336,19 @@ export function ComposerSection(props: ComposerSectionProps) {
   }, [composerRef, fitComposer])
 
 
+  const delivery = canChoose ? (
+    <Button type="button" className="chat-delivery-options" aria-haspopup="menu"
+      aria-expanded={sendIntentOpen} aria-label="发送方式：默认排队，可选择插话或中断"
+      onClick={() => setSendIntentOpen(true)}>
+      发送方式<ChevronDownIcon width={13} height={13} />
+    </Button>
+  ) : null
   return (
     <>
       <div className="chat-composer">
         {queue.detail}
+        {turn.offline && (attachImages.length + attachFiles.length > 0) &&
+          <div className="chat-composer-hint" role="status">附件保留在草稿中，联网后请手动发送</div>}
         {quoted !== undefined && (
           <div className="chat-quote-bar" role="note" aria-label="引用消息">
             <span className="chat-quote-text">{truncate(quoted, 20)}</span>
@@ -326,13 +357,9 @@ export function ComposerSection(props: ComposerSectionProps) {
             </Button>
           </div>
         )}
-        {/*
-          已认领的命令：**单独一行，和引用条/附件条同一族**。
-          2026-11-12 用户：「输入框加入斜杠命令之后，排版很奇怪」。
-          原因是 chip 原来和 textarea 在同一个 flex 行里并排，chip 一占宽度，输入框就只剩
-          几十像素宽 —— 占位符被挤成竖排（「输入命/令参/数，回/车执行」），框跟着一起长高。
-          挪到上面一行之后，输入框永远是整行宽度，占位符也换成了这条命令自己的参数提示。
-        */}
+        {claimedCommand === undefined && /^\/[^\s/]*$/.test(input) && (
+          <CommandPicker inline commands={commands} query={input} retry={commandApi.retry} pick={claimCommand} />
+        )}
         {claimedCommand !== undefined && (
           <div className="chat-command-bar" role="note" aria-label="待发送命令">
             <span className="chat-command-chip">
@@ -415,23 +442,12 @@ export function ComposerSection(props: ComposerSectionProps) {
         {voice.open && (
           <div className="chat-voice-live">
             <p className="chat-voice-live-text" role="status" aria-live="polite">
-              {voice.partial === '' ? voice.statusText : voice.partial}
+              {voice.phase === 'transcribing' ? '正在转写…' : voice.partial === '' ? voice.statusText : voice.partial}
             </p>
 
           </div>
-        )}        <div className="chat-inputbar">
-          <Button
-            type="button"
-            className="chat-attach-btn"
-            aria-label="添加内容"
-            aria-haspopup="dialog"
-            onClick={() => { setPlusOpen(true) }}
-          >
-            <PlusIcon width={16} height={16} />
-          </Button>
-          {/* 命令 chip 摆在输入框**里面**（边框和背景挪到 .chat-field 上）：与输入框
-              同一条中心线垂直居中，输入框被挤窄/长高都跟着走，不会像并排摆时那样把
-              框压扁，也不会像单独一行那样把输入区顶起来。 */}
+        )}
+        <div className="chat-inputbar">
           <div
             className="chat-field"
             data-voice={voice.open ? voice.phase : undefined}
@@ -481,15 +497,9 @@ export function ComposerSection(props: ComposerSectionProps) {
             enterKeyHint={mobileEnterToSend ? 'send' : 'enter'}
             onChange={(event) => {
               const value = event.target.value
-              // 手动敲 `/命令名 ` 也算认领：桌面端同样把命令词收成 chip，参数留在后面。
-              const typed = claimedCommand === undefined
-                ? /^\/([A-Za-z][\w-]*)[ \u00a0]+([\s\S]*)$/.exec(value)
-                : null
-              if (typed !== null && commands?.some(command => command.name === typed[1]) === true) {
-                claimCommand(typed[1] ?? '', typed[2] ?? '')
-                return
-              }
-              setInput(value)
+              const typed = claimedCommand === undefined && typedCommand(commands, value)
+              if (typed) claimCommand(typed.name, typed.argument)
+              else setInput(value)
             }}
             onFocus={() => { setComposerFocused(true) }}
             onBlur={() => { setComposerFocused(false) }}
@@ -503,40 +513,44 @@ export function ComposerSection(props: ComposerSectionProps) {
             onKeyDown={(event) => {
               // isComposing: skip Enter while a Chinese IME is composing, so
               // confirming a candidate never fires a send mid-composition.
-              if (mobileEnterToSend && event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+              if (mobileEnterToSend && event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                 event.preventDefault()
                 void send()
               }
             }}
           />
           {/* 麦克风常驻：空框时带底色（一眼看得见），有字时退成次要灰，不抢发送键。 */}
-          <Button
-            type="button"
-            className="chat-mic"
-            aria-label="语音输入"
-            onClick={voice.start}
-          >
-            <MicIcon width={16} height={16} />
-          </Button>
+
           </>
           )}
           </div>
+          <Button
+            type="button"
+            className="chat-attach-btn"
+            aria-label="添加内容"
+            aria-haspopup="dialog"
+            onClick={() => { setPlusOpen(true) }}
+          >
+            <PlusIcon width={20} height={20} />
+          </Button>
+          {props.meta?.modelButton}
+          {!voice.open && (
+            <Button
+              type="button"
+              className="chat-mic"
+              aria-label="语音输入"
+              onClick={voice.start}
+            >
+              <MicIcon width={20} height={20} />
+            </Button>
+          )}
           {running && !primaryStops && (
             <Button
               type="button"
               className={stopArmed ? 'chat-stop-mini chat-stop-mini-armed' : 'chat-stop-mini'}
               aria-label={stopping ? '停止中' : stopArmed ? '确认停止' : '停止'}
               disabled={stopping}
-              onClick={() => {
-                if (!stopArmed) {
-                  // 第一拍只是「举枪」：2.5 秒没人再点就收回，什么都不会发生。
-                  setStopArmed(true)
-                  window.setTimeout(() => { setStopArmed(false) }, 2_500)
-                  return
-                }
-                setStopArmed(false)
-                void stopTurn()
-              }}
+              onClick={requestStop}
             >
               {stopArmed ? (
                 <span className="chat-stop-mini-text">确认</span>
@@ -553,15 +567,15 @@ export function ComposerSection(props: ComposerSectionProps) {
               ? 'chat-send chat-send-stop'
               : running ? 'chat-send chat-send-queued' : 'chat-send'}
             {...(primaryStops
-              ? { 'aria-label': stopping ? '停止中' : '停止' }
+              ? { 'aria-label': stopping ? '停止中' : stopArmed ? '确认停止' : '停止' }
               : { 'aria-label': running ? '排队发送' : '发送' })}
             disabled={primaryStops ? stopping : sending || draftEmpty}
             onPointerDown={() => {
               // F3: long-press opens the delivery-intent sheet. A plain tap keeps
               // today's behavior (queue), so nothing changes for users who never
               // discover the long-press.
-              if (primaryStops) return
               sendHoldFiredRef.current = false
+              if (!canChoose) return
               if (sendHoldTimerRef.current !== undefined) window.clearTimeout(sendHoldTimerRef.current)
               sendHoldTimerRef.current = window.setTimeout(() => {
                 sendHoldTimerRef.current = undefined
@@ -569,47 +583,31 @@ export function ComposerSection(props: ComposerSectionProps) {
                 setSendIntentOpen(true)
               }, 500)
             }}
-            onPointerUp={() => {
-              if (sendHoldTimerRef.current !== undefined) {
-                window.clearTimeout(sendHoldTimerRef.current)
-                sendHoldTimerRef.current = undefined
-              }
-            }}
-            onPointerCancel={() => {
-              if (sendHoldTimerRef.current !== undefined) {
-                window.clearTimeout(sendHoldTimerRef.current)
-                sendHoldTimerRef.current = undefined
-              }
-            }}
-            onPointerLeave={() => {
-              if (sendHoldTimerRef.current !== undefined) {
-                window.clearTimeout(sendHoldTimerRef.current)
-                sendHoldTimerRef.current = undefined
-              }
-            }}
+            onPointerUp={cancelHold}
+            onPointerCancel={cancelHold}
+            onPointerLeave={cancelHold}
             onClick={() => {
-              if (primaryStops) { void stopTurn(); return }
-              // The long-press already opened the sheet; its click must not also
-              // send a plain queue message.
               if (sendHoldFiredRef.current) { sendHoldFiredRef.current = false; return }
+              if (primaryStops) { requestStop(); return }
               void send()
             }}
           >
             {/* 三种形态必须一眼可辨：发送（纸飞机）／排队（胶囊上写「排队」）／停止（方块）。
                 排队态原来是「纸飞机 + 角上一只小钟」，既挤又看不出什么意思；直接写字最省解释。 */}
-            {primaryStops ? (
+            {primaryStops && stopArmed ? <span className="chat-stop-mini-text">确认</span> : primaryStops ? (
               <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
                 <rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor" />
               </svg>
             ) : running ? (
               <span className="chat-send-queuedText" aria-hidden="true">排队</span>
             ) : (
-              <SendIcon width={16} height={16} />
+              <SendIcon width={21} height={21} />
             )}
           </Button>
         </div>
       </div>
-      {sendIntentOpen && (
+      {props.meta ? props.meta.renderMeta(delivery) : delivery}
+      {canChoose && sendIntentOpen && (
         <Sheet title="怎么发送" onClose={() => { setSendIntentOpen(false) }}>
           {/* 三档语义按宿主能力如实写：排队/插话是宿主模式，"中断并发送"是两次调用
               的组合（先 cancel 再 queue），所以它单独一行说明代价。 */}
@@ -644,7 +642,7 @@ export function ComposerSection(props: ComposerSectionProps) {
             >
               <span className="sheet-option-copy">
                 <span className="sheet-option-title">中断并发送</span>
-                <span className="sheet-option-desc">先停掉当前这轮，再发这条</span>
+                <span className="sheet-option-desc">先请求停止本轮。未确认停止时，新消息仍会排队</span>
               </span>
             </Button>
           </div>

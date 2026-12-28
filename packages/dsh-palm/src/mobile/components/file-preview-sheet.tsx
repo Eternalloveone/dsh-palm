@@ -106,12 +106,14 @@ export function FilePreviewSheet({ path, sessionId, onClose }: FilePreviewSheetP
    * 一份 markdown 就该像文档；要看原文（比如核对表格源码）再点一下切过去。
    * 换文件时复位，别让上一次的选择带到下一份文件。
    */
+  const [wrap, setWrap] = useState(true)
   const [sourceView, setSourceView] = useState(false)
 
   useEffect(() => {
     let alive = true
     setState({ status: 'loading' })
     setSourceView(false)
+    setWrap(true)
     readFile(readPathOf(path), sessionId).then(
       (preview) => { if (alive) setState({ status: 'ready', preview }) },
       (error: unknown) => {
@@ -139,6 +141,9 @@ export function FilePreviewSheet({ path, sessionId, onClose }: FilePreviewSheetP
       {ready !== null && (
         <>
           <div className="fp-actions">
+            {ready.kind === 'text' && ((!markdown && !isHtmlPath(ready.path)) || sourceView) && (
+              <Button type="button" className="file-wrap" aria-pressed={wrap} onClick={() => setWrap(value => !value)}>自动换行</Button>
+            )}
             <span className="fp-path" title={ready.path}>{ready.path}</span>
             {markdown && (
               <Button
@@ -163,7 +168,9 @@ export function FilePreviewSheet({ path, sessionId, onClose }: FilePreviewSheetP
               <img className="fp-image" src={ready.dataUrl} alt={ready.name} draggable={false} />
             </div>
           ) : (
-            <TextPreview path={ready.path} text={ready.text} source={sourceView} />
+            <div className="fp-document" data-overflow={wrap ? 'wrap' : 'scroll'}>
+              <TextPreview path={ready.path} text={ready.text} source={sourceView} />
+            </div>
           )}
         </>
       )}

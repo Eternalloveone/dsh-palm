@@ -1,8 +1,7 @@
 /**
  * 会话内搜索的**落点机制**：屏幕上有哪些高亮、跳到哪一格、计数怎么算。
  *
- * 从 `ChatView` 搬出来的（S4 第一刀）：这一组逻辑只跟"DOM 里的 `.chat-search-mark`"
- * 打交道，与消息折叠、回合判定无关，是 ChatView 里最独立的一块。
+ * 短列表用实际高亮节点。窗口化后，命中按已载入的可见正文计，按行身份挂载目标。
  *
  * 三条口径，历次错位都出在这三处：
  *
@@ -18,6 +17,8 @@ import { useCallback, useEffect, useMemo, useRef, type Dispatch, type MutableRef
 import type { RenderMessage } from '../../../render/messages.ts'
 import { locateIntentFor } from '../../../session/locate-intent.ts'
 import type { SearchHit } from '../lib/chat-search-match.ts'
+import { alignLocalHitIndex, localSearchHits, type LocalSearchHit } from '../lib/local-search-hits.ts'
+import { WINDOW_MIN_ROWS } from './use-row-window.ts'
 
 /** 屏幕上的一处高亮。 */
 export interface RenderedMatch {
@@ -25,6 +26,11 @@ export interface RenderedMatch {
   messageId: string
   partId: string
   offset: number
+}
+
+/** 选取就近命中和滚动居中采用同一视口口径。双帧滚动后需按新布局重新测量。 */
+function searchViewport(box: HTMLElement) {
+  return { top: box.getBoundingClientRect().top, height: box.clientHeight }
 }
 
 export interface SearchMarksDeps {
@@ -47,6 +53,7 @@ export interface SearchMarksDeps {
   chatSearchComplete: boolean
   /** 「上一个」在边界触发的那次翻页是否刚落地。 */
   pendingPrevPageRef: MutableRefObject<boolean>
+  locateSeq: (seq: number, turn?: number, partId?: string, occurrence?: number, messageId?: string) => void
 }
 
 export interface SearchMarks {
@@ -63,8 +70,19 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
   const {
     scrollerRef, scrollToTarget, messages, rowCoversSeq, sessionId,
     chatHitQuery, chatSearchAt, setChatSearchAt, chatMarkTotal, setChatMarkTotal,
-    chatSearchHits, chatSearchMatched, chatSearchComplete, pendingPrevPageRef,
+    chatSearchHits, chatSearchMatched, chatSearchComplete, pendingPrevPageRef, locateSeq,
   } = deps
+  const local = useMemo(() => chatHitQuery && messages.length > WINDOW_MIN_ROWS
+    ? localSearchHits(messages, chatHitQuery) : [], [chatHitQuery, messages])
+  const active = useRef<LocalSearchHit | undefined>(undefined)
+  const gotoLocal = useCallback((index: number) => {
+    const hit = local[index]
+    if (!hit) return false
+    active.current = hit
+    setChatSearchAt(index)
+    locateSeq(hit.rowSeq, undefined, hit.partId, hit.occurrence, hit.rowId)
+    return true
+  }, [local, locateSeq, setChatSearchAt])
 
   // 会话内搜索的**唯一坐标系**：屏幕上的高亮节点。
   //
@@ -122,7 +140,8 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
       // 不用 element.scrollIntoView：真机上它经常滚的是**外层文档**（或 smooth 被忽略），
       // 容器纹丝不动 —— 实测「点下一个高亮坐标一个像素都没变」。直接写容器的 scrollTop。
       const rect = node.getBoundingClientRect()
-      const delta = rect.top - box.getBoundingClientRect().top - box.clientHeight / 2 + rect.height / 2
+      const view = searchViewport(box)
+      const delta = rect.top - view.top - view.height / 2 + rect.height / 2
       const target = Math.max(0, box.scrollTop + delta)
       scrollToTarget(target, { smooth: true })   // K4 唯一入口：平滑回声由它认领
     }
@@ -175,10 +194,8 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
   const jumpToRenderedMark = useCallback((): boolean => {
     const hits = chatSearchHits
     const scroller = scrollerRef.current
-    const height = scroller?.clientHeight ?? 0
-    const anchor = scroller !== undefined && height > 0
-      ? scroller.getBoundingClientRect().top + height * 0.35
-      : undefined
+    const view = scroller && searchViewport(scroller)
+    const anchor = view && view.height > 0 ? view.top + view.height * 0.35 : undefined
     if (hits.length > 0) {
       const candidates = hits
         .map((hit, index) => ({ index, mark: markOfHit(hit) }))
@@ -211,14 +228,13 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
 
   /** 「上一个/下一个」：在屏幕上真实存在的高亮之间走一格（同一行内也逐格走）。 */
   const stepRenderedMark = useCallback((direction: 'next' | 'prev'): boolean => {
-    const matches = renderedMatches()
-    if (matches.length === 0) return false
-    const current = Math.min(Math.max(chatSearchAt, 0), matches.length - 1)
-    const index = direction === 'next'
-      ? (current + 1) % matches.length
-      : (current - 1 + matches.length) % matches.length
-    return gotoRenderedMatch(matches[index], index)
-  }, [chatSearchAt, gotoRenderedMatch, renderedMatches])
+    const matches = local.length ? [] : renderedMatches()
+    const total = local.length || matches.length
+    if (!total) return false
+    const current = Math.min(Math.max(chatSearchAt, 0), total - 1)
+    const index = (current + (direction === 'next' ? 1 : -1) + total) % total
+    return local.length ? gotoLocal(index) : gotoRenderedMatch(matches[index], index)
+  }, [chatSearchAt, gotoRenderedMatch, renderedMatches, local, gotoLocal])
 
   /**
    * 搜索条上的计数：**屏幕上渲染出来的高亮**当分子主体。
@@ -226,7 +242,7 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
    * - `+`：索引覆盖不完整（数不全）时才有，表示"还有没数到的"。
    */
   const searchView = useMemo(() => {
-    const rendered = chatMarkTotal
+    const rendered = local.length || chatMarkTotal
     // 计数口径 = **屏幕上的高亮**（分母也是它）：屏幕上有几处就显示几处，
     // 与画面一一对应、绝不含过程/思考/工具（那些不产生 mark）。
     // 屏幕之外还有命中（索引总数更大）时，分母带 `+` 说明"还有没显示出来的"。
@@ -242,7 +258,7 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
       at: Math.min(Math.max(chatSearchAt, 0), rendered - 1),
       more: external > rendered || chatSearchComplete !== true,
     }
-  }, [chatMarkTotal, chatSearchAt, chatSearchMatched, chatSearchComplete, chatSearchHits.length])
+  }, [local.length, chatMarkTotal, chatSearchAt, chatSearchMatched, chatSearchComplete, chatSearchHits.length])
 
   /** 首页点进来时，把落点对齐到用户点的那一处（按渲染出来的坐标找）。 */
   const markIndexForIntent = useCallback((matches: readonly RenderedMatch[], intent: { messageId?: string; seq?: number }): number => {
@@ -267,7 +283,36 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
     const term = chatHitQuery
     if (term === '') {
       autoJumpedTermRef.current = ''
+      active.current = undefined
+      pendingPrevPageRef.current = false
       setChatMarkTotal(0)
+      return
+    }
+    if (local.length) {
+      setChatMarkTotal(local.length)
+      const identity = sessionId + '\0' + term
+      const prior = active.current
+      const at = prior && autoJumpedTermRef.current === identity
+        ? local.findIndex(hit => hit.rowId === prior.rowId && hit.occurrence === prior.occurrence) : -1
+      if (at >= 0) {
+        if (pendingPrevPageRef.current && at > 0) {
+          pendingPrevPageRef.current = false
+          gotoLocal(at - 1)
+        } else if (chatSearchAt !== at) setChatSearchAt(at)
+        return
+      }
+      autoJumpedTermRef.current = identity
+      const exact = alignLocalHitIndex(local, locateIntentFor(sessionId), term)
+      // 首页已经指定了命中。旧窗口马上要换页，读取旧高亮只会多触发一次布局。
+      if (exact >= 0) {
+        gotoLocal(exact)
+        return
+      }
+      const box = scrollerRef.current
+      const top = box ? box.getBoundingClientRect().top : 0
+      const nearby = renderedMatches().find(match => match.mark.getBoundingClientRect().bottom > top)
+      const visible = nearby ? local.findIndex(hit => hit.rowId === nearby.messageId && hit.occurrence === nearby.offset) : -1
+      gotoLocal(Math.max(0, visible))
       return
     }
     const matches = renderedMatches()
@@ -290,7 +335,7 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
       return
     }
     jumpToRenderedMark()
-  }, [chatHitQuery, chatSearchAt, chatSearchHits.length, messages, renderedMatches, gotoRenderedMatch, jumpToRenderedMark, markIndexForIntent, sessionId, setChatMarkTotal, setChatSearchAt])
+  }, [chatHitQuery, chatSearchAt, chatSearchHits.length, messages, renderedMatches, gotoRenderedMatch, jumpToRenderedMark, markIndexForIntent, sessionId, setChatMarkTotal, setChatSearchAt, local, gotoLocal, pendingPrevPageRef, scrollerRef])
 
   /**
    * 计数跟着 DOM 变：渲染是分批的（先一行、再整段、再展开），只靠"词变了"那一次
@@ -302,6 +347,7 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
       setChatMarkTotal(0)
       return
     }
+    if (local.length) return
     const sync = (): void => {
       setChatMarkTotal(previous => {
         const next = renderedMatches().length
@@ -327,7 +373,7 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
     const observer = new MutationObserver(schedule)
     observer.observe(scroller, { childList: true, subtree: true })
     return () => { observer.disconnect() }
-  }, [chatHitQuery, renderedMatches, scrollerRef, setChatMarkTotal])
+  }, [chatHitQuery, renderedMatches, scrollerRef, setChatMarkTotal, local.length])
 
   /**
    * 「上一个」在边界触发的那次翻页落地了：落到**新增区域的最早一处**。
@@ -335,14 +381,14 @@ export function useSearchMarks(deps: SearchMarksDeps): SearchMarks {
    * 应该是 14/29 这一侧，而不是绕回 29/29。）
    */
   useEffect(() => {
-    if (!pendingPrevPageRef.current) return
+    if (local.length || !pendingPrevPageRef.current) return
     const matches = renderedMatches()
     if (matches.length === 0) return
     pendingPrevPageRef.current = false
     // 让"每个词自动跳一次"的记账保持，避免自动落点再抢一次焦点。
     autoJumpedTermRef.current = chatHitQuery
     gotoRenderedMatch(matches[0], 0)
-  }, [messages, chatHitQuery, renderedMatches, gotoRenderedMatch, pendingPrevPageRef])
+  }, [messages, chatHitQuery, renderedMatches, gotoRenderedMatch, pendingPrevPageRef, local.length])
 
   return { renderedMatches, gotoRenderedMatch, markOfHit, jumpToRenderedMark, stepRenderedMark, searchView }
 }

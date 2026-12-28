@@ -10,7 +10,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ChatEmptyView, EMPTY_CHIPS } from './chat-empty.tsx'
 
-afterEach(() => { cleanup() })
+afterEach(() => { cleanup(); localStorage.clear() })
 
 describe('空会话首屏', () => {
   it('顶栏仍是三元素，正文是 56px 方块 + 说点什么开始 + 三个示例', () => {
@@ -52,6 +52,22 @@ describe('空会话首屏', () => {
     expect(screen.queryByRole('menuitem', { name: /这一轮的产物/ })).toBeNull()
     expect(screen.queryByRole('menuitem', { name: /在本会话内搜索/ })).toBeNull()
     expect(screen.queryByRole('menuitem', { name: /导出会话/ })).toBeNull()
+  })
+
+  it('输入法选词回车不能发出首句，工作区切换保留各自草稿', () => {
+    const send = vi.fn()
+    const view = (key: string) => <ChatEmptyView key={key} draftKey={key} title="新会话" onStartSession={send} />
+    const { rerender } = render(view('empty-a'))
+    const input = () => screen.getByRole('textbox') as HTMLTextAreaElement
+    fireEvent.change(input(), { target: { value: '选词中' } })
+    fireEvent.keyDown(input(), { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(input(), { key: 'Enter', keyCode: 229 })
+    expect(send).not.toHaveBeenCalled()
+    rerender(view('empty-b'))
+    expect(input().value).toBe('')
+    fireEvent.change(input(), { target: { value: '另一个工作区' } })
+    rerender(view('empty-a'))
+    expect(input().value).toBe('选词中')
   })
 
   it('发送失败把原因说出来，输入内容不丢', async () => {

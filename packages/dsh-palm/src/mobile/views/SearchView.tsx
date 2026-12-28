@@ -1,24 +1,10 @@
-/**
- * ② 搜索（独立页面，P6 第 ② 屏迁移；2026-11-08 按总览图「8 · 搜索」统一版式）。
- *
- * 原来会话列表/工作区首页各有一个页内搜索框：一处只能看标题，一处把结果和
- * 工作区花名册挤在同一屏。这一屏把「找东西」单独拿出来，回答一个问题：
- * **我要的那句话在哪个会话里？**
- *
- * 版式（总览图 8 格）：进页自动聚焦 → 一个搜索框（32 高、无描边）→ 命中列表，
- * 片段里的关键词用强调色高亮。数据由 App 注入（`search` 属性）：宿主索引
- * （`mobile.search`）为主，索引还没建好时 App 自己退回旧入口 `mobile.searchAll` ——
- * 本视图不直连 api.ts / mux.ts，也不自己造 RPC。命中的片段、seq、messageId 都是
- * 宿主给的，没有片段就只显示标题，绝不补一段编造的正文。
- *
- * @module dsh-palm/mobile/views/SearchView
- */
+/** Search across sessions. Keep source coordinates intact for navigation. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { searchLayout } from '../layouts/screens.ts'
 import { SlotLayout } from '../ui/slot-layout.tsx'
 import { EmptyState } from '../ui/empty-state.tsx'
 import { ErrorNote } from '../ui/error-note.tsx'
-import { IconButton } from '../ui/primitives.tsx'
+import { Button, IconButton } from '../ui/primitives.tsx'
 import { Highlight, SpecGroup, SpecGroupHead, SpecRow, SpecSearch } from './screen-spec.tsx'
 import { SearchIcon } from '../components/icons.tsx'
 import { errorText } from '../shared/error-text.ts'
@@ -32,6 +18,7 @@ export interface SearchHit {
   title?: string
   /** 命中处的正文片段；标题命中可能为空 —— 空就不渲染这一行。 */
   snippet?: string
+  ranges?: [number, number][]
   /** 命中的消息 seq：点进去直接滚到那一条。 */
   seq?: number
   messageId?: string
@@ -53,6 +40,9 @@ export interface SearchPage {
   items: readonly SearchHit[]
   hasMore?: boolean
   partial?: boolean
+  cursor?: string | number
+  available?: boolean
+  progress?: string
 }
 
 export interface SearchViewProps {
@@ -60,12 +50,13 @@ export interface SearchViewProps {
    * 宿主检索（App 注入）：关键词 → 命中。
    * 给了 signal 时调用方应中断上一次请求，避免旧结果覆盖新词。
    */
-  search(term: string, signal?: AbortSignal): Promise<SearchPage>
+  search(term: string, signal?: AbortSignal, cursor?: string | number): Promise<SearchPage>
   onBack(): void
   /** 点一条结果：交给 App 打开会话并定位到命中的那条消息。 */
   onPick(hit: SearchHit, term: string): void
   /** 进入页面时带上的关键词（从别处带着词进来时）。 */
   initialTerm?: string
+  resume?: { current: { term: string; selected: number; page: SearchPage } | undefined }
 }
 
 /** 输入后等这么久再发请求：吃掉连续键入，又不至于让用户觉得没反应。 */
@@ -73,24 +64,34 @@ export const SEARCH_DEBOUNCE_MS = 150
 
 type SearchStatus = 'idle' | 'typing' | 'searching' | 'ready' | 'error'
 
-/** 一条结果的稳定 key：同一会话可能命中多条消息。 */
-function hitKey(hit: SearchHit, index: number): string {
-  return `${hit.sessionId}:${hit.seq ?? ''}:${hit.messageId ?? ''}:${hit.kind}:${index}`
+/** 后续页可以把前面的标题或摘要升级为可定位的消息，保留阅读顺序。 */
+function mergeHits(current: readonly SearchHit[], next: readonly SearchHit[]) {
+  const rank = (hit: SearchHit) => hit.seq !== undefined ? 2 : hit.kind === 'message' ? 1 : 0
+  const byId = new Map(current.map(hit => [hit.sessionId, hit]))
+  for (const hit of next) {
+    const old = byId.get(hit.sessionId)
+    if (!old || rank(hit) > rank(old)) byId.set(hit.sessionId, hit)
+  }
+  return [...byId.values()]
 }
-
-/**
- * 渲染搜索页。
- *
- * @param props - 检索能力、返回与点选回调
- * @returns 搜索独立页
- */
-export function SearchView({ search, onBack, onPick, initialTerm = '' }: SearchViewProps) {
+/** Only transform table previews. Highlight offsets belong to the original string. */
+export function snippetText(text: string) {
+  if (!/\|\s*:?-{3,}:?\s*\|/.test(text)) return text
+  return text.replace(/(?<!\\)\|(?:\s*:?-{3,}:?\s*\|)+/g, ' · ')
+    .replace(/(?<!\\)\|/g, ' · ').replace(/\\\|/g, '|')
+    .replace(/(?:\s*·\s*)+/g, ' · ').replace(/^\s*·|·\s*$/g, '').trim()
+}
+export function SearchView({ search, onBack, onPick, resume, initialTerm = resume?.current?.term ?? '' }: SearchViewProps) {
+  const body = useRef<HTMLDivElement>(null)
+  const restored = useRef(resume?.current)
   const [term, setTerm] = useState(initialTerm)
   /** 中文输入法组词中：拼音字母不能当关键词打到宿主。 */
   const [composing, setComposing] = useState(false)
   const [status, setStatus] = useState<SearchStatus>('idle')
-  const [hits, setHits] = useState<readonly SearchHit[]>([])
-  const [partial, setPartial] = useState(false)
+  const [result, setResult] = useState<SearchPage>({ items: [] })
+  const [loadingMore, setLoadingMore] = useState(false)
+  const active = useRef<AbortController | null>(null)
+  const { items: hits, partial, cursor, available, progress } = result
   const [errorMessage, setErrorMessage] = useState('')
   /** 重试信号：自增即重跑同一关键词。 */
   const [retryTick, setRetryTick] = useState(0)
@@ -98,49 +99,51 @@ export function SearchView({ search, onBack, onPick, initialTerm = '' }: SearchV
 
   // 进页面就聚焦：搜索页的全部意义就是让人立刻打字。
   useEffect(() => {
-    inputRef.current?.focus()
+    if (!restored.current) inputRef.current?.focus()
   }, [])
 
   useEffect(() => {
     const query = term.trim()
-    if (query === '') {
-      setStatus('idle')
-      setHits([])
-      setPartial(false)
-      return
-    }
-    // 组词中先不查：等 compositionend 拿到完整的中文词。
-    if (composing) {
-      setStatus('typing')
-      setHits([])
-      return
-    }
-    let cancelled = false
-    const controller = typeof AbortController === 'undefined' ? undefined : new AbortController()
+    setResult({ items: [] })
+    setLoadingMore(false)
+    setErrorMessage('')
+    if (query === '') { if (resume) resume.current = undefined; setStatus('idle'); return }
     setStatus('typing')
-    setHits([])
-    setPartial(false)
+    if (composing) return
+    const controller = new AbortController()
+    active.current = controller
+    if (restored.current?.term === query && !retryTick) {
+      const { selected, page } = restored.current
+      setResult(page)
+      setStatus('ready')
+      const timer = requestAnimationFrame(() => {
+        // Restore the selected row, including keyboard focus, even if a font or viewport changed.
+        body.current?.querySelectorAll<HTMLElement>('.palm-spec-row')[selected]?.focus()
+        restored.current = undefined
+      })
+      return () => { cancelAnimationFrame(timer); controller.abort() }
+    }
+    restored.current = undefined
+    if (resume) resume.current = undefined
     const timer = setTimeout(() => {
       setStatus('searching')
-      void search(query, controller?.signal).then(
+      void search(query, controller.signal).then(
         (page) => {
-          if (cancelled) return
-          setHits(page.items)
-          setPartial(page.partial === true)
+          if (controller.signal.aborted) return
+          setResult({ ...page, items: mergeHits([], page.items) })
           setStatus('ready')
         },
         (reason: unknown) => {
-          if (cancelled) return
+          if (controller.signal.aborted) return
           setErrorMessage(errorText(reason))
-          setHits([])
           setStatus('error')
         },
       )
     }, SEARCH_DEBOUNCE_MS)
     return () => {
-      cancelled = true
+      active.current = null
       clearTimeout(timer)
-      controller?.abort()
+      controller.abort()
     }
   }, [term, composing, search, retryTick])
 
@@ -152,8 +155,22 @@ export function SearchView({ search, onBack, onPick, initialTerm = '' }: SearchV
   const query = term.trim()
   const showIdle = status === 'idle'
   const showWaiting = status === 'typing' || status === 'searching'
-  const showEmpty = status === 'ready' && hits.length === 0
+  const showEmpty = status === 'ready' && hits.length === 0 && !partial && cursor === undefined
   const showList = status === 'ready' && hits.length > 0
+  const loadMore = async () => {
+    const controller = active.current
+    if (loadingMore || !controller || cursor === undefined) return
+    setLoadingMore(true)
+    setErrorMessage('')
+    try {
+      const next = await search(query, controller.signal, cursor)
+      if (!controller.signal.aborted) setResult({ ...next, items: mergeHits(hits, next.items) })
+    } catch (error) {
+      if (!controller.signal.aborted) setErrorMessage(errorText(error))
+    } finally {
+      if (!controller.signal.aborted) setLoadingMore(false)
+    }
+  }
 
   return (
     <SlotLayout
@@ -164,7 +181,7 @@ export function SearchView({ search, onBack, onPick, initialTerm = '' }: SearchV
           <>
             <header className="mobile-header">
               <div className="mobile-headerSlot">
-                <IconButton label="返回" className="mobile-back" onClick={onBack}>‹</IconButton>
+                <IconButton label="返回" className="mobile-back" onClick={() => { if (resume) resume.current = undefined; onBack() }}>‹</IconButton>
               </div>
               <h1 className="mobile-title">搜索</h1>
               <div className="mobile-headerSlot mobile-headerSlot-right" />
@@ -188,7 +205,7 @@ export function SearchView({ search, onBack, onPick, initialTerm = '' }: SearchV
           </>
         ),
         results: (
-          <div className="palm-spec-body">
+          <div className="palm-spec-body" ref={body}>
             {status === 'error' ? (
               <ErrorNote
                 message={errorMessage}
@@ -217,16 +234,25 @@ export function SearchView({ search, onBack, onPick, initialTerm = '' }: SearchV
               />
             ) : null}
 
+            {showList && resume?.current && (
+              <Button className="palm-action-secondary" onClick={() => setRetryTick(n => n + 1)}>刷新上次搜索</Button>
+            )}
+            {status === 'ready' && partial ? (
+              <p className="palm-spec-foot" role="status">
+                {available === false ? '宿主搜索暂不可用，仅显示本地索引结果。'
+                  : progress ? '宿主索引正在更新，结果可能不完整。' : '部分会话尚未覆盖，结果可能不完整。'}
+              </p>
+            ) : null}
             {showList ? (
               <>
                 <SpecGroupHead
-                  title={`找到 ${hits.length} 条`}
-                  note={partial ? '更早的会话可能没覆盖' : undefined}
+                  title={`找到 ${hits.length} 个会话`}
+                  note={cursor !== undefined ? '还有更多' : undefined}
                 />
                 <SpecGroup>
                   {hits.map((hit, index) => {
                     const title = hit.title !== undefined && hit.title !== '' ? hit.title : '未命名会话'
-                    const snippet = hit.snippet ?? ''
+                    const snippet = snippetText(hit.snippet ?? '')
                     const time = hit.updatedAt !== undefined && Number.isFinite(hit.updatedAt)
                       ? formatFullTime(hit.updatedAt)
                       : undefined
@@ -240,18 +266,30 @@ export function SearchView({ search, onBack, onPick, initialTerm = '' }: SearchV
                     ].join(' · ')
                     return (
                       <SpecRow
-                        key={hitKey(hit, index)}
+                        key={hit.sessionId}
                         lines={2}
-                        title={title}
-                        sub={snippet === '' ? undefined : <Highlight text={snippet} term={query} />}
+                        title={<Highlight text={title} term={query} />}
+                        sub={snippet === '' || (hit.kind === 'title' && snippet === title) ? undefined
+                          : <Highlight text={snippet} term={query} {...(snippet === hit.snippet && hit.ranges && { ranges: hit.ranges })} />}
                         meta={meta}
-                        value={time}
-                        onClick={() => { onPick(hit, query) }}
+                        value={<><span>{time}</span><span className="search-open" aria-hidden>打开会话 ›</span></>}
+                        onClick={() => {
+                          if (resume) resume.current = { term: query, selected: index, page: result }
+                          onPick(hit, query)
+                        }}
                       />
                     )
                   })}
                 </SpecGroup>
               </>
+            ) : null}
+            {status === 'ready' && errorMessage ? (
+              <ErrorNote message={errorMessage} retryLabel="重新搜索" onRetry={() => setRetryTick(n => n + 1)} />
+            ) : null}
+            {status === 'ready' && cursor !== undefined ? (
+              <Button className="palm-action-secondary" disabled={loadingMore} onClick={() => { void loadMore() }}>
+                {loadingMore ? '正在加载…' : errorMessage ? '重试本页' : '加载更多'}
+              </Button>
             ) : null}
           </div>
         ),

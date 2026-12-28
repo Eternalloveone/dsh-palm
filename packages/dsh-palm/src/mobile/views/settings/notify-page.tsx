@@ -12,6 +12,9 @@ export interface NotifyPageProps {
   inboxStats: DeliveryStatsView | undefined
   inboxDeliveries: DeliveryRecordView[] | undefined
   inboxBusy: boolean
+  inboxFailed?: boolean
+  inboxTime?: string
+  retryInbox?: () => void
   inbox: NotifyEventView[]
   locateProps: (id: string) => Record<string, string>
   notifyPermission: NotificationPermission | 'unsupported'
@@ -66,7 +69,7 @@ const INBOX_KIND_LABEL: Record<string, string> = {
 }
 
 export function NotifyPage({
-  setNotifyOpen, inboxStats, inboxDeliveries, inboxBusy, inbox, locateProps,
+  setNotifyOpen, inboxStats, inboxDeliveries, inboxBusy, inboxFailed, inboxTime, retryInbox, inbox, locateProps,
   notifyPermission, notifyDesc, notifyBusy, handleNotifyClick, notifyConfig, kindsOn, handleKindToggle,
   wxpusherSpt, setWxpusherSpt, serverchanKey, setServerchanKey, barkKey, setBarkKey,
   tgToken, setTgToken, tgChatId, setTgChatId, pushplusToken, setPushplusToken,
@@ -84,7 +87,50 @@ export function NotifyPage({
           <h1 className="mobile-title">通知</h1>
           <div className="mobile-headerSlot mobile-headerSlot-right" />
         </header>
-        <div className="mobile-scroll">
+        <div className="mobile-scroll notify-center">
+          <div className="settings-card">
+            <div className="settings-cardHead">
+              <span className="settings-cardTitle">最近通知</span>
+            </div>
+            {inboxFailed && <div className="settings-cardHead" role="alert">
+              <span>通知读取失败{inboxTime ? ' · 上次更新 ' + inboxTime : ''}</span>
+              <Button type="button" className="palm-action-secondary" onClick={retryInbox}>重试</Button>
+            </div>}
+            {inboxBusy ? (
+              <p className="settings-note">加载中…</p>
+            ) : inboxFailed && !inbox.length ? null : inbox.length === 0 ? (
+              <p className="settings-note">暂无通知——任务完成或长回复结束时，这里会留下记录可回看。</p>
+            ) : (
+              <div className="settings-inbox">
+                {inbox.slice(0, 20).map(item => (
+                  <Button
+                    type="button"
+                    key={item.id}
+                    className="settings-inboxRow"
+                    onClick={() => {
+                      // 通知里不一定带 workspaceId（宿主没给时就空）：以前这种行是
+                      // disabled 的，点了没反应。现在照样能跳——没工作区就只带会话 id，
+                      // 反而不要把空的 workspace 参数写进去（会被当成「未分组」）。
+                      const url = new URL(window.location.href)
+                      if (item.workspaceId === undefined || item.workspaceId === '') url.searchParams.delete('workspace')
+                      else url.searchParams.set('workspace', item.workspaceId)
+                      url.searchParams.set('session', item.sessionId)
+                      window.location.href = `${url.pathname}${url.search}`
+                    }}
+                  >
+                    <span className="settings-inboxLine">
+                      <span className={`settings-inboxKind settings-inboxKind-${item.kind}`}>
+                        {INBOX_KIND_LABEL[item.kind] ?? '回复'}
+                      </span>
+                      <span className="settings-inboxTitle">{item.title}</span>
+                      <span className="settings-inboxTime">{formatInboxTime(item.ts)}</span>
+                    </span>
+                    <span className="card-desc">{item.body}</span>
+                  </Button>
+                ))}
+              </div>
+            )}
+          </div>
           {/* 引导：三种通道怎么选（先看这里） */}
           <div className="settings-card">
             <div className="settings-cardHead">
@@ -129,65 +175,19 @@ export function NotifyPage({
           )}
 
           {/* 最近通知：主机的判定记录（错过即丢的兜底） */}
-          <div className="settings-card">
-            <div className="settings-cardHead">
-              <span className="settings-cardTitle">最近通知</span>
-            </div>
-            {inboxBusy ? (
-              <p className="settings-note">加载中…</p>
-            ) : inbox.length === 0 ? (
-              <p className="settings-note">暂无通知——任务完成或长回复结束时，这里会留下记录可回看。</p>
-            ) : (
-              <div className="settings-inbox">
-                {inbox.slice(0, 20).map(item => (
-                  <Button
-                    type="button"
-                    key={item.id}
-                    className="settings-inboxRow"
-                    onClick={() => {
-                      // 通知里不一定带 workspaceId（宿主没给时就空）：以前这种行是
-                      // disabled 的，点了没反应。现在照样能跳——没工作区就只带会话 id，
-                      // 反而不要把空的 workspace 参数写进去（会被当成「未分组」）。
-                      const url = new URL(window.location.href)
-                      if (item.workspaceId === undefined || item.workspaceId === '') url.searchParams.delete('workspace')
-                      else url.searchParams.set('workspace', item.workspaceId)
-                      url.searchParams.set('session', item.sessionId)
-                      window.location.href = `${url.pathname}${url.search}`
-                    }}
-                  >
-                    <span className="settings-inboxLine">
-                      <span className={`settings-inboxKind settings-inboxKind-${item.kind}`}>
-                        {INBOX_KIND_LABEL[item.kind] ?? '回复'}
-                      </span>
-                      <span className="settings-inboxTitle">{item.title}</span>
-                      <span className="settings-inboxTime">{formatInboxTime(item.ts)}</span>
-                    </span>
-                    <span className="card-desc">{item.body}</span>
-                  </Button>
-                ))}
-              </div>
-            )}
-          </div>
+
 
           {/* L1 浏览器通知（页内提醒） */}
           <div className="settings-card" {...locateProps('notify-browser')}>
             <div className="settings-cardHead">
               <span className="settings-cardTitle">浏览器通知</span>
-              <ScopeBadge scope="sync" />
+              <ScopeBadge scope="phone" />
             </div>
             <div className="settings-field">
-              <div className="settings-fieldHead">
-                <span className="settings-fieldLabel">启用</span>
-              </div>
-              <Button
-                type="button"
-                role="switch"
-                aria-label="浏览器通知"
-                aria-checked={notifyPermission === 'granted'}
-                className={`settings-switch${notifyPermission === 'granted' ? ' settings-switch-on' : ''}`}
-                disabled={notifyBusy}
-                onClick={() => { void handleNotifyClick() }}
-              />
+              {notifyPermission === 'default' && (
+                <Button type="button" className="palm-action-secondary" disabled={notifyBusy}
+                  onClick={() => { void handleNotifyClick() }}>{notifyBusy ? '正在请求…' : '授权浏览器通知'}</Button>
+              )}
               <p className="settings-fieldDesc">{notifyDesc}</p>
             </div>
           </div>

@@ -1,17 +1,7 @@
-/**
- * 输入区元信息行（C 案）：左边一枚「模型 │ 权限」胶囊，右边纯展示状态。
- *
- * 旧的浮起多 pill 行把模型、权限、上下文环拆成三个并排入口，既占高度，也和
- * C 案的底部三行（队列 / 输入 / 元信息）对不上。现在左边只有一个可点区域，
- * 点开是同一块「模型与权限」面板；右边只读：状态词（`空闲` / `运行中`）＋
- * 小圆环与上下文百分比。
- *
- * 右侧**不再有计时**：同一屏的计时只在任务头状态条里（`ui/status-strip.tsx`）；
- * 运行态已经由输入框右侧的红色停止键表达，这里再走一个 mm:ss 就是重复。
- */
+/** 编辑器工具行提供模型切换，权限与上下文独立显示。三个弹层互斥。 */
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { SessionModels } from '../../../../api-proxy-types'
-import { CheckIcon } from '../../../components/icons.tsx'
+import { CheckIcon, ChevronDownIcon, ShieldIcon } from '../../../components/icons.tsx'
 import { buildEffortChoices } from '../../../platform/model-choice.ts'
 import {
   compactModelName, displayName, fmtTokens, formatContextPercent, permissionShortLabel, type ModelPickerCatalog,
@@ -20,6 +10,8 @@ import { Button } from '../../../ui/primitives.tsx'
 
 /** 输入区元信息行的全部输入：当前选择、面板状态与选择动作。 */
 export interface ComposerMetaProps {
+  /** 模型入口放在编辑器工具行，面板及互斥状态仍由本组件管理。 */
+  renderComposer?: (modelButton: ReactNode, renderMeta: (delivery: ReactNode) => ReactNode) => ReactNode
   currentModel: { provider: string; model: string } | undefined
   permissions: { currentValue: string; options: ReadonlyArray<{ value: string; name: string; description?: string }> } | undefined
   modelCatalog: ModelPickerCatalog
@@ -48,15 +40,10 @@ export interface ComposerMetaProps {
   /** 面板底部的详情入口；不给就不渲染（右状态保持纯展示）。 */
   onOpenContext?: (() => void) | undefined
   onOpenApprovalMode?: (() => void) | undefined
-  /**
-   * 压缩上下文（发 `/compact`）。
-   *
-   * 2026-11-12 用户：圆环弹窗里要有「压缩上下文的小按钮」。不给就不画这颗按钮。
-   */
+  /** 未提供压缩回调时隐藏操作。 */
   onCompact?: (() => void) | undefined
 }
 
-/** 渲染「模型 │ 权限」胶囊、状态位与模型与权限面板。 */
 export function ComposerMeta(props: ComposerMetaProps) {
   const {
     currentModel, permissions, modelCatalog, contextUsage, panelOpen, panel, statusText,
@@ -224,75 +211,84 @@ export function ComposerMeta(props: ComposerMetaProps) {
     )
   })()
 
+  const modelButton = (
+    <Button
+      type="button"
+      className="chat-meta-chip chat-model-button"
+      aria-haspopup="menu"
+      aria-expanded={panelOpen && panel === 'model'}
+      aria-label={`模型：${modelName}`}
+      title={currentModel === undefined ? undefined : `${currentModel.provider}/${currentModel.model}`}
+      onClick={() => { setCtxOpen(false); togglePanel('model') }}
+    >
+      <span className="chat-meta-seg">{modelName}</span>
+      <ChevronDownIcon width={14} height={14} />
+    </Button>
+  )
+  // 由订阅草稿的输入区传回发送方式按钮，避免每次键入都更新会话列表。
+  const renderMeta = (delivery: ReactNode) => (
+    <div className="chat-meta">
+      {props.renderComposer ? null : modelButton}
+      <Button
+        type="button"
+        className="chat-meta-chip"
+        aria-haspopup="menu"
+        aria-expanded={panelOpen && panel === 'permission'}
+        aria-label={`权限：${permissionLabel ?? permissionName}`}
+        onClick={() => { setCtxOpen(false); togglePanel('permission') }}
+      >
+        <ShieldIcon width={15} height={15} />
+        <span className="chat-meta-seg">{permissionName}</span>
+        <ChevronDownIcon width={13} height={13} />
+      </Button>
+      <div className="chat-meta-right">
+        {delivery}
+        <span className="chat-meta-status">{statusText}</span>
+        <span className="chat-meta-dot" aria-hidden="true" />
+        {/* 2026-11-11 用户：「圆环点不了，点一下要弹出上下文明细」。
+            圆环本身变成按钮，点开一块只读小卡片（不改任何设置）。 */}
+        <Button
+          type="button"
+          className="chat-meta-ctx"
+          data-tone={contextTone}
+          title={contextTitle}
+          aria-haspopup="dialog"
+          aria-expanded={ctxOpen}
+          aria-label={`上下文用量 ${formatContextPercent(contextUsage?.pct)}，点开看明细`}
+          onClick={() => {
+            const next = !ctxOpen
+            setCtxOpen(next)
+            // 2026-11-12 真机：「点权限/模型按钮，接着点上下文圆环，出现遮挡」。
+            // 两块浮层原来各自开关，能同时开着 —— 权限面板压在上下文明细上，
+            // 只露出一角，看着像渲染错位。这里做成互斥：开明细就收起面板。
+            if (next) closePanel()
+          }}
+          ref={ringRef}
+        >
+          <svg
+            className="chat-meta-ring"
+            viewBox="0 0 16 16"
+            aria-hidden="true"
+            {...(contextRatio === 0 ? { 'data-empty': '' } : {})}
+          >
+            {/* pathLength=100：弧长直接写百分比数字，不用再算周长，也不用 inline style。 */}
+            <circle cx="8" cy="8" r="6" />
+            <circle
+              cx="8"
+              cy="8"
+              r="6"
+              pathLength={100}
+              strokeDasharray={`${(contextRatio * 100).toFixed(2)} 100`}
+            />
+          </svg>
+          {contextUsage && <span className="chat-meta-seg">上下文</span>}{formatContextPercent(contextUsage?.pct)}
+        </Button>
+      </div>
+    </div>
+  )
   return (
     <>
-      <div className="chat-meta">
-        {/* 两颗独立 chip：左边改模型，右边改权限。以前是一颗「模型名 │ 权限名」，
-            点开一块面板里两段（2026-11-12 用户要求拆开）。 */}
-        <Button
-          type="button"
-          className="chat-meta-chip"
-          aria-haspopup="menu"
-          aria-expanded={panelOpen && panel === 'model'}
-          aria-label={`模型：${modelName}`}
-          title={currentModel === undefined ? undefined : `${currentModel.provider}/${currentModel.model}`}
-          onClick={() => { setCtxOpen(false); togglePanel('model') }}
-        >
-          <span className="chat-meta-seg">{modelName}</span>
-        </Button>
-        <Button
-          type="button"
-          className="chat-meta-chip"
-          aria-haspopup="menu"
-          aria-expanded={panelOpen && panel === 'permission'}
-          aria-label={`权限：${permissionLabel ?? permissionName}`}
-          onClick={() => { setCtxOpen(false); togglePanel('permission') }}
-        >
-          <span className="chat-meta-seg">{permissionName}</span>
-        </Button>
-        <div className="chat-meta-right">
-          <span className="chat-meta-status">{statusText}</span>
-          <span className="chat-meta-dot" aria-hidden="true" />
-          {/* 2026-11-11 用户：「圆环点不了，点一下要弹出上下文明细」。
-              圆环本身变成按钮，点开一块只读小卡片（不改任何设置）。 */}
-          <Button
-            type="button"
-            className="chat-meta-ctx"
-            data-tone={contextTone}
-            title={contextTitle}
-            aria-haspopup="dialog"
-            aria-expanded={ctxOpen}
-            aria-label={`上下文用量 ${formatContextPercent(contextUsage?.pct)}，点开看明细`}
-            onClick={() => {
-              const next = !ctxOpen
-              setCtxOpen(next)
-              // 2026-11-12 真机：「点权限/模型按钮，接着点上下文圆环，出现遮挡」。
-              // 两块浮层原来各自开关，能同时开着 —— 权限面板压在上下文明细上，
-              // 只露出一角，看着像渲染错位。这里做成互斥：开明细就收起面板。
-              if (next) closePanel()
-            }}
-            ref={ringRef}
-          >
-            <svg
-              className="chat-meta-ring"
-              viewBox="0 0 16 16"
-              aria-hidden="true"
-              {...(contextRatio === 0 ? { 'data-empty': '' } : {})}
-            >
-              {/* pathLength=100：弧长直接写百分比数字，不用再算周长，也不用 inline style。 */}
-              <circle cx="8" cy="8" r="6" />
-              <circle
-                cx="8"
-                cy="8"
-                r="6"
-                pathLength={100}
-                strokeDasharray={`${(contextRatio * 100).toFixed(2)} 100`}
-              />
-            </svg>
-            {formatContextPercent(contextUsage?.pct)}
-          </Button>
-        </div>
-      </div>
+      {props.renderComposer ? props.renderComposer(modelButton, renderMeta) : renderMeta(null)}
       {panelOpen && <div className="chat-picker-scrim" onClick={closePanel} />}
       {ctxOpen && (
         /* 上下文明细：只读的小卡片，复用模型面板那套容器（同一个浮层语言、同一套关闭方式）。 */

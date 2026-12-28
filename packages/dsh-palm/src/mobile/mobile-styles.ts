@@ -174,6 +174,13 @@ export const mobileCss = `${designTokensCss()}
   --palm-dock-pad: 14px;      /* 2026-11-12：「一行放不了几个字」→ 18→14，一行多约一个字 */
   --palm-dock-gap: 6px;       /* 2026-11-12：10→8→6（配合 + 缩到 28，一行多约 1 个字） */
   --palm-dock-field-h: 48px;
+  --palm-dock-inset: 5px;
+  --palm-dock-bottom: 9px;
+  --palm-dock-radius: 21px;
+  --palm-dock-row: 37px;
+  --palm-dock-max: 147px;
+  --palm-dock-tool-gap: 6px;
+  --palm-dock-edge: 2px;
   --palm-dock-field-r: 20px;
   --palm-dock-input-h: 44px;
   --palm-dock-circle: 36px;
@@ -3469,23 +3476,6 @@ html[data-skin='whale-song'] {
   background: var(--palm-press-bg);
   border-color: var(--border-default);
 }
-
-/* ── 会话行卡（定版图）：三行信息卡 ────────────────────────────────────
-   一行标题 17/600、二行「状态胶囊 + 时间 + 箭头」、三行一行预览。整卡是
-   表面色 + 1px hairline，12 圆角，内边距 12/14 —— 所以这里的 .sess-card 要
-   盖掉通用卡的图标列网格（48/36px 图标列在这三行里没有位置）。
-   横向 14px 是定版图给的档位，令牌里只有 12 / 16，中间这一档单独写死。 */
-
-/* 三行之间的呼吸：2 拍 4px，比卡内的 12px 内边距小，读起来是一整块而不是三段。 */
-.sess-card .sess-meta {
-  margin-top: var(--palm-s1);
-}
-
-.sess-card .card-desc {
-  display: block;
-  margin-top: var(--palm-s1);
-  color: var(--palm-fg-3);
-}
 /* ── swipe-to-delete wrapper ────────────────────────────────────────────
    The row lives inside a swipe wrapper: a left swipe translates the inner
    (row) left to reveal the delete action behind it. The wrapper owns the
@@ -4337,6 +4327,57 @@ button.settings-row:focus-visible {
   line-height: 1.45;
 }
 
+/* The About sheet uses the settings field and card, with a compact version header. */
+.sheet-body > article.settings-field {
+  padding-top: 0;
+}
+
+.sheet-body > article.settings-field > header,
+.sheet-body > article.settings-field > p {
+  margin: 0 var(--space-1) var(--space-2);
+  color: var(--palm-fg-2);
+  font-size: var(--palm-t-s);
+  line-height: var(--palm-lh-body);
+  overflow-wrap: anywhere;
+}
+
+.sheet-body > article.settings-field > header strong {
+  display: block;
+  margin-bottom: var(--space-1);
+  color: var(--palm-fg);
+  font-size: var(--palm-t-l);
+  font-weight: var(--palm-w-bold);
+}
+
+.sheet-body > article.settings-field > p {
+  margin-top: var(--space-2);
+  color: var(--palm-fg);
+}
+
+.sheet-body > article.settings-field .settings-card {
+  margin: var(--space-3) var(--space-1) 0;
+  padding: var(--space-3);
+  background: var(--palm-sur-2);
+  color: var(--palm-fg);
+  font-size: var(--palm-t-m);
+  line-height: var(--palm-lh-body);
+}
+
+.settings-card h3 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--palm-t-l);
+  font-weight: var(--palm-w-bold);
+}
+
+.settings-card ul {
+  margin: 0;
+  padding-inline-start: 1.25em;
+  list-style: disc;
+}
+
+.settings-card li::marker { color: var(--palm-accent); }
+.settings-card li + li { margin-top: var(--space-2); }
+
 .settings-readonly {
   color: var(--text-tertiary);
   font-size: var(--text-md);
@@ -4777,6 +4818,11 @@ button.settings-row:focus-visible {
   /* 滚动性能：每行是独立的布局/样式边界，长会话上下滑时不必为整个消息列重排。
      不裁剪绘制（不用 paint），否则描边/脉冲动画会被切掉。 */
   contain: layout style;
+}
+
+/* The row window already reserves off-screen space. A second intrinsic
+   placeholder inside a measured row can grow for several frames after a jump. */
+.chat-msg:not([data-row-key]) {
   content-visibility: auto;
 }
 
@@ -5268,6 +5314,15 @@ button.settings-row:focus-visible {
   flex-wrap: wrap;
   gap: var(--palm-s2);
   justify-content: center;
+}
+
+/* A stable reading surface without changing measured message heights. */
+.chat-msg-assistant .chat-msg-text {
+  background-color: var(--palm-sur-1);
+  box-shadow: 0 0 0 var(--palm-s1) var(--palm-sur-1);
+  border-radius: var(--palm-r-s);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 /* ── code blocks: 12px card, 40px head bar, action buttons, Shiki body ── */
 
@@ -7090,20 +7145,6 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
   background: var(--palm-bg);
 }
 
-/* 队列条：只在有排队时出现，输入行上方。琥珀 7% 底 + 9 圆角 + 11px。 */
-.chat-queue {
-  display: flex;
-  align-items: center;
-  height: var(--palm-dock-queue-h);
-  margin: 0 var(--palm-dock-pad) var(--palm-s2);
-  padding: 0 var(--palm-s3);
-  border-radius: var(--palm-dock-queue-r);
-  background: var(--palm-dock-queue-bg);
-  color: var(--palm-warn);
-  font-size: var(--palm-dock-queue-size);
-  line-height: var(--palm-lh-head);
-}
-
 /* ── 插入条（dock 固定槽位） ───────────────────────────────────────────
  * 永远挂在 DOM 里：外层 grid 0fr ↔ 1fr 过渡高度 + opacity，「data-state」
  * 只切状态、不卸载。旧实现是条件渲染，运行态一抖就重挂（视觉上就是“条子
@@ -7272,7 +7313,7 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
   background: var(--palm-dock-chip-bg);
   color: var(--palm-fg-2);
   font: inherit;
-  font-size: var(--palm-dock-chip-size);
+  font-size: max(var(--palm-dock-chip-size), var(--palm-t-s));
   letter-spacing: 0.01em;
   cursor: pointer;
 }
@@ -7541,6 +7582,17 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
   stroke-linecap: round;
   stroke-linejoin: round;
   opacity: 0.72;
+}
+
+.chat-meta-chip:first-child {
+  min-width: 0;
+  max-width: 37vw;
+}
+.chat-meta-chip .chat-meta-seg {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  display: block;
 }
 /* ── in-place quick picker (model search panel / permission list) ────── */
 
@@ -8073,9 +8125,7 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
   align-items: center;
   gap: var(--palm-s1);
   min-height: var(--palm-dock-field-h);
-  /* 4 行整行高（24px×4）+ 上下各 8px = 112px：切在整行边界上，
-     不会出现"最后一行只露出半截"的残缺观感。 */
-  max-height: 168px;      /* 2026-11-12：4 行 → 6 行（用户：写长一点就得翻） */
+  max-height: var(--palm-dock-max);
   /* 2026-11-10 三轮实机：外**壳不再留内边距**。
      原因：内边距留在壳上时，textarea 只有壳内那一小块，左右各 16px 的死区
      点不到、也不会出光标 —— 用户说的「输入文字显示区域要跟这个框一样」。
@@ -8110,19 +8160,16 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
   overflow-wrap: anywhere;
   /* 高度由组件按 scrollHeight 写死（见 composer-section 的 autosize），
      不再依赖 field-sizing —— iOS 16/17 本来就不支持它。 */
-  /* 内边距归 textarea 自己：上下 12 + 行高 22 = 46px，壳再撑到 48px；
-     左右 16px 让字形躲开 18px 圆角。盒子覆盖整个壳 → 点框内任何位置都能落光标。 */
-  padding: 12px 12px;
+  /* 文字上方 11，下方 4；输入一行时和空框同高。 */
+  padding: 11px 11px 4px;
   /* 2026-11-11 真机第四轮：**圆角必须清零**。
      通用 \`.chat-input\` 上的 \`border-radius: var(--palm-r-full)\`（9999px）在
      textarea 上会变成一个椭圆，\`overflow-y:auto\` 又按这个椭圆裁切 ——
      这就是「四角缺字、首尾两行被啃掉一块」的真正原因（描边截图可证）。
      壳自己已经有 18px 圆角 + overflow:hidden，textarea 只需要一个直角盒子。 */
   border-radius: 0;
-  min-height: 46px;
-  /* 高度取行高的整数倍（4 行整）：滚动时看到的都是整行，不会上下各露半行；
-     上下再留一点余量，首行的字头（丿/一横）不贴边被切（2026-11-10 真机）。 */
-  max-height: 168px;      /* 2026-11-12：4 行 → 6 行（用户：写长一点就得翻） */
+  min-height: var(--palm-dock-row);
+  max-height: var(--palm-dock-max);
   line-height: 22px;
   border: none;
   background: transparent;
@@ -8431,16 +8478,6 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
   color: var(--palm-danger);
 }
 
-.chat-voice-status {
-  flex: 1 1 auto;
-  min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--palm-t-s);
-  color: var(--palm-fg-2);
-}
-
 .chat-voice-stop {
   flex: none;
   display: inline-flex;
@@ -8515,6 +8552,15 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
 
 .chat-voice-cancel:active {
   color: var(--palm-fg);
+}
+
+.chat-composer > .chat-composer-hint {
+  display: block;
+  width: 100%;
+  color: var(--palm-fg-2);
+  text-align: center;
+  font-size: var(--palm-t-s);
+  padding: var(--palm-s1);
 }
 /* ── message long-press context menu ─────────────────────────────────── */
 
@@ -9456,6 +9502,11 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
 }
 
 .ws-search-new {
+  flex: none;
+  width: var(--palm-hit);
+  height: var(--palm-hit);
+  border: none;
+  border-radius: var(--palm-r-m);
   background: var(--palm-tint-accent);
   color: var(--palm-accent);
   font-size: var(--palm-t-m);
@@ -9476,8 +9527,7 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
   color: var(--palm-fg-3);
 }
 
-.ws-search-clear,
-.ws-search-new {
+.ws-search-clear {
   flex: none;
   width: 28px;
   height: 28px;
@@ -9856,42 +9906,6 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
   color: var(--palm-fg);
 }
 
-/* 菜单浮在这一行右下：不改网格、不挤动别的行。 */
-.ws-menu {
-  position: absolute;
-  inset-block-start: calc(100% - var(--palm-s1));
-  inset-inline-end: var(--palm-s2);
-  z-index: 2;
-  display: flex;
-  flex-direction: column;
-  min-inline-size: 120px;
-  padding: var(--palm-s1);
-  border: 1px solid var(--palm-line);
-  border-radius: var(--palm-r-s);
-  background: var(--palm-sur-1);
-  box-shadow: var(--palm-shadow);
-}
-
-.ws-menu [role='menuitem'] {
-  padding: var(--palm-s2);
-  border: none;
-  border-radius: var(--palm-r-s);
-  background: transparent;
-  color: var(--palm-fg);
-  font: inherit;
-  font-size: var(--palm-t-s);
-  text-align: start;
-  cursor: pointer;
-}
-
-.ws-menu [role='menuitem']:active {
-  background: var(--palm-sur-2);
-}
-
-.ws-menu [role='menuitem'][data-danger] {
-  color: var(--palm-danger);
-}
-
 .ws-create-submit[data-danger] {
   background: var(--palm-danger);
 }
@@ -10042,18 +10056,10 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
   background: var(--palm-sur-2);
 }
 
-.tasks-dot {
-  flex: none;
-  inline-size: 8px;
-  block-size: 8px;
-  border-radius: 50%;
-  background: var(--palm-fg-3);
-}
+
 
 /* 状态点：强调色 = 在跑，灰点 = 没在跑 —— 用户要一眼分出"哪个在动"和"哪个已经停了"。 */
-.tasks-dot-live {
-  background: var(--palm-accent);
-}
+
 
 .tasks-title {
   flex: 1 1 auto;
@@ -10105,9 +10111,24 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
   font-size: var(--palm-t-m);
 }
 
-.tasks-new {
-  flex: 1;
-  min-block-size: var(--palm-hit);
+
+.palm-drawer-row > [data-part='attention'] {
+  flex: none;
+  max-inline-size: 50%;
+  white-space: normal;
+  text-align: end;
+  color: var(--palm-accent);
+  font-size: var(--palm-t-s);
+  font-weight: var(--palm-w-bold);
+}
+.palm-drawer-title > small { margin-inline-start: var(--palm-s2); color: var(--palm-fg-2); font-size: var(--palm-t-s); }
+.ws-row-current .sheet-option-desc.is-compact {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: start;
 }
 /* ── file preview sheet (in-chat .file-link taps) ─────────────────────── */
 
@@ -10889,6 +10910,14 @@ button.chat-tool-diff-path:active { opacity: 0.72; }
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
+textarea.dialog-input {
+  height: auto;
+  max-height: 35dvh;
+  padding-block: var(--palm-s2);
+  resize: vertical;
+  font-size: 1rem;
+  line-height: 1.5;
+}
 .dialog-input:focus {
   border-color: var(--border-focus);
   box-shadow: 0 0 0 3px var(--accent-soft);
@@ -10964,7 +10993,7 @@ body:has(.lightbox-backdrop) .toast-host {
   }
 }/* ── focus rings ─────────────────────────────────────────────────────── */
 
-.mobile-back:focus-visible, .mobile-iconbtn:focus-visible, .mobile-headerAction:focus-visible, .mobile-quickchip:focus-visible, .mobile-searchInput:focus-visible, .mobile-row:focus-visible, .mobile-createCard:focus-visible, .mobile-presetTrigger:focus-visible, .mobile-presetHelp:focus-visible, .mobile-button:focus-visible, .mobile-new:focus-visible, .settings-themeOption:focus-visible, .settings-optionChip:focus-visible, .settings-switch:focus-visible, .dialog-btn:focus-visible, .dialog-input:focus-visible, .chat-send:focus-visible, .chat-msg-toggle:focus-visible, .chat-load-older:focus-visible, .chat-disclosure-head:focus-visible, .chat-question-option:focus-within, .ctx-item:focus-visible, .sheet-option:focus-visible, .sheet-confirm-danger:focus-visible, .chat-input:focus-visible{
+.mobile-back:focus-visible, .mobile-iconbtn:focus-visible, .mobile-quickchip:focus-visible, .mobile-searchInput:focus-visible, .mobile-row:focus-visible, .mobile-presetTrigger:focus-visible, .mobile-presetHelp:focus-visible, .mobile-button:focus-visible, .mobile-new:focus-visible, .settings-themeOption:focus-visible, .settings-optionChip:focus-visible, .settings-switch:focus-visible, .dialog-btn:focus-visible, .dialog-input:focus-visible, .chat-send:focus-visible, .chat-msg-toggle:focus-visible, .chat-load-older:focus-visible, .chat-disclosure-head:focus-visible, .chat-question-option:focus-within, .ctx-item:focus-visible, .sheet-option:focus-visible, .sheet-confirm-danger:focus-visible, .chat-input:focus-visible{
   outline: none;
   box-shadow: 0 0 0 2px var(--bg-page), 0 0 0 4px var(--accent);
 }
@@ -11133,10 +11162,8 @@ body:has(.lightbox-backdrop) .toast-host {
   .page-exit-back,
   .mobile-back,
   .mobile-iconbtn,
-  .mobile-headerAction,
   .mobile-quickchip,
   .mobile-row,
-  .mobile-createCard,
   .mobile-button,
   .mobile-button-muted,
   .mobile-new,
@@ -11625,6 +11652,24 @@ body:has(.lightbox-backdrop) .toast-host {
     opacity var(--palm-offline-dur) ease;
 }
 
+.chat-offline-banner[data-state='review'] {
+  display: block;
+  block-size: auto;
+  white-space: normal;
+  padding-block: var(--palm-s2);
+}
+.chat-offline-banner[data-state='review'] p {
+  max-block-size: 15dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.chat-offline-banner[data-state='review'] > button {
+  padding: var(--palm-s2) var(--palm-s3);
+  color: inherit;
+  text-decoration: underline;
+}
+
 .chat-offline-banner[data-state='gone'] {
   block-size: 0;
   opacity: 0;
@@ -11769,14 +11814,6 @@ body:has(.lightbox-backdrop) .toast-host {
   justify-content: flex-end;
   background: var(--backdrop);
   animation: sheet-fade 0.18s ease;
-}
-
-/* 面板底部两个动作：取消在左、完成在右，取消是明确的可退出路径（以前只能点背景）。
-   注释里不用反引号和模板占位符，样式文件里那些字符会破坏模板字符串。 */
-.voice-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
 }
 
 /* 录音面板的两颗键：几何（高度/圆角/字号）全部走令牌，颜色走皮肤令牌。
@@ -12100,6 +12137,12 @@ button.settings-row:active {
  * 静止时 DOM 里只有一份文本、没有 canvas（组件按环境判断），所以读屏与快照不受影响。
  * 字号 11 → 14px 是为了让 1px 粒子之间有可见空隙，理由见 000-tokens.css 同条注释。
  */
+/* 仅轮播词需要越过词槽边缘。固定词与 mini 仍按原规则截断。 */
+.palm-strip[data-size='main'] [data-part='label'][data-wind] {
+  overflow: visible;
+  flex: none;
+}
+
 .palm-word-slot {
   --palm-star-pad-x: 12em;
   --palm-star-pad-y: 5em;
@@ -16147,6 +16190,417 @@ html[data-wall='on'] .mobile-header {
 
 .palm-action-primary:disabled,
 .palm-action-secondary:disabled { opacity: var(--palm-btn-disabled-opacity); }
+/* ── 手机会话。保留原皮肤的色板、圆角与装饰层，布局不参与换肤。 */
+.mobile-header {
+  min-block-size: calc(var(--palm-hit) + var(--palm-s4) + env(safe-area-inset-top));
+  padding-inline: var(--palm-s2);
+}
+.mobile-titleWrap, .mobile-title { text-align: start; }
+.mobile-title { font-weight: var(--palm-w-bold); }
+.mobile-titlePath { justify-content: flex-start; font-size: var(--palm-t-s); }
+.mobile-titlePath > span:first-child {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat > .mobile-header[data-searchable] {
+  grid-template-columns: var(--palm-hit) minmax(0, 1fr) calc(2 * var(--palm-hit) + var(--palm-s1));
+}
+.chat > .mobile-header .mobile-headerSlot { min-width: 0; }
+.chat > .mobile-header .mobile-iconbtn { width: var(--palm-hit); height: var(--palm-hit); }
+.chat > .mobile-header .mobile-title { font-size: var(--palm-chat-body-size); }
+.chat > .mobile-header .mobile-titlePath:not(:empty) { margin-block-start: var(--palm-s1); }
+
+.chat-scroll .chat-msg-user {
+  max-inline-size: 88%;
+  border-radius: var(--palm-r-l) var(--palm-r-l) var(--palm-s1) var(--palm-r-l);
+  padding: var(--palm-s3) var(--palm-s4);
+  border-color: var(--palm-line);
+  background-color: var(--palm-sur-2);
+}
+.chat-msg-assistant .palm-turn-head { margin-block-end: var(--palm-s2); }
+.chat-msg-assistant .palm-strip[data-size='main'] .palm-strip-body { padding-inline: 0; }
+.palm-delivery {
+  border-radius: var(--palm-r-l);
+  margin-inline: 0;
+  box-shadow: var(--palm-sh1);
+}
+.palm-delivery-head {
+  background: var(--palm-tint-accent);
+  min-block-size: var(--palm-hit);
+}
+.palm-delivery[data-state='failure'] .palm-delivery-head { background: var(--palm-danger-band); }
+.palm-test-result {
+  display: flex;
+  align-items: center;
+  gap: var(--palm-s2);
+  padding: var(--palm-s3);
+  color: var(--palm-ok);
+  background: var(--palm-tint-ok);
+  font-size: var(--palm-t-s);
+  border-block-end: var(--palm-hair) solid var(--palm-line);
+}
+.palm-delivery-row { min-block-size: calc(var(--palm-hit) + var(--palm-s1)); }
+.palm-delivery-icon { color: var(--palm-accent); }
+.palm-delivery-foot { background: var(--palm-sur-2); flex-wrap: wrap; }
+.palm-delivery-sum { flex-wrap: wrap; }
+.palm-delivery-more { min-block-size: var(--palm-hit); }
+
+/* 编辑区上方显示权限和上下文。语音或长文本独占第一行，
+   工具行只允许模型名收缩，发送和停止始终有独立的触控区。 */
+.chat-dock {
+  display: flex;
+  flex-direction: column;
+  padding: 0 var(--palm-s3) calc(var(--palm-dock-bottom) + env(safe-area-inset-bottom));
+}
+[data-slash] .sheet-option-copy { overflow-wrap: anywhere; }
+[data-slash="sheet"] .sheet-option-copy .sheet-option-desc {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.sheet-body .ui-field:has(input[type="search"]) {
+  display: flex;
+  align-items: center;
+  gap: var(--palm-s2);
+  margin: var(--palm-s2) var(--palm-s3);
+  font-size: var(--text-sm);
+  color: var(--palm-fg-2);
+}
+[data-slash="inline"] {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  max-height: min(28dvh, 15rem);
+  border-radius: var(--radius-chip);
+  background: var(--palm-sur-1);
+  margin-bottom: var(--palm-s2);
+}
+[data-slash="inline"] .sheet-option-desc {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.chat-dock .chat-meta {
+  order: -1;
+  background: transparent;
+  height: var(--palm-hit);
+  padding: var(--palm-dock-edge) var(--palm-dock-tool-gap) 0;
+}
+.chat-dock .chat-meta-ctx { min-width: var(--palm-hit); justify-content: center; }
+.chat-dock .chat-meta-right {
+  min-width: 0;
+  gap: var(--palm-dock-tool-gap);
+  font-size: var(--palm-t-s);
+  color: var(--palm-fg-2);
+}
+.chat-meta-status { overflow: hidden; text-overflow: ellipsis; }
+.chat-dock .chat-meta-chip, .chat-dock .chat-meta-ctx {
+  min-height: var(--palm-hit);
+  gap: var(--palm-s1);
+  background: transparent;
+  padding: 0;
+  font-size: var(--palm-t-s);
+}
+.chat-meta-chip > .skin-icon, .chat-meta-chip > svg, .chat-meta-chip > .skin-icon > svg { flex: none; }
+.chat-dock .chat-meta-chip::after, .chat-dock .chat-meta-ctx::after,
+.chat-inputbar :is(.chat-mic, .chat-send, .chat-stop-mini, .chat-attach-btn)::after { inset: 0; }
+.chat-dock .chat-composer {
+  min-inline-size: 0;
+  border-radius: var(--palm-dock-radius);
+  background: var(--palm-sur-1);
+  border: var(--palm-hair) solid var(--palm-accent-line);
+  box-shadow: 0 var(--palm-dock-edge) var(--palm-s2) var(--palm-tint-accent);
+}
+.chat .chat-dock .chat-composer:focus-within { border-color: var(--palm-accent); }
+.chat-dock .chat-inputbar {
+  display: flex;
+  flex-wrap: wrap;
+  row-gap: 0;
+  column-gap: var(--palm-hair);
+  padding: 0 var(--palm-dock-inset) var(--palm-dock-edge);
+  background: transparent;
+}
+.chat-inputbar .chat-field {
+  flex: 0 0 100%;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  border-radius: var(--palm-r-m);
+}
+.chat-inputbar .chat-field:not([data-voice]) {
+  min-height: var(--palm-dock-row);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  border: none;
+}
+.chat-field > .chat-input { font-size: max(1rem, 16px); }
+.chat-dock .chat-input::placeholder { color: var(--palm-fg-2); opacity: .8; }
+.chat-dock .chat-inputbar .chat-model-button {
+  min-width: 0;
+  flex: 1 1 0;
+  justify-content: flex-start;
+  padding-inline: var(--palm-dock-inset);
+  color: var(--palm-fg);
+  font-size: var(--text-md);
+  font-weight: 550;
+}
+/* 视觉圆钮比触控区小，长按、停止及二次确认仍有完整命中区。 */
+.chat-dock .chat-inputbar :is(.chat-mic, .chat-send, .chat-attach-btn, .chat-stop-mini) {
+  position: relative;
+  isolation: isolate;
+  width: var(--palm-hit);
+  height: var(--palm-hit);
+  min-width: var(--palm-hit);
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.chat-inputbar :is(.chat-mic, .chat-send, .chat-attach-btn, .chat-stop-mini)::before {
+  content: '';
+  position: absolute;
+  inset: var(--palm-dock-inset);
+  z-index: var(--z-control-bg);
+  background: var(--palm-sur-2);
+  border-radius: var(--palm-r-full);
+}
+.chat-inputbar .chat-send:not(.chat-send-stop)::before {
+  inset: var(--palm-s1);
+  background: var(--palm-accent);
+}
+.chat-inputbar .chat-send.chat-send-queued::before { inset: var(--palm-dock-inset) 0; }
+.chat-inputbar .chat-attach-btn::before {
+  inset: calc(var(--palm-s2) - var(--palm-hair));
+  background: var(--palm-tint-accent);
+}
+.chat-inputbar .chat-mic { color: var(--palm-fg); }
+.chat-inputbar .chat-attach-btn, .chat-inputbar .chat-send:disabled { color: var(--palm-accent); opacity: 1; }
+.chat-inputbar .chat-send:not(.chat-send-stop):disabled::before { background: var(--palm-tint-accent); }
+.chat-inputbar :is(.chat-stop-mini-armed, .chat-send-stop:has(.chat-stop-mini-text))::before { background: var(--palm-danger-band); }
+.chat-inputbar :is(.chat-attach-btn, .chat-mic):active::before { background: var(--palm-press-bg); }
+.chat-dock .chat-delivery-options {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--palm-s1);
+  min-height: var(--palm-hit);
+  flex: none;
+  padding: 0 var(--palm-dock-tool-gap);
+  border: none;
+  background: transparent;
+  color: var(--palm-accent);
+  white-space: nowrap;
+  font-size: var(--palm-t-s);
+  font-weight: 550;
+}
+.chat-meta-right:has(.chat-delivery-options) .chat-meta-ctx > .chat-meta-seg { display: none; }
+@media (max-width: 355px) {
+  .chat-dock { padding-inline: var(--palm-s2); }
+  .chat-dock .chat-inputbar { padding-inline: var(--palm-s1); column-gap: 0; }
+  .chat-dock .chat-inputbar .chat-model-button { font-size: var(--palm-t-s); padding-inline: var(--palm-hair); }
+  .chat-meta-ctx > .chat-meta-seg { display: none; }
+}
+@media (max-height: 480px) {
+  .chat-dock { padding-block-end: env(safe-area-inset-bottom); }
+  .chat-dock .chat-inputbar { padding-block: 0; }
+  .chat-dock .chat-field > .chat-input { max-height: calc(var(--palm-hit) * 2); }
+}
+/* ── 抽屉：工作区和入口固定，只有会话列表滚动。 */
+.palm-drawer-avatar-btn {
+  display: grid;
+  place-items: center;
+  flex: none;
+  min-block-size: var(--palm-hit);
+  min-inline-size: var(--palm-hit);
+  padding: 0;
+  border: none;
+  background: transparent;
+  border-radius: var(--palm-r-m);
+}
+.palm-drawer-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--palm-hit);
+  gap: var(--palm-s2);
+}
+.palm-drawer-actions .palm-drawer-search { justify-content: center; color: var(--palm-accent); }
+.palm-drawer-search > span:not(.skin-icon) { display: none; }
+.palm-drawer-bucket { padding-inline: var(--palm-s2); font-weight: var(--palm-w-bold); }
+.palm-drawer-row { padding-block: var(--palm-s2); min-block-size: calc(var(--palm-hit) + var(--palm-s2)); }
+.palm-drawer-row-current {
+  background: var(--palm-tint-accent);
+  box-shadow: none;
+}
+.palm-drawer-row-current .palm-drawer-title { color: var(--palm-accent); font-weight: var(--palm-w-bold); }
+.palm-drawer-row > [data-part='attention'] {
+  color: var(--palm-warn);
+  background: var(--palm-tint-warn);
+  padding: var(--palm-s1) var(--palm-s2);
+  border-radius: var(--palm-r-s);
+}
+.palm-drawer-tools { background: transparent; }
+.palm-drawer-tool {
+  border: 0;
+  gap: var(--palm-s3);
+  color: var(--palm-fg);
+  font-weight: var(--palm-w-bold);
+}
+.palm-drawer-tool > .skin-icon:first-child {
+  background: var(--palm-tint-accent);
+  color: var(--palm-accent);
+  border-radius: var(--palm-r-s);
+  box-shadow: 0 0 0 var(--palm-s1) var(--palm-tint-accent);
+}
+
+/* 任务状态由分组提供，筛选不改变轮询与待处理优先级。 */
+.tasks-filters {
+  display: flex;
+  align-items: center;
+  gap: var(--palm-s1);
+  padding-inline: var(--palm-s2);
+  overflow-x: auto;
+  flex: none;
+}
+.tasks-filters button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--palm-s1);
+  flex: 1 0 auto;
+  min-inline-size: var(--palm-hit);
+  min-block-size: var(--palm-hit);
+  padding-inline: var(--palm-s2);
+  border-radius: var(--palm-r-full);
+  border: var(--palm-hair) solid var(--palm-line);
+  background: var(--palm-sur-1);
+  color: var(--palm-fg-2);
+  font: inherit;
+  font-size: var(--palm-t-s);
+  white-space: nowrap;
+}
+.tasks-filters button[aria-pressed='true'] {
+  background: var(--palm-accent);
+  color: var(--palm-on-accent);
+  font-weight: var(--palm-w-bold);
+}
+.tasks-group-head { font-weight: var(--palm-w-bold); color: var(--palm-fg-2); }
+.tasks-list, .search-page .palm-spec-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--palm-s3);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.tasks-list { padding-inline: var(--palm-s3); }
+.tasks-list .tasks-row, .search-page .palm-spec-group .palm-spec-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--palm-s2);
+  padding: var(--palm-s4);
+  border: var(--palm-hair) solid var(--palm-line);
+  border-radius: var(--palm-r-l);
+  background: var(--palm-sur-1);
+}
+.tasks-list .tasks-row:active, .search-page .palm-spec-group .palm-spec-row:active {
+  background: var(--palm-sur-2);
+}
+.tasks-list .tasks-row { grid-template-areas: 'state project' 'name name' 'arrow arrow'; }
+.tasks-title {
+  grid-area: name;
+  font-weight: var(--palm-w-bold);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.tasks-where { grid-area: project; max-inline-size: 35vw; text-align: end; }
+.tasks-meta {
+  grid-area: state;
+  justify-self: start;
+  max-inline-size: 100%;
+  border-radius: var(--palm-r-s);
+  padding: var(--palm-s1) var(--palm-s2);
+  color: var(--palm-accent);
+  background: var(--palm-tint-accent);
+  overflow-wrap: anywhere;
+}
+.tasks-group[data-state='waiting'] .tasks-meta { color: var(--palm-warn); background: var(--palm-tint-warn); }
+.tasks-group[data-state='finished'] .tasks-meta { color: var(--palm-fg-2); background: var(--palm-sur-2); }
+.tasks-chev, .search-open { grid-area: arrow; justify-self: end; color: var(--palm-accent); font-size: var(--palm-t-s); }
+
+/* 搜索命中卡片：片段占满一行，时间与动作放在下方。 */
+.search-page .palm-spec-row-main, .search-page .palm-spec-row-value { grid-column: 1 / -1; }
+.search-page .palm-spec-row-main { gap: var(--palm-s2); }
+.search-page .palm-spec-row-title { font-weight: var(--palm-w-bold); }
+.search-page mark { color: var(--palm-accent); background: var(--palm-search-mark); font-weight: var(--palm-w-bold); }
+.search-page .palm-spec-row-sub { font-size: var(--palm-t-m); color: var(--palm-fg); line-height: var(--palm-lh-body); }
+.search-page .palm-spec-row-value { max-width: none; justify-content: space-between; flex-wrap: wrap; }
+.search-page .palm-spec-group-head { font-weight: var(--palm-w-bold); color: var(--palm-fg); }
+.settings-home .palm-spec-search, .search-page .palm-spec-search {
+  background: var(--palm-sur-1);
+  min-block-size: var(--palm-hit);
+  border-radius: var(--palm-r-m);
+  box-shadow: inset 0 0 0 var(--palm-hair) var(--palm-line);
+}
+.settings-home .palm-spec-group, .notify-center .settings-card {
+  border: var(--palm-hair) solid var(--palm-line);
+  border-radius: var(--palm-r-l);
+  box-shadow: none;
+}
+.settings-home .palm-spec-row { min-height: calc(var(--palm-hit) + var(--palm-s3)); }
+.settings-home .palm-spec-row-ico { color: var(--palm-accent); background: var(--palm-tint-accent); }
+.settings-home .palm-spec-row-text { font-weight: var(--palm-w-bold); }
+.notify-center [role='alert'] {
+  background: var(--palm-danger-band);
+  border-radius: var(--palm-r-m);
+  color: var(--palm-danger);
+  padding: var(--palm-s3);
+  gap: var(--palm-s2);
+}
+.notify-center [role='alert'] > button { margin-inline-start: auto; flex: none; min-block-size: var(--palm-hit); }
+.notify-center .settings-inboxRow { padding-block: var(--palm-s3); }
+.skin-store-hint { display: flex; gap: var(--palm-s1); flex-direction: column; }
+.skin-store-hint strong { color: var(--palm-accent); font-size: var(--palm-t-m); }
+.skin-store-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.skin-store-grid .skin-card { border-radius: var(--palm-r-l); }
+.skin-store-grid .skin-card-on { background: var(--palm-tint-accent); }
+.skin-card-source { overflow-wrap: anywhere; }
+
+/* 预览模式只改变换行，复制始终使用宿主原文。 */
+.diff-summary, .fp-actions {
+  display: flex;
+  gap: var(--palm-s2);
+  flex-wrap: wrap;
+  align-items: center;
+}
+.diff-summary {
+  justify-content: space-between;
+  padding: var(--palm-s1) var(--palm-s3);
+  color: var(--palm-fg-2);
+  background: var(--palm-sur-2);
+  font-size: var(--palm-t-s);
+  border-bottom: var(--palm-hair) solid var(--palm-line);
+}
+.file-wrap {
+  min-block-size: var(--palm-hit);
+  padding: var(--palm-s2);
+  background: transparent;
+  color: var(--palm-fg-2);
+  border-radius: var(--palm-r-m);
+  border: var(--palm-hair) solid var(--palm-line);
+  font-size: var(--palm-t-s);
+  white-space: nowrap;
+}
+.file-wrap[aria-pressed='true'] { background: var(--palm-tint-accent); color: var(--palm-accent); }
+.fp-actions .fp-path { flex: 1 0 100%; order: -1; }
+.fp-document { min-block-size: 0; min-inline-size: 0; }
+.fp-document[data-overflow='wrap'] :is(.fp-plain, .fp-body pre.shiki, .fp-body pre.shiki code) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.fp-document[data-overflow='scroll'] :is(.fp-plain, .fp-body pre.shiki) { white-space: pre; overflow-x: auto; }
+.diff-page-block[data-overflow='scroll'] .diff-page-lines { overflow-x: auto; }
+.diff-page-block[data-overflow='scroll'] .diff-page-row { width: max-content; min-width: 100%; }
+.diff-page-block[data-overflow='scroll'] .diff-page-text { white-space: pre; }
 /* ── 皮肤图标贴图层（597）─────────────────────────────────────────────────
  * B 方案：令牌（059）只能改线条性格，改不了「字形」。这一层把设置页/抽屉里那批
  * 字形换成各皮肤自己的贴图 —— 剪影 SVG 经 mask 上色，跟着 currentColor 走，
@@ -16669,7 +17123,7 @@ html[data-skin='whale-song'] .chat-dock {
 html[data-skin='whale-song'] .chat-composer {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--palm-accent) 35%, transparent);
 }
-/* ── 女仆工坊 · 蕾丝 + 立绘层（622）──────────────────────────────────────
+/* ── 女仆工坊 · 立绘层（622）──────────────────────────────────────
  * 桌面这套的素材是 **CC BY-NC-SA 4.0**（NOTICE 里写明还是"三级衍生"），而 dsh-palm
  * 本体是 Apache-2.0 的 npm 包 —— 把 NC/SA 素材打进包会污染整包许可，所以一张都不用它。
  *
@@ -16677,8 +17131,6 @@ html[data-skin='whale-song'] .chat-composer {
  *   assets/skins/maid-atelier/maid-stand.jpg  673×1200 / 65 KB  全身立绘（右站、左留白）
  *   assets/skins/maid-atelier/maid-chibi.jpg  256×256   / 21 KB  Q 版头像（空状态徽章）
  * 合计 86 KB，远低于每套 300 KB 的上限。
- *
- * 蕾丝边用 repeating radial 画扇贝，颜色全走令牌。
  */
 
 /* 立绘铺页面背景：人物在画面右侧，左半边留白正好放正文；
@@ -16718,30 +17170,6 @@ html[data-skin='maid-atelier'] .empty-state::before {
     0 0 0 2px var(--palm-sur-1),
     0 0 0 3px color-mix(in srgb, var(--palm-accent) 45%, transparent);
   pointer-events: none;
-}
-
-html[data-skin='maid-atelier'] .chat-dock {
-  border-block-start: 1px solid var(--palm-line);
-}
-
-/* 底栏顶沿一排扇贝（蕾丝花边）：直接画在底栏自己的背景层上，不依赖定位伪元素
- * （伪元素在个别容器里会被裁掉/被背景盖住，2026-11-14 踩过一次）。 */
-html[data-skin='maid-atelier'] .chat-dock {
-  background-image: radial-gradient(
-    circle at 7px 0,
-    color-mix(in srgb, var(--palm-accent) 78%, var(--palm-sur-1)) 6.5px,
-    transparent 7px
-  );
-  background-size: 14px 14px;
-  background-repeat: repeat-x;
-  background-position: top left;
-}
-
-/* 输入区：内外双线，像包了缎带 */
-html[data-skin='maid-atelier'] .chat-composer {
-  box-shadow:
-    inset 0 0 0 1px var(--palm-line),
-    0 0 0 1px color-mix(in srgb, var(--palm-accent) 35%, transparent);
 }
 
 /* 顶栏下方一条更淡的同色细线，收住画面上沿 */

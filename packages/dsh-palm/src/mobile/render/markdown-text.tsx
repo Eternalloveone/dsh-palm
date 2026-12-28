@@ -23,6 +23,8 @@
  * @module dsh-palm/mobile/markdown-text
  */
 
+import { compileSearch } from '../../search-match.ts'
+import { stripHiddenAssistantText } from './search-corpus.ts'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { escapeHtml, parseSegments, parseStreamPrefix, safeUrl, type MarkdownSegment, type StreamBlock } from './markdown.ts'
 import {
@@ -168,6 +170,7 @@ export function ReasoningDisclosure({ text, pending, label = '深度思考' }: {
 }
 
 export function MarkdownText({ text, pending, forceOpen = false, highlightQuery, sessionId }: { text: string; pending: boolean; forceOpen?: boolean; highlightQuery?: string; sessionId?: string }) {
+  const pattern = useMemo(() => highlightQuery ? compileSearch(highlightQuery)(stripHiddenAssistantText(text)) : undefined, [text, highlightQuery])
   const [open, setOpen] = useState(forceOpen)
   useEffect(() => {
     if (forceOpen) setOpen(true)
@@ -459,7 +462,7 @@ export function MarkdownText({ text, pending, forceOpen = false, highlightQuery,
         {segments.map(segment => {
           if (segment.kind === 'think') return null
           if (segment.kind === 'html') {
-            return <div key={segment.id} className="md-html" dangerouslySetInnerHTML={{ __html: highlightHtml(segment.html, highlightQuery) }} />
+            return <div key={segment.id} className="md-html" dangerouslySetInnerHTML={{ __html: highlightHtml(segment.html, pattern) }} />
           }
           if (segment.kind === 'code') {
             return <CodeBlock key={segment.id} lang={segment.lang} code={segment.code} />
@@ -512,23 +515,12 @@ export function CollapsibleText({ text, forceOpen = false, highlightQuery }: { t
   )
 }
 
-/**
- * 搜索高亮的匹配规则（大小写不敏感、按空白拆词、长的先试）。
- *
- * 导出给「本地计数」用：计数和高亮必须是同一份规则，否则一个标 4 处、一个数 2 处
- * —— 手机端「1/2 却有 4 个高亮」就是这么来的。
- */
 export function searchTermPattern(query: string | undefined): RegExp | undefined {
-  const value = query?.trim()
-  if (value === undefined || value === '') return undefined
-  const terms = value.split(/\s+/).filter(Boolean)
-  const escaped = terms.map(term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-  return new RegExp(escaped.sort((a, b) => b.length - a.length).join('|'), 'gi')
+  return compileSearch(query)()
 }
 
-/** Highlight only text between markup tags; fenced code/diff segments never enter here. */
-function highlightHtml(html: string, query: string | undefined): string {
-  const pattern = searchTermPattern(query)
+/** Match once against the answer, then mark just its visible text nodes. */
+function highlightHtml(html: string, pattern: RegExp | undefined): string {
   if (pattern === undefined) return html
   return html.split(/(<[^>]+>)/g).map(part => part.startsWith('<')
     ? part
@@ -536,7 +528,7 @@ function highlightHtml(html: string, query: string | undefined): string {
 }
 
 export function highlightPlain(text: string, query: string | undefined): ReactNode {
-  const pattern = searchTermPattern(query)
+  const pattern = compileSearch(query)(text)
   if (pattern === undefined) return text
   const parts: ReactNode[] = []
   let from = 0

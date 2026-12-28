@@ -37,6 +37,15 @@ function renderActions(overrides: Partial<SessionActionsProps> = {}): {
 }
 
 describe('动作页', () => {
+  it('DSH 和手机置顶分别操作，不互相抵消', () => {
+    const { props } = renderActions({ sharedPinned: true, onToggleSharedPin: vi.fn() })
+    fireEvent.click(screen.getByText('取消 DSH 置顶'))
+    expect(props.onToggleSharedPin).toHaveBeenCalledTimes(1)
+    expect(props.onTogglePin).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('置顶'))
+    expect(props.onTogglePin).toHaveBeenCalledTimes(1)
+  })
+
   it('预览里同时有标题和时间·工作区（确认动的是哪一条）', () => {
     renderActions()
     expect(screen.getByText('梳理 dsh palm 源码问题评估')).toBeTruthy()

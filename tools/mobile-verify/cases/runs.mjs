@@ -48,7 +48,7 @@ export default [
     id: 'runs.subchat-readonly',
     group: 'runs',
     surface: 'chat',
-    title: '子代理只读页可打开且没有输入框',
+    title: '子代理只读页可读取正文且没有输入框',
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
       const badge = page.locator('.chat-run-badge').first()
@@ -58,13 +58,18 @@ export default [
       const row = page.locator('.chat-subagent-row-open').first()
       if ((await row.count()) === 0) ctx.skip('当前会话没有可点的子代理行')
       await row.click()
-      await page.waitForTimeout(1500)
-      const state = await page.evaluate(() => ({
-        text: (document.body.innerText ?? '').replace(/\s+/g, ' ').slice(0, 40),
-        inputs: document.querySelectorAll('textarea, input[placeholder*="说什么"]').length,
-      }))
-      ctx.assert(state.inputs === 0, `只读页出现了 ${state.inputs} 个输入框`)
-      return state.text.slice(0, 30)
+      const output = page.locator('.subagent-output-body')
+      await output.waitFor({ state: 'visible', timeout: 12000 })
+      // The outgoing chat remains mounted for the slide transition.
+      await page.locator('textarea, input[placeholder*="说什么"]').first().waitFor({ state: 'detached', timeout: 4000 })
+      await output.waitFor({ state: 'visible' })
+      const text = await output.innerText()
+      const expected = process.env.PALM_SUBAGENT_EXPECT
+      ctx.assert(!await page.getByText('读取子代理失败', { exact: false }).count(), '读取子代理失败')
+      ctx.assert(!!text.trim() && (!expected || text.includes(expected)), '子会话正文不符合预期')
+      const inputs = await page.locator('textarea, input[placeholder*="说什么"]').count()
+      ctx.assert(inputs === 0, `只读页出现了 ${inputs} 个输入框`)
+      return expected ? '子会话正文匹配，只读' : '子会话已加载，只读'
     },
   },
 ]

@@ -1,9 +1,7 @@
 /**
  * Cache 内核（W4）：**淘汰与过期只写一次**。
  *
- * 现状是每个缓存各写一遍：轮次大纲自己数着 TTL 和条数删、聊天缓存自己算字节、
- * 运行总览自己看时间戳。四份实现，四套边界条件——最典型的是"先 delete 再 set"
- * 这种手工 LRU 手法，谁少写一行就退化成永不过期。
+ * 轮次大纲、聊天缓存和运行总览共用过期和容量判定。
  *
  * 这里只提供两件事：**什么时候算过期**、**满了先淘汰谁**。值怎么序列化、存内存还是
  * localStorage，仍然由各自的模块决定（内核不碰 DOM，也不碰 React）。
@@ -191,7 +189,7 @@ export function unwrapCache(raw: string | null | undefined, policy: UnwrapPolicy
  *
  * @param items - 已按时间排好的记录（越靠后越新）
  * @param encode - 怎么序列化（同一个函数既用来量长度，也用来产出最终 payload）
- * @param maxBytes - 上限（通常按 UTF-16 字符数粗略当字节）
+ * @param maxBytes - UTF-8 字节上限
  * @param minItems - 至少留几条；连这个都装不下就返回 undefined，让调用方**整个放弃**，
  *   而不是存一份残缺的东西
  * @returns 裁好的记录；undefined 表示装不下
@@ -204,12 +202,13 @@ export function fitByteBudget<T>(
 ): T[] | undefined {
   // 空的就没有"装不下"这回事：返回空数组，让调用方按"没东西可存"处理。
   if (items.length === 0) return []
-  if (encode(items).length <= maxBytes) return [...items]
+  const encoder = new TextEncoder()
   let kept = [...items]
-  while (kept.length > minItems) {
-    const drop = Math.max(1, Math.ceil(kept.length / 8))
-    kept = kept.slice(drop)
-    if (encode(kept).length <= maxBytes) return kept
+  const minimum = Math.max(0, Math.trunc(minItems) || 0)
+  while (true) {
+    const payload = encode(kept)
+    if (payload.length <= maxBytes && encoder.encode(payload).length <= maxBytes) return kept
+    if (kept.length <= minimum) return undefined
+    kept = kept.slice(Math.min(kept.length - minimum, Math.ceil(kept.length / 8)))
   }
-  return encode(kept).length <= maxBytes ? kept : undefined
 }

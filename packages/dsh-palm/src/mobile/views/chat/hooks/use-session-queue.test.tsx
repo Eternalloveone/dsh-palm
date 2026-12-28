@@ -66,6 +66,15 @@ describe('useSessionQueue', () => {
     expect(result.current.map(row => row.id)).toEqual(['q1'])
   })
 
+  it('清空或重连后 mux 旧缓存不能让刚出队的消息复活', () => {
+    const { result } = renderHook(() => useSessionQueue(SESSION, () => [item('old', '过期')]))
+    expect(result.current).toHaveLength(1)
+    act(() => { applyQueueItems(SESSION, [], 3) })
+    expect(result.current).toEqual([])
+    act(() => { rebaselineQueueView(SESSION) })
+    expect(result.current).toEqual([])
+  })
+
   it('重订阅基线：旧队列立刻不画，新帧到了再回来', () => {
     applyQueueItems(SESSION, [item('q1', '旧连接里的')])
     const { result } = renderHook(() => useSessionQueue(SESSION))

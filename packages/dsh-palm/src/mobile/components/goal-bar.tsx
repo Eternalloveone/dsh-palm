@@ -224,7 +224,7 @@ export function GoalBar({ goal, busy = false, onCommand, meta }: GoalBarProps): 
             aria-label="目标正文"
             onChange={(event) => { setDraft(event.target.value) }}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && draft.trim() !== '') {
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229 && draft.trim() !== '') {
                 run(goalEditCommand(draft))
                 setEditing(false)
               }

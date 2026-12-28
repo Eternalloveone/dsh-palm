@@ -326,6 +326,7 @@ describe('deliverL2', () => {
   })
 
   it('falls back to HTTPS_PROXY when set', async () => {
+    vi.stubEnv('DSH_PALM_PUSH_PROXY', undefined)
     vi.stubEnv('HTTPS_PROXY', 'http://proxy.example:8080')
     const { store, cleanup } = storeWithSubscription()
     try {

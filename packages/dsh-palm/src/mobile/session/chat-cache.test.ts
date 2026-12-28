@@ -33,6 +33,31 @@ describe('聊天页正文缓存（chat-cache）', () => {
     expect(loadChatCache('s1').map(entry => entry.id)).toEqual(['a', 'b'])
   })
 
+  it('cleans unindexed chat bodies on unpair without affecting unrelated keys', () => {
+    saveChatCache('private', [row('x')])
+    localStorage.removeItem('dsh-palm.chat-cache.v1.index')
+    localStorage.setItem('elsewhere', 'keep')
+    dropAllChatCaches()
+    expect(loadChatCache('private')).toEqual([])
+    expect(localStorage.getItem('elsewhere')).toBe('keep')
+  })
+
+  it('serializes the retained tail once and never touches the dropped prefix', () => {
+    let reads = 0
+    const old = { ...row('old'), get guessed() { throw new Error('unbounded scan') } }
+    const last = { ...row('last'), get text() { reads++; return '最新' } }
+    saveChatCache('bounded', [old, ...Array(CHAT_CACHE_MAX_ROWS - 1).fill(row('x')), last])
+    expect(reads).toBe(1)
+    expect(loadChatCache('bounded').at(-1)?.text).toBe('最新')
+  })
+
+  it('rejects future timestamps and oversized multibyte content', () => {
+    saveChatCache('skew', [row('a')], 6000)
+    expect(loadChatCache('skew', 10)).toEqual([])
+    saveChatCache('large', [row('a', { text: '字'.repeat(80_000) })])
+    expect(loadChatCache('large')).toEqual([])
+  })
+
   it('只保留最后一屏（条数上限），丢弃更早的行', () => {
     const many = Array.from({ length: CHAT_CACHE_MAX_ROWS + 20 }, (_, index) => row(`m${index}`))
     saveChatCache('s1', many)

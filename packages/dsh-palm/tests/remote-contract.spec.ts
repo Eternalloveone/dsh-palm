@@ -1,28 +1,20 @@
 /**
- * SDK contract pins: the remote desktop channel mirrors two client-connection
- * internals (the loopback-only method set, the /api transport paths and
- * envelope type strings). If a future SDK release changes either, this test
- * fails before the channel silently drifts open or breaks.
+ * Exercise Palm's wire contracts at both ends of the adapter. The SDK's old
+ * apiproxy dist is gone, so these must run even on a standalone npm install.
  */
-import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LOOPBACK_ONLY_METHODS, REMOTE_API_PATHS } from '../src/remote-methods.ts'
+import {
+  RpcId, muxFrameSchema, serverRequestSchema,
+  type ClientRequest, type MuxFrame, type ServerRequest, type SessionEvent,
+} from '../src/api-proxy-types.ts'
+import { wrap } from '../src/mobile/api/wrap.ts'
+import { callUnary, resetRpcIO, setRpcIO } from '../src/mobile/platform/rpc.ts'
+import { MuxClient, type EventSourceLike } from '../src/mobile/stream/mux.ts'
 
-const require = createRequire(import.meta.url)
+describe('remote and mobile RPC contracts', () => {
+  afterEach(resetRpcIO)
 
-// DSH 0.1.5 拆分并移除了 @deepseek-ai/dsh-host-apiproxy（其契约由本地
-// api-proxy-* 适配层承载），上游 dist 不可得时整组契约 pin 跳过。
-function resolveDist(specifier: string): string | null {
-  try {
-    return readFileSync(require.resolve(specifier), 'utf8')
-  } catch {
-    return null
-  }
-}
-const apiproxyDist = resolveDist('../src/api-proxy-types')
-
-describe.skipIf(!apiproxyDist)('client-connection contract pins (rc line)', () => {
   it('the loopback-only method set is the pinned host-configuration surface', () => {
     // 0.1.5-rc.1 removed the SDK's PRIVILEGED_METHODS export; dsh-palm's
     // adapter keeps the old loopback-only stance for the configuration plane.
@@ -53,64 +45,77 @@ describe.skipIf(!apiproxyDist)('client-connection contract pins (rc line)', () =
     expect(REMOTE_API_PATHS.host).toBe('/remote/api/events.host')
   })
 
-  it('the unary envelope still uses the client-request/server-response pair', () => {
-    // The envelope schema lives in the apiproxy package (the carrier both
-    // halves share); the literals pin the wire vocabulary.
-    expect(apiproxyDist).toContain('"client-request"')
-    expect(apiproxyDist).toContain('"server-response"')
+  it('posts a client-request that can read the host server-response', async () => {
+    const value = { items: ['hit'] }
+    const payload = { query: 'needle' }
+    const transport = vi.fn(async (_url: string, options: RequestInit) => {
+      const request: ClientRequest = JSON.parse(String(options.body))
+      return Response.json(wrap(request.rpcId, { result: { ok: true, value } }))
+    })
+    setRpcIO({ fetch: transport })
+    await expect(callUnary('session.search', payload)).resolves.toEqual(value)
+    expect(transport).toHaveBeenCalledOnce()
+    const [url, options] = transport.mock.calls[0]
+    expect(url).toBe('/m/api/session.search')
+    expect(options.method).toBe('POST')
+    expect(JSON.parse(String(options.body))).toEqual({
+      type: 'client-request', rpcId: expect.stringMatching(/.+/), method: 'session.search', payload,
+    })
   })
 
-  it('the browser client still issues unary calls as POST /api/<method>', () => {
-    // The phone-side bridge posts unary calls to the legacy /m/api/<method>
-    // surface (see mobile-api.ts), which the adapter serves.
-    const bridge = readFileSync(new URL('../src/mobile-api.ts', import.meta.url), 'utf8')
-    expect(bridge).toContain('/m/api/')
+  it('rejects a response intended for a different RPC', async () => {
+    setRpcIO({ fetch: async () => Response.json(wrap('unrelated', { result: { ok: true, value: [] } })) })
+    await expect(callUnary('session.list', {})).rejects.toThrow('response envelope mismatch')
   })
 })
 
-describe.skipIf(!apiproxyDist)('mux SSE frame contract pins (rc line)', () => {
-  const eventsDist = resolveDist('../src/api-proxy-types')
-  const rpcDist = resolveDist('../src/api-proxy-types')
-  const sessionsDist = resolveDist('../src/api-proxy-types')
+describe('mux SSE frame contracts', () => {
+  const event: SessionEvent = { type: 'extension/custom', seq: 1, time: 12, data: ['extra', { nested: true }] }
+  const frame: MuxFrame = { type: 'session/event', sessionId: 's', event }
+  const envelope: ServerRequest = { type: 'server-request', rpcId: RpcId('r'), method: 'events.mux', payload: frame }
 
-  it('the mux frame union still discriminates on session/queue and session/event', () => {
-    // The /m/api/events.mux stream carries these two frame kinds; a renamed
-    // discriminator would silently desynchronize the mobile client's parse.
-    expect(eventsDist).toContain("z.literal('session/queue')")
-    expect(eventsDist).toContain("z.literal('session/event')")
-    expect(eventsDist).toContain("discriminatedUnion('type')")
+  it('accepts the queue and event discriminants, excluding unknown frames', () => {
+    const queue: MuxFrame = { type: 'session/queue', sessionId: 's', items: [] }
+    expect(muxFrameSchema.parse(queue)).toEqual(queue)
+    expect(muxFrameSchema.parse(frame)).toEqual(frame)
+    expect(muxFrameSchema.safeParse({ type: 'unknown/frame' }).success).toBe(false)
   })
 
-  it('a session/event frame still carries a wide SessionEvent payload', () => {
-    // Session events are a strict envelope with wide data — event types are
-    // runtime values (user/message, assistant/chunk, assistant/message), not
-    // schema enums, so the pin is the passthrough shape, not a type list.
-    expect(eventsDist).toContain('sessionEventSchema')
-    expect(sessionsDist).toContain('type: z.string()')
-    expect(sessionsDist).toContain('data: z.unknown()')
+  it('preserves extension events and opaque data through both host schemas', () => {
+    const wire = serverRequestSchema.parse(JSON.parse(JSON.stringify(envelope)))
+    expect(muxFrameSchema.parse(wire.payload)).toEqual({ type: 'session/event', sessionId: 's', event })
   })
 
-  it('the server-request envelope still carries rpcId + method + payload', () => {
-    expect(rpcDist).toContain("z.literal('server-request')")
-    expect(rpcDist).toContain('rpcId: rpcIdSchema')
-    expect(rpcDist).toContain('method: z.string()')
-    expect(rpcDist).toContain('payload: z.unknown()')
+  it('requires the server-request type, rpcId and method', () => {
+    for (const invalid of [{ type: 'client-request' }, { rpcId: 1 }, { method: null }]) {
+      expect(serverRequestSchema.safeParse({ ...envelope, ...invalid }).success).toBe(false)
+    }
   })
 
-  it('the mobile bridge still wraps mux frames in the server-request envelope', () => {
-    // c3fd4cd: the bridge must emit the full envelope, or the client's
-    // serverRequestSchema gate drops every frame and the phone falls back to
-    // polling. Pin the exact wire literal so a refactor cannot regress it.
-    const bridge = readFileSync(new URL('../src/mobile-api.ts', import.meta.url), 'utf8')
-    expect(bridge).toContain("type: 'server-request' as const, rpcId: frame.rpcId, method: 'events.mux', payload: frame.payload")
+  // Feed the actual browser client via its EventSource seam. The host route's
+  // live and replayed envelopes are exercised in mobile-api.spec.ts.
+  function receive(...messages: unknown[]) {
+    const source: EventSourceLike = { onmessage: null, onerror: null, close() {} }
+    const sourceFactory = vi.fn(() => source)
+    const client = new MuxClient(undefined, { sourceFactory, runningProbe: async () => [] })
+    const received = vi.fn()
+    client.onFrame(received)
+    try {
+      client.start()
+      expect(sourceFactory).toHaveBeenCalledWith('/m/api/events.mux')
+      for (const message of messages) source.onmessage?.({ data: JSON.stringify(message) })
+      return received.mock.calls
+    } finally {
+      client.stop()
+    }
+  }
+
+  it('passes the frame and correlation id to the mobile listener', () => {
+    expect(receive(envelope)).toEqual([[frame, 'r']])
   })
 
-  it('the mobile client still validates the envelope, then the frame', () => {
-    // A delivered frame proves the SSE channel is live; dropping either gate
-    // would silently kill the stream (the pre-c3fd4cd bug: bare frames were
-    // rejected by the envelope schema and the phone fell back to polling).
-    const client = readFileSync(new URL('../src/mobile/mux.ts', import.meta.url), 'utf8')
-    expect(client).toContain('serverRequestSchema.safeParse(parsed)')
-    expect(client).toContain('muxFrameSchema.safeParse(envelope.data.payload)')
+  it('ignores bare frames and malformed envelopes without losing the next valid event', () => {
+    expect(receive(frame, { ...envelope, rpcId: null }, { ...envelope, payload: { type: 'unknown/frame' } },
+      { ...envelope, payload: { type: 'session/event', sessionId: 's' } }, envelope)).toEqual([[frame, 'r']])
   })
 })

@@ -1,13 +1,9 @@
 /**
  * The one authoritative list of mux frame discriminants.
  *
- * This used to be written out three times — the `MuxFrame` union (17 arms), the
- * host's `MUX_FRAME_TYPES` (15 entries, missing `goal/activation` and
- * `mux/ping`) and the phone's own copy (16 entries, missing `goal/activation`).
- * The drift was not cosmetic: the host emits `goal/activation` and ChatView
- * waits for it, but the phone's whitelist dropped the frame on arrival, so the
- * goal bar's pause/resume button never followed the host. Two other arms
- * (`session/queue`, `session/jobs`) had no producer at all.
+ * Keep host forwarding and phone filtering in lockstep. A frame missing from
+ * either side used to leave the goal bar stuck even after the host had
+ * acknowledged the action. Workspace invalidation is also host-wide.
  *
  * Keeping the table in a browser-safe module (no zod, no node imports) lets the
  * host half and the mobile bundle share it: tsdown inlines it into `mobile.js`.
@@ -24,6 +20,7 @@ import type { MuxFrame } from '../api-proxy-types.ts'
  * Record type is what enforces completeness.
  */
 export const MUX_FRAME_TABLE: Record<MuxFrame['type'], true> = {
+  'host/workspaces-invalidated': true,
   'session/event': true,
   'session/subscribed': true,
   'approval/requested': true,

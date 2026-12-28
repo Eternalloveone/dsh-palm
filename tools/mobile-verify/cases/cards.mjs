@@ -1,7 +1,7 @@
 /**
  * 卡片与消息交互（cards 组）：过程卡展开、交付卡折叠、长按菜单、引用/复制。
  */
-import { chatMetrics, dragContent } from '../lib/harness.mjs'
+import { chatMetrics, longPressVisibleMessage } from '../lib/harness.mjs'
 
 export default [
   {
@@ -116,49 +116,7 @@ export default [
     title: '长按消息正文出现操作菜单',
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
-      // 找一条**真的可见**的正文来长按。
-      //
-      // 不能直接取 `.chat-md-body` 的最后一条：这一轮如果还在跑，末尾那些正文挂在
-      // 过程卡里（收起时高度为 0），Playwright 的 scrollItIntoView 对零高度元素不生效，
-      // 于是时而找不到坐标（实测过一次假失败）。这里改成：先筛「有实际尺寸」的正文，
-      // 再从下往上一档档滚，直到某条落进可点区域；实在没有就跳过（不冒充通过）。
-      let spot = null
-      for (let attempt = 0; attempt < 10 && spot === null; attempt += 1) {
-        spot = await page.evaluate(() => {
-          // 只挑**过程卡之外**的正文：卡片里的正文是过程体，长按菜单挂在外层消息行上，
-          // 点进去不会弹菜单（实测「长按后没有出现菜单」就是这么来的）。
-          const all = [...document.querySelectorAll('.chat-msg .chat-md-body')]
-          const bodies = all.filter(el => el.closest('.chat-proc') === null)
-          if (bodies.length === 0) bodies.push(...all)
-          // 正文块动辄一两千像素高：要求「顶部落在某个窄带」几乎永不成立（实测正是这条让
-          // 用例假失败）。改成「整块与可点区域相交」，点击点再夹进可视范围。
-          const BAND_TOP = 140
-          const BAND_BOTTOM = 520
-          for (let i = bodies.length - 1; i >= 0; i -= 1) {
-            const rect = bodies[i].getBoundingClientRect()
-            if (rect.height < 24 || rect.width < 100) continue
-            const intersects = rect.top < BAND_BOTTOM && rect.bottom > BAND_TOP
-            if (!intersects) continue
-            const y = Math.round(Math.min(BAND_BOTTOM, Math.max(BAND_TOP, rect.top + 60)))
-            return { x: Math.round(rect.x + 24), y }
-          }
-          return null
-        })
-        if (spot === null) {
-          // 必须用**真手势**往上滚：直接写 scrollTop 会被应用当成程序化回声、重新钉回底部
-          // （实测改 8 次 scrollTop 一点没动，于是这条用例一直报「视口里没有可长按的正文」）。
-          await dragContent(page, 340)
-        }
-      }
-      ctx.assert(spot !== null, '视口里没有可长按的正文')
-      const session = await page.context().newCDPSession(page)
-      await session.send('Input.dispatchTouchEvent', {
-        type: 'touchStart',
-        touchPoints: [{ x: spot.x, y: spot.y, id: 1, radiusX: 2, radiusY: 2, force: 1 }],
-      })
-      await page.waitForTimeout(800)
-      await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-      await page.waitForTimeout(700)
+      ctx.assert(await longPressVisibleMessage(page), '视口里没有可长按的正文')
       const menu = await page.evaluate(() => {
         const el = document.querySelector('.ctx-menu')
         return el === null ? null : [...el.querySelectorAll('button')].map(button => (button.textContent ?? '').trim())

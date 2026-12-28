@@ -48,7 +48,7 @@
 | 机制 | 在哪 | 一句话 |
 |---|---|---|
 | **首屏一次成型** | `data/impl/session.ts`（`entryLoads` 闸门） | 同会话的行、目标、队列、回合、投影在同一次快照里到达，不再"先出壳再长" |
-| **消息虚拟窗口** | `views/chat/hooks/use-row-window.ts` | 只把最近一屏挂进 DOM，往上滑再补；窗口 `[anchor-6, anchor+24]`，上下用等高占位撑住 |
+| **消息虚拟窗口** | `views/chat/hooks/use-row-window.ts` | 首次最多挂载 32 行，随后每次扩展 18 行，上限 96 行。双向移动窗口，按消息 ID 和实测位置保持阅读位置 |
 | **抽屉窗口化** | `ui/use-drawer-window.ts` | 首屏画 20 行，滑到近底每次补 20；滑入期 `content-visibility: hidden` |
 | **队列版本栅栏** | `stream/session-store.ts` | 陈旧快照不能复活已删的排队消息；`applyQueueAck` 被栅栏拒绝时不写快照 |
 | **皮肤层** | `styles/6XX-*.css` + `platform/skin.ts` + `assets/skins/` | `html[data-skin]` 切令牌 + 装饰层，素材按套存放（manifest 驱动） |

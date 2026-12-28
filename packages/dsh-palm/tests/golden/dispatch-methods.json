@@ -1,6 +1,6 @@
 {
   "$comment": "已注册的 RPC 方法名快照（分发表 + api/*.ts 处理器数组）。少一个 = 手机端点不动某个功能。",
-  "count": 60,
+  "count": 63,
   "methods": [
     "agentPreset.list",
     "mobile.commandExec",
@@ -51,6 +51,7 @@
     "session.models",
     "session.prompt",
     "session.rename",
+    "session.resumeQueue",
     "session.search",
     "session.selectModel",
     "session.updateQueue",
@@ -61,6 +62,8 @@
     "workspace.create",
     "workspace.delete",
     "workspace.list",
-    "workspace.rename"
+    "workspace.pinSession",
+    "workspace.rename",
+    "workspace.unpinSession"
   ]
 }

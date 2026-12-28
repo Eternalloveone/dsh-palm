@@ -58,6 +58,12 @@ export function readDraft(sessionId: string): string {
   return storeOf(sessionId).value
 }
 
+/** 首句受理可能晚于卸载，不能把切页后写入的新草稿一起清掉。 */
+export function clearSubmittedDraft(key: string, submitted: string): void {
+  if (stores.get(key)?.value === submitted) writeDraft(key, '')
+  else if (!stores.has(key) && loadDraft(key) === submitted) removeDraft(key)
+}
+
 function writeDraft(sessionId: string, next: SetStateAction<string>): void {
   const store = storeOf(sessionId)
   const value = typeof next === 'function' ? next(store.value) : next
@@ -163,25 +169,26 @@ function useDraftPersistence(sessionId: string, control: DraftControl): void {
     }
     commit(readDraft(sessionId))
     const unsubscribe = subscribeDraft(sessionId, () => { commit(readDraft(sessionId)) })
-    return () => {
-      unsubscribe()
-      if (saveTimerRef.current !== undefined) {
-        clearTimeout(saveTimerRef.current)
-        saveTimerRef.current = undefined
-      }
-    }
-  }, [sessionId])
-
-  useEffect(() => {
-    return () => {
-      // Unmount / session switch: flush the CURRENT text immediately (the
-      // debounce timer may never fire if the view is torn down first).
+    const flush = () => {
+      if (saveTimerRef.current === undefined) return
+      clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = undefined
       if (lastNonEmptyRef.current !== '') saveDraft(sessionId, lastNonEmptyRef.current)
     }
+    const onVisibility = () => { if (document.visibilityState === 'hidden') flush() }
+    window.addEventListener('pagehide', flush)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      unsubscribe()
+      window.removeEventListener('pagehide', flush)
+      document.removeEventListener('visibilitychange', onVisibility)
+      flush()
+    }
   }, [sessionId])
+
 }
 
-/** 订阅型入口（测试 / 需要跟着重渲染的地方）。 */
+/** 订阅草稿文本并启用持久化。 */
 export function useChatDraft(sessionId: string): ChatDraft {
   const draft = useDraftValue(sessionId)
   useDraftPersistence(sessionId, useDraftControl(sessionId))

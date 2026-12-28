@@ -1,39 +1,10 @@
-/**
- * 消息列表的虚拟窗口：DOM 里只保留视口附近十来行，其余用上下两块占位撑着。
- *
- * ## 为什么（2026-11-15，真机数据）
- *
- * 真机会话是工具调用密集型：29 条用户消息 → 1314 个事件（tool/call 170、
- * step/start 170、step/end 170、tool/result 169）→ **97 个直接子元素 / 5.5 万像素**。
- * 同机 20× 降频实测行数与滚动的关系：
- *
- * | 渲染行数 | p95 | max |
- * |---|---|---|
- * | 3 | 55ms | 194ms |
- * | 15 | 76ms | 206ms |
- * | 38 | 124ms | 653ms |
- * | 97 | 229~392ms | 2679~3333ms |
- *
- * 行数是唯一强相关变量。用户真机上报的 max 3311ms 与 97 行这一档完全吻合。
- *
- * ## 为什么不是"往上翻就多画点"（上一版失败的原因）
- *
- * 上一版用 IntersectionObserver 在滚到占位时 `extra += N`，只增不减。每次
- * 「加载更早」插入新行都会再次触发，`extra` 一路累加，窗口最终撑回全量 ——
- * 窗口化把自己取消了，还额外背了占位重排的代价（p95 反而 285ms）。
- *
- * 这一版改成**由滚动位置反推窗口**：
- * - 行高来自 `lib/row-metrics.ts`（**实测优先、没测到才估**）；
- * - 视口顶部落在第几行，窗口就开到那附近，**start 有上界**，永远不会被撑回全量；
- * - 上下各留一块占位（高度也来自同一份账本），所以总高与"画了哪些行"无关。
- *
- * @module dsh-palm/mobile/views/chat/hooks/use-row-window
- */
-
+/** Bound the live DOM and measure real edges so an estimated spacer can never strand the reader. */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRowMetrics } from '../lib/row-metrics.ts'
+import { changedFrom } from '../../../render/row-change.ts'
 
-/** 一次补齐挂多少行（首帧只挂一屏，之后每 120ms 多一屏，直到整份在 DOM 里）。 */
+/** Idle expansion and scroll overscan, in rows. */
+export const WINDOW_MAX_ROWS = 96
 export const WINDOW_RENDER_ROWS = 18
 /** 少于这么多行就不窗口化：短会话本来不贵，也让既有行为保持不变。 */
 export const WINDOW_MIN_ROWS = 32
@@ -41,8 +12,12 @@ export const WINDOW_MIN_ROWS = 32
 export interface RowWindowInput {
   /** 当前总行数。 */
   total: number
+  rows?: readonly unknown[]
+  keySource?: object
+  estimateSource?: object
   /** 焦点行下标（-1 = 没有焦点）。搜索定位要求它在窗口里。 */
   focusIndex: number
+  focusTick?: number
   /** 换会话时重置窗口。 */
   sessionKey: string
   /** 第 index 行的估算高度。必须是**纯函数**：账本里没测到那些行的输入。 */
@@ -79,157 +54,186 @@ export interface RowWindow {
 /** 没给 `keyOf` 时的兜底：不启用实测。 */
 const NO_KEY = (): undefined => undefined
 
-/**
- * 计算虚拟窗口。
- *
- * @param input - 见 {@link RowWindowInput}
- * @returns 渲染区间与上下占位高度
- */
+/** A bounded, contiguous window. A null start follows the live tail. */
+interface Range {
+  start: number | null
+  size: number
+}
+
+const initialRange = (): Range => ({ start: null, size: WINDOW_MIN_ROWS })
+const clamp = (start: number, total: number, size: number): number =>
+  Math.max(0, Math.min(start, total - size))
+
 export function useRowWindow(input: RowWindowInput): RowWindow {
-  const { total, focusIndex, sessionKey, estimate, scroller, keyOf, onGeometryShift, onRowsResized } = input
-
-  /** 从尾部往上数，这一帧挂多少行（首帧只挂一屏，其余在空闲里补齐）。 */
-  const [mountedState, setMounted] = useState(WINDOW_MIN_ROWS)
-  /** 账本里高度变了就 +1：占位与总高要重算一次。 */
+  const { total, focusIndex, sessionKey, estimate, scroller, keyOf = NO_KEY, onGeometryShift, onRowsResized } = input
+  const [range, setRange] = useState<Range>(initialRange)
   const [, setGeometryVersion] = useState(0)
-
-  /*
-   * 定锚用的两个入参走 ref：它们**每个渲染都是新值**（`estimate` 是调用点的内联箭头）。
-   * 放进依赖里会让 effect 每帧重建、而 cleanup 会顺手清掉计时器 —— 流式期间
-   * 每 16ms 一次渲染，80ms 的定锚就永远等不到空闲，锚点冻在某一帧上，之后新增的行
-   * 全部落到窗口外、DOM 里干脆没有它们（真机：正文不再出现，只能关掉 PWA 重进）。
-   */
   const estimateRef = useRef(estimate)
   estimateRef.current = estimate
-  const keyOfRef = useRef(keyOf ?? NO_KEY)
-  keyOfRef.current = keyOf ?? NO_KEY
   const shiftRef = useRef(onGeometryShift)
   shiftRef.current = onGeometryShift
-  const totalRef = useRef(total)
-  totalRef.current = total
-
   const metricsRef = useRef<ReturnType<typeof createRowMetrics> | null>(null)
   if (metricsRef.current === null) metricsRef.current = createRowMetrics(() => estimateRef.current)
   const metrics = metricsRef.current
-
-  /*
-   * 换会话（2026-12-15 白盒复核）：窗口状态与实测账本必须**渲染期同步复位**。
-   * 以前放在 useEffect（paint 之后）：首帧还沿用上一场的 mounted（上一场补齐后 = total，
-   * 新会话首帧会把整份挂上）和上一场的实测高度（messageKey 的 t{turn}.{step} 跨会话
-   * 撞键），等 paint 后才掉回 32 行、再 120ms 一屏补回来 → 闪/跳。
-   */
-  const sessionRef = useRef(sessionKey)
-  const prevTotalRef = useRef(total)
-  const prevHeadRef = useRef<string | undefined>(total > 0 ? keyOfRef.current(0) : undefined)
-  const headKey = total > 0 ? keyOfRef.current(0) : undefined
-  if (sessionRef.current !== sessionKey) {
-    sessionRef.current = sessionKey
-    prevTotalRef.current = total
-    prevHeadRef.current = headKey
+  const pinned = useRef(true)
+  const previous = useRef<{
+    session: string; total: number; head?: string | undefined; first?: string | undefined
+    rows?: readonly unknown[]; keySource?: object; estimateSource?: object
+    start: number; focus?: string | undefined
+  } | undefined>(undefined)
+  const old = previous.current
+  const head = total ? keyOf(0) : undefined
+  const focus = focusIndex < 0 ? undefined : `${keyOf(focusIndex) ?? focusIndex}:${input.focusTick ?? 0}`
+  let next = range
+  if (old && old.session !== sessionKey) {
     metrics.reset()
-    setMounted(WINDOW_MIN_ROWS)
-    setGeometryVersion(version => version + 1)
-  } else if (total > prevTotalRef.current && prevTotalRef.current > 0 && headKey === prevHeadRef.current) {
-    /*
-     * 尾部追加（首行身份不变）时窗口起点必须**原地不动**。以前 mounted 不变，
-     * start=total−mounted 每来一行就往后挪一格 → 顶部已挂行先被卸成占位、等 120ms
-     * 补齐才回来（读者正读到那儿就是「整行忽然没了」）。同步把 mounted 也涨 delta。
-     * 首屏加载（0→N）或前面补页（首行身份变了）**不**触发：那时仍从尾部一屏开始。
-     */
-    const delta = total - prevTotalRef.current
-    prevTotalRef.current = total
-    prevHeadRef.current = headKey
-    setMounted(current => Math.min(total, current + delta))
-  } else {
-    prevTotalRef.current = total
-    prevHeadRef.current = headKey
+    pinned.current = true
+    next = initialRange()
+  } else if (old && old.total && (old.total !== total || old.head !== head)) {
+    const added = total - old.total
+    if (range.start === null && pinned.current) {
+      if (added > 0 && old.head === head) {
+        next = { start: null, size: Math.min(WINDOW_MAX_ROWS, range.size + added) }
+      }
+    } else {
+      // Prefer a retained row over a count delta. Pagination can merge boundary rows.
+      let first = old.start
+      // At the top the scroll offset can stay exactly zero through a prepend.
+      // Mount both page heads so a missing scroll event cannot leave a blank spacer.
+      const overlap = first === 0 && added > 0 && added <= WINDOW_MAX_ROWS - WINDOW_MIN_ROWS
+      if (!overlap && old.first !== undefined && keyOf(first) !== old.first) {
+        if (first + added >= 0 && keyOf(first + added) === old.first) first += added
+        else {
+          for (let i = 0; i < total; i++) {
+            if (keyOf(i) === old.first) { first = i; break }
+          }
+        }
+      }
+      const size = overlap ? WINDOW_MAX_ROWS : range.size
+      next = { start: clamp(first, total, size), size }
+    }
   }
-
-  // 账本按这次渲染的行序刷新（行数/首尾身份没变时是空转）。
-  metrics.setRows(total, keyOfRef.current)
-
-  /*
-   * **根治点：下方永远是真实内容。**
-   *
-   * 旧设计让窗口停在历史中段，后面那些行只由"估值占位"顶着高度 —— 于是滚动条总高
-   * 是算出来的，读者能滚进一段没有任何行元素的虚空（真机整屏空白，2026-11-18），
-   * 而"是否贴底"又靠这份估值，一错就再也出不来。
-   *
-   * 现在反过来：`end` 恒等于 `total`、下方**永不**留占位，只把还没挂载的历史放在
-   * 上方；挂载按"一屏一次"补齐，首帧只画尾部一屏（进会话不慢）。
-   */
-  const mounted = Math.min(Math.max(mountedState, WINDOW_MIN_ROWS), total)
-  let start = total - mounted
-  const end = total
-  // 焦点行（搜索定位）不在挂载范围里就整份挂上 —— 定位靠真实 DOM 找元素。
-  if (focusIndex >= 0 && focusIndex < start) start = 0
-  const topSpacer = start === 0 ? 0 : metrics.offset(start)
-  // 视口以上的行不再接受新测量值 —— 改了它，上方占位会抖。
+  const limit = Math.min(WINDOW_MAX_ROWS, total)
+  const from = next.start ?? Math.max(0, total - next.size)
+  if (focus !== undefined && (old?.session !== sessionKey || old.focus !== focus)
+    && (focusIndex < from || focusIndex >= from + next.size)) {
+    next = { start: clamp(focusIndex - Math.floor(limit / 2), total, limit), size: WINDOW_MAX_ROWS }
+    pinned.current = false
+  }
+  if (next !== range) setRange(next)
+  const start = clamp(next.start ?? total - next.size, total, next.size)
+  const end = Math.min(total, start + next.size)
+  const { rows, keySource, estimateSource } = input
+  const unchanged = old && rows && old.rows && old.session === sessionKey && old.keySource === keySource
+    && old.estimateSource === estimateSource ? changedFrom(old.rows, rows) ?? 0 : undefined
+  previous.current = { session: sessionKey, head, total, start, first: total ? keyOf(start) : undefined, focus, rows, keySource, estimateSource }
+  metrics.setRows(total, keyOf, unchanged)
   metrics.setAnchor(start)
-  const bottomSpacer = 0
+  const topSpacer = start ? metrics.offset(start) : 0
+  const bottomSpacer = end < total ? metrics.totalHeight() - metrics.offset(end) : 0
 
-  /*
-   * 补齐：一次只多挂一屏，然后让出主线程 —— 一次挂满会把进会话按住（真机就是卡）。
-   * 这是后台行为：用户在看尾部，补上来的都是他看不见的历史。
-   *
-   * **链条自己续、不挂在渲染上**（2026-12-04 修）：`start`/`total` 在流式回合里
-   * 每一帧都在变，只要它们进了依赖，cleanup 就把上一拍的计时器清掉，补齐永远等不到
-   * 那 120ms —— 窗口冻在"尾部一屏"，更早的行（包括开这个回合的那条用户消息）整场
-   * 都不进 DOM，屏幕上就是「我的话没了，只剩回复和工具卡」。这里只在"是否还在补"
-   * 翻转时重建链条，行数用 ref 读。
-   */
-  const filling = start > 0
+  // Keep the timer alive during streaming, but stop once the bounded tail is warm.
+  const filling = next.start === null && next.size < limit
   useEffect(() => {
-    if (scroller === null || !filling) return
-    let cancelled = false
-    let timer = 0
-    const step = (): void => {
-      if (cancelled) return
-      setMounted(current => Math.min(totalRef.current, current + WINDOW_RENDER_ROWS))
-      timer = window.setTimeout(step, 120)
-    }
-    timer = window.setTimeout(step, 120)
-    return () => {
-      cancelled = true
-      window.clearTimeout(timer)
-    }
+    if (!scroller || !filling) return
+    const timer = window.setInterval(() => {
+      setRange(state => state.start !== null ? state : {
+        start: null, size: Math.min(WINDOW_MAX_ROWS, state.size + WINDOW_RENDER_ROWS),
+      })
+    }, 120)
+    return () => window.clearInterval(timer)
   }, [scroller, filling, sessionKey])
 
-  /*
-   * 读者往上滑到已挂载区间的上沿：**当场**再挂一屏，别等他滑进还没挂的那段。
-   * 只读 `scrollTop/clientHeight`（滚动事件里本来就有），不做额外布局查询。
-   */
-  useEffect(() => {
-    if (scroller === null) return
+  // Hold a real row across a window shift. For a fling entirely into a spacer
+  // there is no shared row, so place the new target at its intended viewport offset.
+  const anchor = useRef<{ node?: Element; key?: string | undefined; top: number; session: string; y: number; bottom?: boolean } | undefined>(undefined)
+  const geometry = useRef<{ scroller: HTMLElement; sessionKey: string; start: number; total: number; height: number } | undefined>(undefined)
+  useLayoutEffect(() => {
+    const pending = anchor.current
+    anchor.current = undefined
+    if (!scroller) { geometry.current = undefined; return }
+    const prior = geometry.current
+    const height = scroller.scrollHeight
+    geometry.current = { scroller, sessionKey, start, total, height }
+    if (pending?.bottom && pending.session === sessionKey && pinned.current && end === total) {
+      const delta = height - scroller.clientHeight - scroller.scrollTop
+      if (delta > 0) shiftRef.current?.(delta)
+      return
+    }
+    if (pending && pending.session === sessionKey && Math.abs(scroller.scrollTop - pending.y) < 2) {
+      const node = pending.node?.isConnected ? pending.node
+        : [...scroller.querySelectorAll('[data-row-key]')].find(el => el.getAttribute('data-row-key') === pending.key)
+      if (node) {
+        const delta = node.getBoundingClientRect().top - pending.top
+        if (Math.abs(delta) >= 0.5) shiftRef.current?.(delta)
+        return
+      }
+    }
+    // Progressive tail expansion changes only content above the reader.
+    if (prior?.scroller === scroller && prior.sessionKey === sessionKey && prior.total === total
+      && end === total && start < prior.start && prior.height && focusIndex < 0) {
+      const delta = height - prior.height
+      if (delta) shiftRef.current?.(delta)
+    }
+  }, [scroller, sessionKey, start, end, total, focusIndex])
+
+  useLayoutEffect(() => {
+    if (!scroller || !total) return
     const onScroll = (): void => {
-      if (scroller.scrollTop > scroller.clientHeight * 1.5) return
-      setMounted(current => (current >= total ? current : Math.min(total, current + WINDOW_RENDER_ROWS)))
+      const y = scroller.scrollTop
+      const size = scroller.clientHeight
+      const height = scroller.scrollHeight
+      // A spacer can settle after the observer measured it. Pair the next
+      // expansion with the height the reader actually scrolled in.
+      const observed = geometry.current
+      if (observed?.scroller === scroller && observed.sessionKey === sessionKey) observed.height = height
+      const gap = height - size - y
+      pinned.current = gap <= 2
+      if (total <= WINDOW_MAX_ROWS) {
+        if (start && y <= Math.max(size * 1.5, topSpacer + size)) {
+          setRange(state => ({ start: null, size: Math.min(WINDOW_MAX_ROWS, state.size + WINDOW_RENDER_ROWS) }))
+        }
+        return
+      }
+      if (pinned.current) {
+        if (end !== total || next.start !== null) {
+          if (end !== total) anchor.current = { bottom: true, session: sessionKey, top: 0, y }
+          setRange({ start: null, size: WINDOW_MAX_ROWS })
+        }
+        return
+      }
+      if (y <= 1) {
+        if (start) setRange({ start: 0, size: WINDOW_MAX_ROWS })
+        return
+      }
+      const view = scroller.getBoundingClientRect()
+      const before = start ? scroller.querySelector('[data-window-edge="before"]')?.getBoundingClientRect() : undefined
+      const after = end < total ? scroller.querySelector('[data-window-edge="after"]')?.getBoundingClientRect() : undefined
+      const above = before ? view.top - before.bottom : y - topSpacer
+      const below = after ? after.top - view.bottom : gap - bottomSpacer
+      const up = start > 0 && above < size * 1.5
+      const down = end < total && below < size * 1.5
+      if (!up && !down) return
+      let target: number
+      if (up && above < -size || down && below < -size) {
+        const pos = up ? topSpacer + above : metrics.offset(end) - below - size
+        const index = metrics.indexAt(pos)
+        target = clamp(index - Math.floor(limit / 2), total, limit)
+        anchor.current = { key: keyOf(index), top: view.top + metrics.offset(index) - pos, session: sessionKey, y }
+      } else {
+        target = clamp(up ? start - WINDOW_RENDER_ROWS : end + WINDOW_RENDER_ROWS - limit, total, limit)
+        for (const node of scroller.querySelectorAll('[data-row-key]')) {
+          const rect = node.getBoundingClientRect()
+          if (rect.bottom <= view.top || rect.top >= view.bottom) continue
+          anchor.current = { node, top: rect.top, session: sessionKey, y }
+          break
+        }
+      }
+      if (target !== start || end - start < limit) setRange({ start: target, size: WINDOW_MAX_ROWS })
     }
     scroller.addEventListener('scroll', onScroll, { passive: true })
     return () => scroller.removeEventListener('scroll', onScroll)
-  }, [scroller, total])
-
-  // 只补同一窗口向上铺开产生的高差。历史补页由 useChatHistory 按行恢复，
-  // 尾部追加由贴底状态机决定是否跟随，不能把它们也当成视口上方的位移。
-  const geometry = useRef<{ scroller: HTMLElement; sessionKey: string; start: number; total: number; height: number } | undefined>(undefined)
-  useLayoutEffect(() => {
-    if (!scroller) { geometry.current = undefined; return }
-    const previous = geometry.current
-    const height = scroller.scrollHeight
-    geometry.current = { scroller, sessionKey, start, total, height }
-    if (previous?.scroller !== scroller || previous.sessionKey !== sessionKey || previous.total !== total
-      || start >= previous.start || !previous.height || focusIndex >= 0) return
-    const delta = height - previous.height
-    if (delta) shiftRef.current?.(delta)
-  }, [scroller, sessionKey, start, total, focusIndex])
-
-  /*
-   * 实测高度：ResizeObserver 盯住**当前渲染出来的行**（只有它们在 DOM 里）。
-   *
-   * 一次布局会连发很多条回调（进会话时几十行逐行上屏、图片解码、卡片展开），
-   * 所以整批合成一次重算，而不是每条都 setState。
-   * 依赖里带 `start/end`：新进窗口的行要补挂观察器。
-   */
+  }, [scroller, total, start, end, sessionKey, topSpacer, bottomSpacer, metrics, limit, keyOf, next.start])
   useEffect(() => {
     if (scroller === null || typeof ResizeObserver === 'undefined') return
     let changed = false

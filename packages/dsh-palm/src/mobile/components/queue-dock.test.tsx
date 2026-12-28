@@ -24,6 +24,22 @@ describe('QueueDock', () => {
   beforeEach(() => { cleanup() })
   afterEach(() => { cleanup() })
 
+  it('只给支持恢复的空闲会话显示继续执行，连点不重复唤醒', () => {
+    const props = baseProps({ items: [queued('q1', '正文')] })
+    const onResume = vi.fn(() => new Promise<void>(() => {}))
+    const view = render(<QueueDock {...props} running={false} />)
+    expect(screen.queryByRole('button', { name: '继续执行队列' })).toBeNull()
+    view.rerender(<QueueDock {...props} onResume={onResume} />)
+    expect(screen.queryByRole('button', { name: '继续执行队列' })).toBeNull()
+    view.rerender(<QueueDock {...props} running={false} onResume={onResume} />)
+    const button = screen.getByRole('button', { name: '继续执行队列' })
+    fireEvent.click(button)
+    fireEvent.click(button)
+    expect(onResume).toHaveBeenCalledTimes(1)
+    expect(onResume).toHaveBeenCalledWith('q1')
+    expect(props.onSteer).not.toHaveBeenCalled()
+  })
+
   it('renders nothing for an empty queue', () => {
     const { container } = render(<QueueDock {...baseProps()} />)
     expect(container.firstChild).toBeNull()
@@ -74,6 +90,22 @@ describe('QueueDock', () => {
     expect(screen.queryByText(/插话中/)).toBeNull()
   })
 
+  it('does not retarget destructive actions to an unrelated item with the same text', () => {
+    const { rerender } = render(<QueueDock {...baseProps({ items: [queued('q1', '继续')] })} />)
+    fireEvent.click(screen.getByRole('button', { name: '排队消息：继续' }))
+    rerender(<QueueDock {...baseProps({ items: [queued('q2', '继续')] })} />)
+    expect((screen.getByRole('menuitem', { name: /删除/ }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('disables text-only operations for a file even when an old producer sets editable', () => {
+    const item = { ...queued('q1', '附件'), keepParts: [{ type: 'file', receiptId: 'held' }] }
+    render(<QueueDock {...baseProps({ items: [item] })} />)
+    fireEvent.click(screen.getByRole('button', { name: '排队消息：附件' }))
+    for (const name of [/编辑/, /撤回并放回输入框/]) {
+      expect((screen.getByRole('menuitem', { name }) as HTMLButtonElement).disabled).toBe(true)
+    }
+  })
+
   it('非纯文本只能删/插队，编辑在动作表里是灰的', () => {
     const props = baseProps({
       items: [
@@ -87,9 +119,10 @@ describe('QueueDock', () => {
     expect((screen.getByRole('menuitem', { name: '编辑' }) as HTMLButtonElement).disabled).toBe(true)
   })
 
-  it('steer is disabled while the agent is not running', () => {
+  it('idle queues explain the wait without offering a dead steer button', () => {
     render(<QueueDock {...baseProps({ running: false, items: [queued('q1', '排队消息')] })} />)
-    expect((screen.getByRole('button', { name: '立即插入当前回合' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.queryByRole('button', { name: '立即插入当前回合' })).toBeNull()
+    expect(screen.getByText('等待宿主调度')).toBeTruthy()
   })
 
   it('头行常显计数与说明；只有 1 条时不折叠（不必多点一次）', () => {

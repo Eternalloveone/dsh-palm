@@ -58,6 +58,18 @@ describe('工作区面板：路径整形', () => {
     expect(relativeDay('不是时间', NOW)).toBe('')
   })
 
+  it('多目录工作区按资源搜索和归属。相同目录的活动必须有会话成员证据', () => {
+    const a = { workspaceId: 'a', path: '/same', resourcePaths: ['/same', '/other/lib'], sessionIds: ['s1'] }
+    const b = { workspaceId: 'b', path: '/same', resourcePaths: ['/same', '/other'] }
+    expect(matchesQuery(a, 'other/lib')).toBe(true)
+    const result = workspaceActivityOf([a, b], [
+      { sessionId: 's1', updatedAt: 5, cwd: '/other' },
+      { sessionId: 's2', updatedAt: 7, cwd: '/other/lib/tests' },
+      { sessionId: 's3', updatedAt: 11, cwd: '/same' },
+    ])
+    expect([...result]).toEqual([['a', 7]])
+  })
+
   it('搜索同时匹配名称与路径', () => {
     const workspace = ws('a', 'D:\\proj\\proj-b\\1.FEP\\proj-b')
     expect(matchesQuery(workspace, 'proj-b')).toBe(true)

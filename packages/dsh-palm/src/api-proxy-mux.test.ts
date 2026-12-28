@@ -9,7 +9,7 @@
  * 这组测试锁住修复后的接线：宿主总线 `session/event` 在 setup 时**一次性**
  * 注册（覆盖所有会话，不留"订阅开始"空窗），并原样转发成带 sessionId 的 mux 帧。
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { MuxBroadcast, setupMuxSources } from './api-proxy-mux.ts'
 import type { MuxFrame } from './api-proxy-types.ts'
 
@@ -65,6 +65,34 @@ function collector(broadcast: MuxBroadcast, accept?: (frame: MuxFrame) => boolea
 }
 
 describe('setupMuxSources', () => {
+  it('resubscribes after control loss with an abortable backoff, and rejects malformed frames', async () => {
+    vi.useFakeTimers()
+    const { ctx } = fakeCtx()
+    const broadcast = new MuxBroadcast()
+    const sink = collector(broadcast)
+    let count = 0
+    const session = { async *control() {
+      count++
+      if (count === 1) throw new Error('offline')
+      yield { type: 'baseline', value: { projections: { s: { asOfSeq: 5, values: { title: '恢复' } } } } }
+      yield { type: 'projection', sessionId: 's', seq: 6, changes: [{ bad: true }] }
+    } }
+    const dispose = setupMuxSources(ctx, session as never, broadcast, new AbortController().signal)
+    try {
+      await vi.advanceTimersByTimeAsync(1)
+      expect(count).toBe(1)
+      await vi.advanceTimersByTimeAsync(250)
+      expect(sink.frames).toEqual([{ type: 'session/projection', sessionId: 's', seq: 5, key: 'title', value: '恢复' }])
+      dispose()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(count).toBe(2)
+    } finally {
+      dispose()
+      await sink.stop()
+      vi.useRealTimers()
+    }
+  })
+
   it('forwards the goal activation edge so a desktop pause reaches the phone live', async () => {
     // 桌面端点「暂停」只是撤授权：durable 相位不变，goal 投影帧不会来。手机上
     // 那条「暂停 → 继续」的换按钮全靠这一帧。

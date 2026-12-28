@@ -133,24 +133,29 @@ export function WorkspacePicker<T extends WorkspaceLike>(props: WorkspacePickerP
     () => buildWorkspaceGroups(workspaces, currentWorkspaceId, query, Date.now(), sessionActivity),
     [workspaces, currentWorkspaceId, query, sessionActivity],
   )
-  /**
-   * 组内把用户置顶的工作区提到最前（2026-11-12 用户：「没有实现这个工作区…的置顶」）。
-   *
-   * 只在**组内**调序、不跨组搬：分组本身是「当前 / 项目 / 最近」三种语义
-   * （见 `buildWorkspaceGroups`），把一条最近用过的塞进「项目」组会让组的含义失真。
-   * 组内保持其余行的原顺序（模型已经按相关性排过了）。
-   */
+  const pinKey = useMemo(() => {
+    // Old preferences use a path. Shared roots need independent and stable identities.
+    const counts = new Map<string, number>()
+    for (const row of workspaces) {
+      const path = pathKey(row.path)
+      counts.set(path, (counts.get(path) ?? 0) + 1)
+    }
+    return (row: T): string => {
+      const path = pathKey(row.path)
+      return counts.get(path) === 1 && path && props.pinnedWorkspaces?.has(path) ? path : 'id:' + row.workspaceId
+    }
+  }, [workspaces, props.pinnedWorkspaces])
   const orderedGroups = useMemo(() => {
     const pinned = props.pinnedWorkspaces
     if (pinned === undefined || pinned.size === 0) return groups
     return groups.map(group => ({
       ...group,
       rows: [
-        ...group.rows.filter(row => pinned.has(pathKey(row.raw.path))),
-        ...group.rows.filter(row => !pinned.has(pathKey(row.raw.path))),
+        ...group.rows.filter(row => pinned.has(pinKey(row.raw))),
+        ...group.rows.filter(row => !pinned.has(pinKey(row.raw))),
       ],
     }))
-  }, [groups, props.pinnedWorkspaces])
+  }, [groups, props.pinnedWorkspaces, pinKey])
   /** 正在搜索：结果里每一行都要带路径，否则用户不知道命中的是哪一条。 */
   const searching = query.trim() !== ''
 
@@ -370,16 +375,19 @@ export function WorkspacePicker<T extends WorkspaceLike>(props: WorkspacePickerP
                         >
                           <span className="ws-tick" aria-hidden>{group.kind === 'current' ? '✓' : ''}</span>
                           <span className="sheet-option-copy">
-                            <span className="sheet-option-title">{marked(row.title)}</span>
+                            <span className="sheet-option-title">{marked(row.title)}{(row.raw.resourcePaths?.length ?? 0) > 1 ? ` · ${row.raw.resourcePaths?.length} 个目录` : ''}</span>
                             {/* 单条项目组里副标题只是把组标题又写一遍（组 = 父目录尾巴）—— 直接省掉，
                                 一行 44px，34 个工作区也不至于一直滚。 */}
                             {group.kind === 'project' && group.rows.length === 1 && !searching ? null : (
-                              <span className="sheet-option-desc">
+                              <span className={group.kind === 'current' && menuFor !== row.id && !searching ? 'sheet-option-desc is-compact' : 'sheet-option-desc'}>
                                 {group.kind === 'current'
                                   ? row.fullPath
                                   : marked(searching ? parentTail(row.raw.path) : row.subtitle)}
                               </span>
                             )}
+                            {row.raw.resourcePaths?.slice(1).filter(path => menuFor === row.id ||
+                              (searching && path.toLowerCase().includes(query.trim().toLowerCase()))).map(path =>
+                              <span className="sheet-option-desc" key={path}>{marked(path)}</span>)}
                           </span>
                           {group.kind === 'current'
                             ? (row.sessionCount > 0 ? <span className="ws-meta">{row.sessionCount} 个会话</span> : null)
@@ -398,8 +406,8 @@ export function WorkspacePicker<T extends WorkspaceLike>(props: WorkspacePickerP
                               <Button
                                 role="menuitem"
                                 className="ws-action"
-                                onClick={() => { props.onTogglePin?.(pathKey(row.raw.path)) }}
-                              >{props.pinnedWorkspaces?.has(pathKey(row.raw.path)) === true ? '取消置顶' : '置顶'}</Button>
+                                onClick={() => { props.onTogglePin?.(pinKey(row.raw)) }}
+                              >{props.pinnedWorkspaces?.has(pinKey(row.raw)) === true ? '取消置顶' : '置顶'}</Button>
                             )}
                             <Button
                               role="menuitem"

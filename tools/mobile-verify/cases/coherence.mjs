@@ -88,14 +88,16 @@ export default [
     id: 'coherence.session-switch',
     group: 'coherence',
     surface: 'chat',
-    title: '换会话（抽屉点第二行）期间不出现上一场的卡/空态错配',
+    title: '换会话（选非当前行）期间不出现上一场的卡/空态错配',
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
+      const before = await coherenceOf(page)
       const rows = await openDrawer(ctx, page)
       if (rows < 2) ctx.skip('这个工作区只有一个会话')
-      await page.locator('.palm-drawer-rows li').nth(1).click({ timeout: 15_000 })
+      await page.locator('.palm-drawer-rows .palm-drawer-row:not(.palm-drawer-row-current)').first().click({ timeout: 15_000 })
       const frames = await sampleFor(ctx, page, '换会话')
       const state = await coherenceOf(page)
+      ctx.assert(!!state.sessionId && state.sessionId !== before.sessionId, '抽屉选择后未切换会话')
       return `frames=${frames} ${JSON.stringify(state)}`
     },
   },
@@ -107,16 +109,25 @@ export default [
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
       await openDrawer(ctx, page)
+      const before = await coherenceOf(page)
+      const creating = page.waitForResponse(response =>
+        new URL(response.url()).pathname === '/m/api/session.create' && response.request().method() === 'POST',
+      { timeout: 15_000 })
       await page.locator('.palm-drawer-new').first().click({ timeout: 15_000 })
       const frames = await sampleFor(ctx, page, '新建会话')
       const state = await coherenceOf(page)
+      const { result } = await (await creating).json()
+      const created = result?.ok && result.value?.sessionId
+      ctx.assert(typeof created === 'string' && !!created && created !== before.sessionId && state.sessionId === created,
+        '没有进入本次请求创建的会话，不执行归档')
+      ctx.atMost(state.rows, 0, '新建会话里的正文行数')
       // 新建会话必须是"干净的"：0 行、0 卡、不显示更早。
       ctx.atMost(state.cards, 0, '新建会话里的交付卡数')
       ctx.assert(state.older === false, `新建会话里出现了「加载更早的消息」（${JSON.stringify(state)}）`)
       // 用例自己收尾：把这次建出来的空会话归档，别在用户的抽屉里留垃圾。
-      if (state.sessionId !== null) {
-        await page.evaluate(async id => {
-          await fetch('/m/api/workspace.archiveSession', {
+      if (state.sessionId === created && created !== before.sessionId) {
+        const archived = await page.evaluate(async id => {
+          const response = await fetch('/m/api/workspace.archiveSession', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -126,7 +137,9 @@ export default [
               payload: { sessionId: id },
             }),
           })
-        }, state.sessionId).catch(() => undefined)
+          return response.ok && (await response.json()).result?.ok === true
+        }, created)
+        ctx.assert(archived, '本次创建的空会话未能归档')
       }
       return `frames=${frames} typing=${state.typing ?? '—'} created=${state.sessionId ?? '未知'}`
     },

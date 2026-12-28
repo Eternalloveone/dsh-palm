@@ -97,15 +97,17 @@ export default [
     id: 'settings.usage-row',
     group: 'settings',
     surface: 'chat',
-    title: '抽屉里的用量入口显示具体消耗（不是空/报错）',
+    title: '抽屉的用量入口显示用量或余额标签',
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
       await openDrawer(page)
       const row = page.locator('.palm-drawer-tool', { hasText: '用量' }).first()
       ctx.assert((await row.count()) > 0, '抽屉里没有用量入口')
       const text = (await row.innerText()).replace(/\s+/g, ' ').trim()
-      ctx.assert(!/NaN|undefined|请求失败/.test(text), `用量入口异常：${text}`)
-      return text.slice(0, 40)
+      ctx.assert(!/NaN|undefined|请求失败/.test(text), '用量入口显示异常')
+      const detail = (await row.locator('small').innerText()).trim()
+      ctx.assert(detail.length > 0, '用量入口标签为空')
+      return detail === '余额' ? '余额入口可见，未读取账户数值' : '用量入口可见，数值已隐藏'
     },
   },
   {

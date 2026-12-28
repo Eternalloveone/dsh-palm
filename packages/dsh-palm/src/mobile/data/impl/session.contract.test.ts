@@ -25,6 +25,7 @@ import {
   deliveryAccepted,
   goalAction,
   goalOf,
+  history,
   inboxOf,
   newRequestId,
   queueItemViewOf,
@@ -39,6 +40,7 @@ import {
   turnOutlineOf,
   turnState,
   updateQueue,
+  resumeQueue,
 } from './session.ts'
 
 const mockCall = vi.mocked(callUnary)
@@ -46,6 +48,16 @@ const mockCall = vi.mocked(callUnary)
 beforeEach(() => {
   mockCall.mockReset()
   mockCall.mockResolvedValue(undefined as never)
+})
+
+it('sends a parent-scoped history request on each child read and propagates SDK refusal', async () => {
+  const target = { sessionId: 'c', child: { parentSessionId: 'p', mode: 'continuable' as const } }
+  const { signal } = new AbortController()
+  await history(target, undefined, 30, signal)
+  expect(mockCall).toHaveBeenCalledWith('session.history', { ...target, maxMessages: 30 }, signal, expect.any(Number))
+  mockCall.mockRejectedValueOnce(new Error('subagent/unauthorized'))
+  await expect(history(target, undefined, 30, signal)).rejects.toThrow('subagent/unauthorized')
+  expect(mockCall).toHaveBeenCalledTimes(2)
 })
 
 describe('queueItemViewOf（排队条每一行的唯一决定者）', () => {
@@ -169,12 +181,20 @@ describe('搜索与写操作', () => {
     expect(mockCall).toHaveBeenLastCalledWith('mobile.searchMessages', { sessionId: 's-1', query: '骨架屏' })
   })
 
+  it('resumeQueue 只传会话与队首标识，缺少受理回执时抛错', async () => {
+    await expect(resumeQueue('s1', 'q')).rejects.toThrow('回执')
+    mockCall.mockResolvedValueOnce({ accepted: true, queue: [], queueVersion: 7 })
+    await expect(resumeQueue('s1', 'q')).resolves.toMatchObject({ queue: [], queueVersion: 7 })
+    expect(mockCall).toHaveBeenLastCalledWith('session.resumeQueue', { sessionId: 's1', headId: 'q' })
+  })
+
   it('updateQueue 带 sessionId / itemId / action', async () => {
-    await updateQueue('s-1', 'q-1', 'remove' as never)
+    mockCall.mockResolvedValueOnce({ accepted: true } as never)
+    await updateQueue('s-1', 'q-1', { kind: 'remove' })
     expect(mockCall).toHaveBeenLastCalledWith('session.updateQueue', {
       sessionId: 's-1',
       itemId: 'q-1',
-      action: 'remove',
+      action: { kind: 'remove' },
     })
   })
 

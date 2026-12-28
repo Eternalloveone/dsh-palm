@@ -8,6 +8,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { applyQueueItems, applySnapshot, cachedRows, cachedSnapshot, normalizeQueueText, queueView, resetSessionStoreForTest, subscribeSessionStore, type SessionSnapshot,
   claimQueueHead,
+  canResumeQueue,
 } from './session-store.ts'
 import type { QueueItemView } from '../api.ts'
 
@@ -35,6 +36,54 @@ beforeEach(() => {
 })
 
 describe('快照的单调合并', () => {
+  it('恢复权限跟随最新会话切面，旧消息、审批等待和无队列时不放行', () => {
+    const busy = snapshot({ canResumeQueue: true, queue: [item('q','待办')], queueVersion: 3, turn: { running: true } })
+    applySnapshot(busy)
+    expect(canResumeQueue(SESSION, 'q')).toBe(false)
+    const idle = { ...busy, turn: { running: false } }
+    applySnapshot(idle)
+    expect(canResumeQueue(SESSION, 'q')).toBe(true)
+    expect(canResumeQueue(SESSION, 'old')).toBe(false)
+    applySnapshot({ ...idle, pendingInput: ['question'] })
+    expect(canResumeQueue(SESSION, 'q')).toBe(false)
+    applySnapshot({ ...idle, canResumeQueue: false })
+    expect(canResumeQueue(SESSION, 'q')).toBe(false)
+    applySnapshot(idle)
+    applyQueueItems(SESSION, [], 4)
+    expect(canResumeQueue(SESSION, 'q')).toBe(false)
+  })
+
+  it('元数据快照不抬高行水位，队列未知不应清空已确认项', () => {
+    applySnapshot(snapshot({ rows: [{ id: 'r1', kind: 'user', text: '保留' }] as never, queue: [item('live', '已确认')], queueVersion: 3 }))
+    const { rows: _rows, ...meta } = snapshot({ maxSeq: 30, queueVersion: 4 })
+    applySnapshot({ ...meta, queueKnown: false })
+    expect(cachedRows(SESSION)[0]?.text).toBe('保留')
+    expect(cachedSnapshot(SESSION)?.maxSeq).toBe(10)
+    expect(queueView(SESSION).map(row => row.id)).toEqual(['live'])
+    applySnapshot(snapshot({ queueVersion: 4, queue: [] }))
+    expect(queueView(SESSION)).toEqual([])
+  })
+
+  it('晚到的旧快照不能关闭新回合，更新的队列仍然可单独生效', () => {
+    applySnapshot(snapshot({ maxSeq: 20, asOf: 1000, turn: { running: true }, queueVersion: 2 }))
+    applySnapshot(snapshot({ maxSeq: 14, asOf: 930, turn: { running: false }, queueVersion: 3, queue: [item('q', '3')] }))
+    expect(cachedSnapshot(SESSION)?.turn.running).toBe(true)
+    expect(cachedSnapshot(SESSION)?.asOf).toBe(1000)
+    expect(queueView(SESSION).map(row => row.id)).toEqual(['q'])
+    applySnapshot(snapshot({ maxSeq: 23, asOf: 1200, queue: [], queueRevision: 12 }))
+    expect(queueView(SESSION).map(row => row.id)).toEqual(['q'])
+    expect(cachedSnapshot(SESSION)?.queueVersion).toBe(3)
+  })
+
+  it('首份快照不能覆盖更高版本的推送，后续推送不被快照遮挡', () => {
+    applyQueueItems(SESSION, [item('a', '4')], 4)
+    applySnapshot(snapshot({ queue: [], queueVersion: 2 }))
+    expect(queueView(SESSION).map(row => row.id)).toEqual(['a'])
+    applyQueueItems(SESSION, [item('b', '5')], 5)
+    expect(queueView(SESSION).map(row => row.id)).toEqual(['b'])
+    expect(cachedSnapshot(SESSION)?.queueVersion).toBe(5)
+  })
+
   it('低水位的行不许覆盖高水位（重连回来的旧包直接丢）', () => {
     applySnapshot(snapshot({ maxSeq: 20, rows: [{ id: 'r2', kind: 'assistant', text: '新' }] as never }))
     applySnapshot(snapshot({ maxSeq: 12, rows: [{ id: 'r1', kind: 'assistant', text: '旧' }] as never }))

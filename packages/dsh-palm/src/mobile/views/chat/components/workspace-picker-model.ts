@@ -8,9 +8,12 @@
  */
 
 /** 面板只用到这几列（与 `WorkspaceView` 兼容，测试可传更小的对象）。 */
+import { workspaceOwners } from '../../../session/workspace-directory.ts'
+
 export interface WorkspaceLike {
   workspaceId: string
   path: string
+  resourcePaths?: readonly string[]
   title?: string
   updatedAt?: string
   sessionIds?: readonly string[]
@@ -27,9 +30,7 @@ export interface SessionLike {
  * 从会话列表算「每个工作区最后一次活动」（毫秒）。
  *
  * 为什么需要：`workspace.updatedAt` 只在建工作区/改名时动，**跑会话不刷新它**
- * （实测：`D:\proj\dsh_dev` 的字段停在 5 天前，而它今天一直在跑）。真实活动时间在
- * 会话上，这里把它归到工作区：优先按 `sessionIds` 归属（权威），没有归属关系时按
- * `cwd === 工作区路径` 兜底（子代理/散会话因此不会污染）。
+ * 会话成员优先，旧会话按唯一最长目录前缀归属。
  *
  * @param workspaces - 工作区列表
  * @param sessions - 会话列表（任意页，取到的最大值就是最新活动）
@@ -40,19 +41,12 @@ export function workspaceActivityOf(
   sessions: readonly SessionLike[],
 ): Map<string, number> {
   const activity = new Map<string, number>()
-  const bySessionId = new Map<string, string>()
-  const byPath = new Map<string, string>()
-  for (const workspace of workspaces) {
-    const id = String(workspace.workspaceId)
-    byPath.set(workspace.path, id)
-    for (const sessionId of workspace.sessionIds ?? []) bySessionId.set(sessionId, id)
-  }
+  const ownership = workspaceOwners(workspaces)
   for (const session of sessions) {
     const at = session.updatedAt
     if (typeof at !== 'number' || !Number.isFinite(at)) continue
-    const owner = bySessionId.get(session.sessionId)
-      ?? (session.cwd === undefined ? undefined : byPath.get(session.cwd))
-    if (owner === undefined) continue
+    const owner = ownership.owner(session)
+    if (!owner) continue
     const previous = activity.get(owner)
     if (previous === undefined || at > previous) activity.set(owner, at)
   }
@@ -234,6 +228,7 @@ export function matchesQuery(workspace: WorkspaceLike, query: string): boolean {
   if (needle === '') return true
   if (titleOf(workspace).toLowerCase().includes(needle)) return true
   return workspace.path.toLowerCase().includes(needle)
+    || workspace.resourcePaths?.some(path => path.toLowerCase().includes(needle)) === true
 }
 
 /**

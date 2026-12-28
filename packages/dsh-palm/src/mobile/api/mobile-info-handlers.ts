@@ -10,7 +10,7 @@
  */
 import type { ServerResponse } from 'node:http'
 import pkg from '../../../package.json'
-import { resolveCommandDirectory } from '../../host/commands-goals.ts'
+import { sessionCommands, type CommandDeps } from '../../host/session-commands.ts'
 import { fetchLatestVersion, isNewerVersion } from '../../latest-version.ts'
 import { readGitSummary } from '../../mobile-git.ts'
 import { writeJson } from '../../http.ts'
@@ -26,28 +26,17 @@ export interface CommandsContext {
   deps: unknown
 }
 
-/**
- * 斜杠命令目录。
- *
- * 宿主的命令注册表是插件服务、不是 ApiProxy 域，所以本地回答。
- * 手机上的 + 菜单是会话作用域的，所以目录要按该会话的 agent 视图解析——
- * 否则 Web 部署把 plan-mode / command-compact 挪进 agent preset 后，
- * 纯上下文视图会静默少了 `/plan` 与 `/compact`。
- */
-export function mobileCommands(ctx: CommandsContext): void {
-  const { res, parsed, rpcId } = ctx
-  const deps = ctx.deps as {
-    commands: Parameters<typeof resolveCommandDirectory>[0]
-    agents: Parameters<typeof resolveCommandDirectory>[1]
-  }
+export async function mobileCommands({ res, parsed, rpcId, deps }: CommandsContext): Promise<void> {
   const body = parsed.payload as { sessionId?: unknown } | undefined
-  const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : undefined
-  const items = resolveCommandDirectory(deps.commands, deps.agents, sessionId)
-  writeJson(res, 200, {
-    type: 'server-response',
-    rpcId,
-    result: { ok: true, value: { items } },
-  })
+  const controller = new AbortController()
+  res.on('close', () => { if (!res.writableEnded) controller.abort() })
+  try {
+    const items = await sessionCommands(deps as CommandDeps, typeof body?.sessionId === 'string' ? body.sessionId : undefined, controller.signal)
+    writeJson(res, 200, { type: 'server-response', rpcId, result: { ok: true, value: { items } } })
+  } catch {
+    writeJson(res, 200, { type: 'server-response', rpcId,
+      result: { ok: false, error: { code: 'commands-unavailable', message: '无法读取当前会话命令，请重试' } } })
+  }
 }
 
 /** git 摘要处理器上下文。 */

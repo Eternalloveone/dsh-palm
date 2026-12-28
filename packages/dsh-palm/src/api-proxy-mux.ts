@@ -26,7 +26,7 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionController } from '@deepseek-ai/dsh-api-session-controller'
 import type { SessionControlFrame } from '@deepseek-ai/dsh-api-session-controller/types'
-import type { RpcRequest, MuxFrame, JobView, QueuedInboxItem } from './api-proxy-types.ts'
+import type { RpcRequest, MuxFrame, SessionEvent } from './api-proxy-types.ts'
 import { RpcId } from './api-proxy-types.ts'
 import type { DependencyDiagnostics } from './api-proxy-diag.ts'
 import { NO_PERMISSION_OPTIONS, decorateProjectionValue, type PermissionOptionsSource } from './permission-options.ts'
@@ -202,15 +202,39 @@ export function setupMuxSources(
   diagnostics?: DependencyDiagnostics,
   permissionOptions: PermissionOptionsSource = NO_PERMISSION_OPTIONS,
 ): () => void {
+  const local = new AbortController()
+  const lifetime = AbortSignal.any([signal, local.signal])
+  // Bounded retry covers both a rejected subscription and a graceful end during a host reload.
   const controlTask = (async () => {
-    try {
-      const frames = session.control(signal)
-      for await (const frame of frames) {
-        diagnostics?.note('session.control')
-        for (const wire of controlFrameToMux(frame, permissionOptions)) broadcast.emit(wire)
-      }
-    } catch {
-      // 流结束或中止；best-effort。
+    if (typeof session.control !== 'function') return
+    let delay = 250
+    while (!lifetime.aborted) {
+      try {
+        let baseline = false
+        for await (const frame of session.control(lifetime)) {
+          if (lifetime.aborted) return
+          if (!baseline && frame.type !== 'baseline') throw new Error('缺少初始投影')
+          const frames = controlFrameToMux(frame, permissionOptions)
+          if (!baseline) diagnostics?.register('session.control', 'event', true)
+          baseline = true
+          diagnostics?.note('session.control')
+          for (const wire of frames) broadcast.emit(wire)
+          if (frame.type === 'projection') delay = 250
+        }
+      } catch { /* A failed stream cannot take down other mux sources. */ }
+      if (lifetime.aborted) return
+      diagnostics?.register('session.control', 'event', false, '控制流已断开，等待重连')
+      await new Promise<void>(resolve => {
+        const done = () => {
+          clearTimeout(timer)
+          lifetime.removeEventListener('abort', done)
+          resolve()
+        }
+        const timer = setTimeout(done, delay)
+        timer.unref?.()
+        lifetime.addEventListener('abort', done, { once: true })
+      })
+      delay = Math.min(15_000, delay * 2)
     }
   })()
 
@@ -229,11 +253,9 @@ export function setupMuxSources(
       diagnostics?.note('session/event')
       const sessionId = session?.id
       if (typeof sessionId !== 'string' || event === null || typeof event !== 'object') return
-      broadcast.emit({
-        type: 'session/event',
-        sessionId: sessionId as never,
-        event: event as never,
-      })
+      const durable = event as SessionEvent
+      if (typeof durable.type !== 'string' || !Number.isSafeInteger(durable.seq)) return
+      broadcast.emit({ type: 'session/event', sessionId, event: durable })
     }, { global: true })
     diagnostics?.register('session/event', 'event', true)
   } catch (error) {
@@ -327,6 +349,7 @@ export function setupMuxSources(
   }
 
   return () => {
+    local.abort()
     disposeSessionEvent?.()
     disposeGoalActivation?.()
     for (const dispose of disposeSessionList) dispose()
@@ -338,14 +361,9 @@ export function setupMuxSources(
 function controlFrameToMux(frame: SessionControlFrame, permissionOptions: PermissionOptionsSource = NO_PERMISSION_OPTIONS): MuxFrame[] {
   if (frame.type === 'baseline') {
     const out: MuxFrame[] = []
-    // 0.2.x：baseline 只剩 `{ projections }`，旧的 `queues` / `jobs` 两个镜像被宿主删掉了。
-    //
-    // 这不是「我们懒得适配」：宿主里已经没有任何地方发布这两样（projection 键也查过，
-    // 没有 queue/jobs），所以 mux 通道上的排队/后台任务在 0.2.x 无从取得。手机端一直
-    // 走的是自己的直读通道（`mobile.sessionState` / `mobile.inbox`，见 mobile-api.ts），
-    // 界面不受影响；受影响的是「后台任务完成的推送」，它依赖这里的帧（见 notify-engine）。
-    // 这里用可选链读 projections：宿主给的是 `{ projections }` 就够，多给的字段忽略掉。
-    for (const [sessionId, projections] of Object.entries(frame.value.projections ?? {})) {
+    if (!frame.value?.projections || typeof frame.value.projections !== 'object') throw new Error('无效的投影基线')
+    for (const [sessionId, projections] of Object.entries(frame.value.projections)) {
+      if (!Number.isSafeInteger(projections?.asOfSeq) || !projections.values || typeof projections.values !== 'object') continue
       for (const [key, value] of Object.entries(projections.values)) {
         out.push({ type: 'session/projection', sessionId, key, value: decorateProjectionValue(key, value, permissionOptions()), seq: projections.asOfSeq })
       }
@@ -353,11 +371,12 @@ function controlFrameToMux(frame: SessionControlFrame, permissionOptions: Permis
     return out
   }
   if (frame.type === 'projection') {
+    if (!Number.isSafeInteger(frame.seq) || typeof frame.sessionId !== 'string') return []
     // 0.2.x：一帧只带一个 `key`/`value`。0.3.0：一帧带 `changes[]`（一次可能发布多个键，
     // 且值字段从 `value` 改名 `val`）。两种都摊成手机侧认的"一帧一键"，下游 fold 不用改。
     const modern = frame as unknown as { changes?: readonly { key: string; val: unknown }[] }
     if (Array.isArray(modern.changes)) {
-      return modern.changes.map(change => ({
+      return modern.changes.filter(change => typeof change?.key === 'string' && 'val' in change).map(change => ({
         type: 'session/projection' as const,
         sessionId: frame.sessionId as string,
         key: change.key,
@@ -366,33 +385,8 @@ function controlFrameToMux(frame: SessionControlFrame, permissionOptions: Permis
       }))
     }
     const legacy = frame as unknown as { key: string; value: unknown }
+    if (typeof legacy.key !== 'string' || !('value' in legacy)) return []
     return [{ type: 'session/projection', sessionId: frame.sessionId as string, key: legacy.key, value: decorateProjectionValue(legacy.key, legacy.value, permissionOptions()), seq: frame.seq }]
   }
   return []
-}
-
-/** 新 SessionQueuedItem → 旧 QueuedInboxItem（message 形状宽松映射）。 */
-function toQueuedInboxItem(item: any): QueuedInboxItem {
-  return { id: item.id as never, placement: item.placement, message: item.message }
-}
-
-/** 新 SessionJob → 旧 JobView（字段同形）。 */
-function toJobView(job: {
-  id: string
-  kind: string
-  label: string
-  status: 'running' | 'stopping' | 'completed' | 'killed' | 'failed'
-  detail?: string
-  startedAt: number
-  finishedAt?: number
-}): JobView {
-  return {
-    id: job.id as never,
-    kind: job.kind,
-    label: job.label,
-    status: job.status,
-    ...(job.detail !== undefined ? { detail: job.detail } : {}),
-    startedAt: job.startedAt,
-    ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
-  }
 }

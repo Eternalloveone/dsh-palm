@@ -37,3 +37,25 @@ export function hasModelOutput(row: RenderMessage): boolean {
     || (row.reasoning ?? '') !== ''
     || row.text !== ''
 }
+
+/** Only this submission can acknowledge its echo. Previous assistant output,
+ * inserted host messages and old identical prompts are not evidence. */
+export function flightProgress(
+  flight: { id: string; text: string; afterSeq?: number | undefined },
+  rows: readonly RenderMessage[],
+) {
+  const boundary = flight.afterSeq ?? -1
+  const text = flight.text.replace(/\s+/g, ' ').trim()
+  let output = false
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!
+    if (row.kind === 'user' && (!row.sourceKind || row.sourceKind === 'user')) {
+      const landed = row.requestId ? row.requestId === flight.id
+        : row.seq > boundary && row.text.replace(/\s+/g, ' ').trim() === text
+      if (landed) return { landed: true, output }
+    }
+    if ((row.startSeq ?? row.seq) > boundary && hasModelOutput(row)) output = true
+    if (row.seq <= boundary && Number.isFinite(boundary)) break
+  }
+  return { landed: false, output }
+}

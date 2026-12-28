@@ -11,12 +11,11 @@
 
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { SettingsNamespaceView } from '../../api-proxy-types'
-import pkg from '../../../package.json'
-import { latestVersion, readDiagnostics } from '../data/diag.ts'
+import { readDiagnostics } from '../data/diag.ts'
 import { notifyEvents, readNotifyConfig, testNotifyChannels, writeNotifyConfig } from '../data/notify.ts'
 import { readSettings } from '../data/settings.ts'
 import { fetchHostVoiceServices } from '../data/voice.ts'
-import type { DeliveryRecordView, DeliveryStatsView, MobileHealthView, NotifyEventView, UsageView } from '../api.ts'
+import type { DeliveryRecordView, DeliveryStatsView, NotifyEventView, UsageView } from '../api.ts'
 import { errorText } from '../shared/error-text.ts'
 import { notificationPermission, notificationSupported, requestNotificationPermission, startNotify, webPushState, enableWebPush, disableWebPush } from '../platform/notify.ts'
 import { toast } from '../components/toast.tsx'
@@ -74,24 +73,18 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
   const [autoScroll, setAutoScrollState] = useState(() => getAutoScroll())
   const [haptics, setHapticsState] = useState(() => getHaptics())
   const [sheet, setSheet] = useState<'about' | null>(null)
-  // Health report for the About sheet. Fetched on open (never cached): a stale
-  // report would show a broken contract as healthy, which is the one thing this
-  // block exists to prevent.
-  const [health, setHealth] = useState<MobileHealthView | undefined>(undefined)
+  const [hostVersion, setHostVersion] = useState<string>()
   const [confirmClear, setConfirmClear] = useState(false)
-  // Bring the health report in whenever the About sheet opens.
+  // Only the host version is needed to warn about a stale cached page.
   useEffect(() => {
-    if (sheet !== 'about') return
+    if (sheet !== 'about') { setHostVersion(undefined); return }
     let alive = true
     void readDiagnostics().then(
-      (value) => { if (alive) setHealth(value) },
-      () => { if (alive) setHealth(undefined) },
+      (value) => { if (alive) setHostVersion(value.palmVersion) },
+      () => { if (alive) setHostVersion(undefined) },
     )
     return () => { alive = false }
   }, [sheet])
-  const healthFailing = health?.checks.filter(check => !check.ok) ?? []
-  const swControlled = typeof navigator !== 'undefined'
-    && navigator.serviceWorker !== undefined && navigator.serviceWorker.controller !== null
   // Voice transcription services (phone-local, sent with every transcribe).
   const [voiceServices, setVoiceServicesState] = useState<VoiceService[]>(() => getVoiceServices())
   const [voiceSheet, setVoiceSheet] = useState<'list' | 'form' | null>(null)
@@ -129,7 +122,10 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
   const [cooldownInput, setCooldownInput] = useState('2')
   // Notification inbox: the host engine's recent decisions (newest first).
   const [inbox, setInbox] = useState<NotifyEventView[]>([])
-  const [inboxBusy, setInboxBusy] = useState(false)
+  const [inboxBusy, setInboxBusy] = useState(true)
+  const [inboxFailed, setInboxFailed] = useState(false)
+  const [inboxRefresh, refreshInbox] = useState(0)
+  const [inboxTime, setInboxTime] = useState('')
   /** Delivery telemetry: distinguishes 'nothing happened' from 'nothing arrived'. */
   const [inboxStats, setInboxStats] = useState<DeliveryStatsView | undefined>(undefined)
   const [inboxDeliveries, setInboxDeliveries] = useState<DeliveryRecordView[] | undefined>(undefined)
@@ -140,9 +136,6 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
   const [kindsOn, setKindsOn] = useState({ jobs: false, todo: true, turns: false, approvals: true })
   // Channel-clear confirmation: all-empty save with configured channels.
   const [confirmClearChannels, setConfirmClearChannels] = useState(false)
-  // About-sheet update check state.
-  const [versionBusy, setVersionBusy] = useState(false)
-  const [versionStatus, setVersionStatus] = useState<string | undefined>(undefined)
 
   useEffect(() => subscribeVoiceServices(() => setVoiceServicesState(getVoiceServices())), [])
 
@@ -175,23 +168,25 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
     if (!notifyOpen) return
     let cancelled = false
     setInboxBusy(true)
+    setInboxFailed(false)
     void notifyEvents().then(
       (view) => {
         if (cancelled) return
         setInbox(view.items)
+        setInboxTime(new Date().toLocaleTimeString())
         setInboxStats(view.stats)
         setInboxDeliveries(view.deliveries)
         setInboxBusy(false)
       },
       () => {
         if (!cancelled) {
-          setInbox([])
+          setInboxFailed(true)
           setInboxBusy(false)
         }
       },
     )
     return () => { cancelled = true }
-  }, [notifyOpen])
+  }, [notifyOpen, inboxRefresh])
 
   // The current Web Push subscription (L2 switch state).
   useEffect(() => {
@@ -218,19 +213,8 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
   const [currentSkin, setCurrentSkin] = useState<MobileSkin>(() => getSkin())
   const [query, setQuery] = useState('')
   const term = query.trim().toLowerCase()
-  // 命中计数：搜索时「没有匹配」的空态只在真的没有任何一行命中时才显示
-  // （以前只要输入了词就显示，明明命中了还挂着「没有匹配」，自相矛盾）。
-  let hitCount = 0
-  const hit = (...texts: ReadonlyArray<string | undefined>): boolean => {
-    const matched = term === '' || texts.some(text => text !== undefined && text.toLowerCase().includes(term))
-    if (matched && term !== '') hitCount += 1
-    return matched
-  }
-  /** Settings-search locate target: a sub-page entry's data-locate-id anchor. */
-  const [focusId, setFocusId] = useState<string | undefined>(undefined)
-  // Sub-page entries matching the term (the main-page rows already filter by
-  // keyword; this index surfaces what lives inside the notify/voice pages).
-  // 纯函数搬去 settings-groups.tsx（W4-3 期间顺手收行数，行为不变）。
+  const [focusId, setFocusId] = useState<string>()
+  const hit = (...texts: string[]) => term === '' || texts.some(text => text.toLowerCase().includes(term))
   const indexHits = matchSettingsIndex(term)
   /** Settings-search locate anchor props: data-locate-id + the pulse marker. */
   const locateProps = (id: string): Record<string, string> => settingsLocateProps(id, focusId)
@@ -250,16 +234,11 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
   const notifyDesc = !notificationSupported()
     ? '当前浏览器不支持通知'
     : notifyPermission === 'granted'
-      ? '已授权，任务完成时提醒'
+      ? '已授权。请在本机浏览器的站点设置中关闭通知。'
       : notifyPermission === 'denied'
         ? '权限被拒绝，请在浏览器设置中开启'
         : '点击授权，任务完成时提醒'
 
-  /**
-   * 主列表那一行右侧只放一个状态词。整句「权限被拒绝，请在浏览器设置中开启」有
-   * 15 个字，在 390pt 宽的机器上会把标题列挤成「通…」——行右列是 grid 的 auto 轨，
-   * 内容多宽它就占多宽。完整说明留在通知子页里。
-   */
   const notifyState = !notificationSupported()
     ? '不支持'
     : notifyPermission === 'granted'
@@ -268,16 +247,9 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
         ? '已拒绝'
         : '未授权'
 
-  /** The completion-notify permission row: request on first tap, restart the
-   * L1 channel when already granted. */
   const handleNotifyClick = async (): Promise<void> => {
     if (!notificationSupported()) {
       toast('当前浏览器不支持通知')
-      return
-    }
-    if (notifyPermission === 'granted') {
-      startNotify()
-      toast('通知已开启')
       return
     }
     if (notifyPermission === 'denied') {
@@ -417,21 +389,6 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
     }
   }
 
-  /** About sheet: compare the published npm version with the local one. */
-  const handleVersionCheck = async (): Promise<void> => {
-    setVersionBusy(true)
-    try {
-      const { latest, isNewer } = await latestVersion()
-      setVersionStatus(isNewer
-        ? `发现新版本 ${latest} —— 可在桌面端 dsh 升级插件`
-        : `已是最新版本（${pkg.version}）`)
-    } catch {
-      setVersionStatus('检查失败，请稍后重试')
-    } finally {
-      setVersionBusy(false)
-    }
-  }
-
   /** Save the notification trigger inputs (seconds/minutes → ms). */
   const saveNotifyTriggers = async (): Promise<void> => {
     const parsed = parseNotifyTriggerInputs(thresholdInput, cooldownInput)
@@ -492,7 +449,7 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
         setNotifyOpen={setNotifyOpen}
         inboxStats={inboxStats}
         inboxDeliveries={inboxDeliveries}
-        inboxBusy={inboxBusy}
+        inboxBusy={inboxBusy} inboxFailed={inboxFailed} inboxTime={inboxTime} retryInbox={() => refreshInbox(n => n + 1)}
         inbox={inbox}
         locateProps={locateProps}
         notifyPermission={notifyPermission}
@@ -581,10 +538,12 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
   }
 
 
-  // 搜索命中在主渲染里按原顺序求值：hit() 的命中计数语义与拆分前一致。
+  // 分区、条目和空态共享同一份匹配结果。
   const show = {
     // 2026-11-13：字号、密度不再各占一行，全部收进「外观」页；搜索这些词走外观入口。
-    appearance: hit('外观', '字号', '字体大小', '密度', '行号', 'appearance'),
+    skin: hit('皮肤商店', '主题', '配色'), wall: hit('背景图', '壁纸'),
+    host: hit('主机配置', '进阶'),
+    appearance: onOpenAppearance !== undefined && hit('外观', '字号', '字体大小', '密度', '行号', 'appearance'),
     lineNumbers: hit('代码块行号', '行号', 'line'),
     autoScroll: hit('自动滚动', 'scroll'),
     haptics: hit('震动', 'vibrate', '通知震动'),
@@ -593,7 +552,7 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
     device: hit('设备管理', '配对', '设备', 'device', 'pair'),
     cache: hit('清除缓存', 'cache'),
     feedback: hit('反馈', '意见', '建议', 'feedback', 'issue', 'github'),
-    about: hit('关于', 'about', '版本'),
+    about: hit('关于', 'about', '版本', '本版更新', '更新日志', '检查更新', '服务状态', '诊断'),
   }
 
   // 主机配置分组：成员与可写性照旧，搜索命中在这里结算（与 show 同一套计数）。
@@ -602,7 +561,7 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
       .map(ns => namespaces.find(entry => entry.ns === ns))
       .filter((entry): entry is SettingsNamespaceView => entry !== undefined)
     if (members.length === 0) return undefined
-    if (!hit(group.title, ...members.map(entry => namespaceTitle(entry.ns)))) return undefined
+    if (!show.host && !hit(group.title, ...members.map(entry => namespaceTitle(entry.ns)))) return undefined
     const writable = members.some(entry =>
       Object.keys((entry.value as Record<string, unknown> | undefined) ?? {})
         .some(field => isWritableField(entry.ns, field)))
@@ -610,7 +569,7 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
   }).filter((row): row is SettingsGroupRow => row !== undefined)
 
   return (
-    <div className="palm-spec-page">
+    <div className="palm-spec-page settings-home">
       <header className="mobile-header">
         <div className="mobile-headerSlot">
           <IconButton label="返回" className="mobile-back" onClick={onBack}>‹</IconButton>
@@ -644,26 +603,27 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
           </SettingsGroup>
         )}
 
-        {/* 定版图口径：整页只有三张卡——外观 / 对话 / 其他；每张卡里是行，不再套卡。 */}
-        <SettingsGroup title="皮肤与背景" note="配色、气质与本机背景图">
-          <SettingsRow
+        {(show.skin || show.wall) && <SettingsGroup title="皮肤与背景" note={term ? '仅此手机' : '配色、气质与本机背景图'}>
+          {show.skin && <SettingsRow
             icon={<ContrastIcon />}
             title="皮肤商店"
             desc={`当前 ${SKIN_LABEL[currentSkin]} · 点进去当场试穿`}
             action={<RowChevron />}
             onClick={() => { setSkinStoreOpen(true) }}
-          />
-          <SettingsRow
+          />}
+
+          {show.wall && <SettingsRow
             icon={<ImageIcon />}
             title="背景图"
             desc="本机图片，垫在页面底色下面"
             action={<><span className="settings-rowValue">{wallSet ? '已设置' : '未设置'}</span><RowChevron /></>}
             onClick={() => { setWallSheetOpen(true) }}
-          />
-        </SettingsGroup>
+          />}
+
+        </SettingsGroup>}
 
 
-        <SettingsGroup title="外观" note="显示效果">
+        {(show.appearance || show.lineNumbers) && <SettingsGroup title="外观" note="显示效果">
           <AppearanceSection
             onOpenAppearance={onOpenAppearance}
             showAppearance={show.appearance}
@@ -671,9 +631,9 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
             lineNumbers={lineNumbers}
             setLineNumbersState={setLineNumbersState}
           />
-        </SettingsGroup>
+        </SettingsGroup>}
 
-        <SettingsGroup title="对话" note="聊天与提醒">
+        {(show.autoScroll || show.haptics || show.notify || show.voice || show.device) && <SettingsGroup title="对话" note="聊天与提醒">
           <ChatSection
             showAutoScroll={show.autoScroll}
             showHaptics={show.haptics}
@@ -690,10 +650,10 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
             openVoicePage={openVoicePage}
           />
           <DeviceSection show={show.device} setDeviceOpen={setDeviceOpen} />
-        </SettingsGroup>
+        </SettingsGroup>}
 
-        <SettingsGroup title="其他" note="进阶 · 关于">
-          <AdvancedSection showAdvanced={showAdvanced} setShowAdvanced={setShowAdvanced} />
+        {(show.cache || show.feedback || show.about || !term) && <SettingsGroup title="其他" note="进阶 · 关于">
+          {term === '' && <AdvancedSection showAdvanced={showAdvanced} setShowAdvanced={setShowAdvanced} />}
           <OtherSection
             showCache={show.cache}
             showFeedback={show.feedback}
@@ -701,20 +661,20 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
             setConfirmClear={setConfirmClear}
             setSheet={setSheet}
           />
-        </SettingsGroup>
+        </SettingsGroup>}
 
-        <HostConfigGroups
+        {(term === '' || groupRows.length > 0 || show.host) && <HostConfigGroups
           showAdvanced={showAdvanced}
           term={term}
           namespaces={namespaces}
           error={error}
           groupRows={groupRows}
           setOpenGroup={setOpenGroup}
-        />
+        />}
 
-        <p className="palm-spec-foot">{SETTINGS_FOOTNOTE}</p>
+        {(term === '' || groupRows.length > 0) && <p className="palm-spec-foot">{SETTINGS_FOOTNOTE}</p>}
 
-        {term !== '' && hitCount === 0 && indexHits.length === 0 && (
+        {term !== '' && !Object.values(show).some(Boolean) && !groupRows.length && !indexHits.length && (
           <EmptyState description={<>没有匹配「{query.trim()}」的设置项</>} />
         )}
       </div>
@@ -734,12 +694,7 @@ export function SettingsView({ onBack, onOpenAppearance }: SettingsViewProps) {
       <SettingsOverlays
         sheet={sheet}
         setSheet={setSheet}
-        versionBusy={versionBusy}
-        versionStatus={versionStatus}
-        handleVersionCheck={handleVersionCheck}
-        health={health}
-        swControlled={swControlled}
-        healthFailing={healthFailing}
+        hostVersion={hostVersion}
         confirmClear={confirmClear}
         setConfirmClear={setConfirmClear}
       />

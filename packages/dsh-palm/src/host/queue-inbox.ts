@@ -11,6 +11,7 @@
  *
  * @module dsh-palm/host/queue-inbox
  */
+import { createHash } from 'node:crypto'
 import type { ApiProxy } from '../api-proxy-types'
 import type { AgentLookup } from './commands-goals.ts'
 
@@ -49,6 +50,7 @@ export function bumpQueueVersion(sessionId: string): number {
 export function resetQueueVersionsForTest(): void {
   queueVersions.clear()
   queueTokens.clear()
+  requestIdsByMessageId.clear()
 }
 
 /**
@@ -151,6 +153,10 @@ export function rememberRequestBody(pairs: ReadonlyArray<readonly [string, strin
   for (const [requestId, messageId] of pairs) {
     if (requestId === '' || messageId === '') continue
     requestIdsByMessageId.set(messageId, requestId)
+    if (requestIdsByMessageId.size > 2_048) {
+      const oldest = requestIdsByMessageId.keys().next()
+      if (!oldest.done) requestIdsByMessageId.delete(oldest.value)
+    }
   }
 }
 
@@ -159,8 +165,10 @@ export function requestIdOfMessage(messageId: string): string | undefined {
   return requestIdsByMessageId.get(messageId)
 }
 
-export function queueTokenOf(items: readonly { id: string; text: string }[]): string {
-  return items.map(item => `${item.id}:${item.text.length}`).join('|')
+export function queueTokenOf(items: readonly { id: string; text: string; placement?: string; receipts?: readonly string[] }[]): string {
+  // The token is opaque to clients. Equal-length edits, steering and attachment changes count.
+  const content = items.map(({ id, text, placement, receipts }) => [id, text, placement, receipts])
+  return createHash('sha256').update(JSON.stringify(content)).digest('base64url')
 }
 
 /**
@@ -231,7 +239,7 @@ export function queueItemsOf(inbox: unknown): Array<{ id: string; placement: 'qu
   if (Array.isArray(box?.['next-turn'])) lists.push({ rows: box['next-turn'], placement: 'queued' })
   if (Array.isArray(box?.['next-step'])) lists.push({ rows: box['next-step'], placement: 'steering' })
   if (lists.length === 0) return []
-  const items: Array<{ id: string; placement: 'queued' | 'steering' | 'context'; text: string; editable: boolean; sourceKind?: string }> = []
+  const items: Array<{ id: string; placement: 'queued' | 'steering' | 'context'; text: string; editable: boolean; requestId?: string; sourceKind?: string }> = []
   for (const list of lists) list.rows.forEach((row, index) => {
     const listPlacement = list.placement
     const record = (row ?? {}) as {
@@ -282,7 +290,7 @@ export function queueItemsOf(inbox: unknown): Array<{ id: string; placement: 'qu
       ? blocks.length > 0 && !hasUnknownPart
       : text !== ''
     items.push({
-      id: typeof record.id === 'string' ? record.id : String(index),
+      id: messageId ?? (listPlacement === 'queued' ? String(index) : `steering-${index}`),
       placement: record.placement === 'steering' ? 'steering' : record.placement === 'context' ? 'context' : listPlacement,
       text,
       editable,
@@ -293,16 +301,12 @@ export function queueItemsOf(inbox: unknown): Array<{ id: string; placement: 'qu
       ...(keepParts.length === 0 ? {} : { keepParts }),
     })
   })
-  // 同一条消息可能**同时**出现在 `next-turn`（queued）与 `next-step`（steering）里：
-  // 宿主把它插进这一轮之后，`next-turn` 那一份变成陈旧的，但投影不会立刻删。
-  // 结果手机端既画「1 条排队」又画「已插入 1 条补充消息」，用户看到的是「已经发送了还在排队」
-  // （2026-11-10 真机）。在**投影这一层**就把 queued 那份去掉：所有客户端（含还没更新的
-  // 老 bundle）拿到的都是干净的一份，不用每个界面各写一遍判据。
-  const steeringText = new Set(
-    items.filter(item => item.placement === 'steering').map(item => item.text.replace(/\s+/g, ' ').trim()),
-  )
+  // The same host item can temporarily appear in both slots. Equal text is not identity.
+  const moved = items.filter(item => item.placement === 'steering')
+  const ids = new Set(moved.map(item => item.id))
+  const requests = new Set(moved.flatMap(item => item.requestId ? [item.requestId] : []))
   const merged = items.filter(item => item.placement !== 'queued'
-    || !steeringText.has(item.text.replace(/\s+/g, ' ').trim()))
+    || (!ids.has(item.id) && !(item.requestId && requests.has(item.requestId))))
   return merged
 }
 

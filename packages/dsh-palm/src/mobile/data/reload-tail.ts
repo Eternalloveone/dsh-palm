@@ -20,7 +20,7 @@
 import { loadChatPage } from './chat-page.ts'
 import { history, listSessions, logTail, runningSessions } from '../api.ts'
 import { TURN_SILENCE_MS, newestFoldTurn, type StreamState } from '../views/chat/state/stream-state.ts'
-import { EventFolder, foldEvents, type RenderMessage } from '../render/messages.ts'
+import { EventFolder, type RenderMessage } from '../render/messages.ts'
 
 export interface ReloadTailDeps {
   sessionId: string
@@ -59,6 +59,7 @@ export function reloadTailPage(deps: ReloadTailDeps, options: ReloadTailOptions 
 
   // 重读之前的水位：重读完没前进时，它是"卡住的是哪一份"的唯一证据。
   const previousSeq = state.folder?.lastSeq ?? -1
+  const cancelled = () => controller.signal.aborted || epoch !== epochRef.current
 
   /**
    * 这条重读一定走宿主：`bypassEntryCache` 让它跳过"刚同步过就用本地那份"的
@@ -66,17 +67,24 @@ export function reloadTailPage(deps: ReloadTailDeps, options: ReloadTailOptions 
    */
   void loadChatPage(sessionId, undefined, controller.signal, undefined, undefined, undefined, {
     bypassEntryCache: true,
+  }).then(page => {
+    if (page.stale) throw new Error('会话历史尚未同步')
+    return page
   }).then(
     (page) => {
-      if (epoch !== epochRef.current) return
+      if (cancelled()) return
       const buffered = state.liveBuffer
       state.liveBuffer = []
       state.tailLoading = false
-      const folder = new EventFolder(page.rows, page.maxSeq)
+      // A command can intentionally replace history. A recovery probe cannot
+      // move the live event floor backwards or throw away a fuller active cut.
+      const retained = options.expectSeqAbove !== undefined && state.folder && page.maxSeq < state.folder.lastSeq
+        ? state.folder : undefined
+      const folder = retained ?? new EventFolder(page.rows, page.maxSeq)
       state.loadedPage = true
       state.folder = folder
       applyMessages(folder.fold(buffered))
-      setHasOlder(page.hasMore)
+      if (!retained) setHasOlder(page.hasMore)
       // 水位断言：宿主给的页面还是老的那一份（或者窗口比本地还短），重读就是白跑。
       // 以前这里什么都不说，磁盘上只留一条 lag，看不出"读了但没进展"。
       const expected = options.expectSeqAbove
@@ -95,18 +103,18 @@ export function reloadTailPage(deps: ReloadTailDeps, options: ReloadTailOptions 
       if (gap !== undefined) {
         state.dropWindow = undefined
         state.liveBufferOverflow = false
-        refillGap(gap, controller.signal, () => epoch !== epochRef.current)
+        refillGap(gap, controller.signal, cancelled)
       }
     },
     (error: unknown) => {
-      if (epoch !== epochRef.current) return
+      if (cancelled()) return
       state.tailLoading = false
       // 失败也要把缓冲倒进旧折叠器，否则这些帧永远留在缓冲里看不见。
       const buffered = state.liveBuffer
       state.liveBuffer = []
       if (buffered.length > 0) {
-        const folder = state.folder
-        applyMessages(folder === undefined ? foldEvents(buffered) : folder.fold(buffered))
+        state.folder ??= new EventFolder()
+        applyMessages(state.folder.fold(buffered))
       }
       // 有水位期望时，失败必须留现场：这条路径以前完全无声（`loadedPage` 已经是
       // true，连"打不开这个会话"都不会弹），用户看到的就是内容永远停在旧的。

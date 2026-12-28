@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { MuxClient, type EventSourceLike } from './mux.ts'
 import { EventFolder, type WireEvent } from '../render/messages.ts'
 import { RpcTransportError } from '../platform/rpc.ts'
+import { canSkipEntryRead, noteChatSynced } from '../session/chat-sync-ledger.ts'
 import type { HistoryPage } from '../api.ts'
 
 /** The running mirror is internal to MuxClient; tests observe it directly. */
@@ -64,6 +65,190 @@ function baseOptions(pollLatest: (sessionId: string) => Promise<HistoryPage>, fa
 describe('MuxClient polling fallback', () => {
   beforeEach(() => {
     vi.useFakeTimers()
+  })
+
+  it('only retires the resolved request when approval and question overlap', () => {
+    const { factory, sources } = makeSources()
+    const client = new MuxClient('/', baseOptions(async () => pageOf([]), factory))
+    client.start()
+    const sessionId = 's1'
+    const emit = (type: string, extra: object) => sources[0]?.onmessage?.({ data: envelopeWith({ type, sessionId, ...extra }) })
+    emit('approval/requested', { approvalId: 'a' })
+    emit('approval/requested', { approvalId: 'b' })
+    emit('question/requested', { questions: [] })
+    emit('approval/resolved', { approvalId: 'a' })
+    emit('question/resolved', { questionRpcId: 'old' })
+    expect(client.pendingSnapshot()).toEqual([{ sessionId, kind: 'approval' }, { sessionId, kind: 'question' }])
+    emit('approval/resolved', { approvalId: 'b' })
+    expect(client.pendingSnapshot()).toEqual([{ sessionId, kind: 'question' }])
+    emit('question/resolved', { questionRpcId: 'r1' })
+    expect(client.pendingSnapshot()).toEqual([])
+    client.stop()
+  })
+
+  it.each(['stop', 'pause', 'switch', 'return', 'unobserve'])('ignores both events and projections from an old poll after %s', async action => {
+    const { factory } = makeSources()
+    const pending = Promise.withResolvers<HistoryPage>()
+    const client = new MuxClient('/m/api/events.mux', baseOptions(async () => pending.promise, factory))
+    const received = vi.fn()
+    client.onFrame(received)
+    client.start()
+    client.observe('s1')
+    await vi.advanceTimersByTimeAsync(1200)
+    if (action === 'stop') client.stop()
+    else if (action === 'pause') client.pause()
+    else if (action === 'unobserve') client.observe(undefined)
+    else {
+      client.observe('s2')
+      if (action === 'return') client.observe('s1')
+    }
+    pending.resolve({ ...pageOf([3]), projections: { values: { inbox: {} } } } as never)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(received).not.toHaveBeenCalled()
+    client.stop()
+  })
+
+  it.each(['ping', 'reconnect'] as const)('drops a stalled poll on %s and does not let it publish an old projection', async mode => {
+    const { factory, sources } = makeSources()
+    const pending = Promise.withResolvers<HistoryPage>()
+    const client = new MuxClient('/', baseOptions(async () => pending.promise, factory))
+    const received = vi.fn()
+    client.onFrame(received)
+    client.start()
+    client.observe('s1')
+    await vi.advanceTimersByTimeAsync(1200)
+    if (mode === 'ping') sources[0]?.onmessage?.({ data: envelopeWith({ type: 'mux/ping' }) })
+    else client.reconnect()
+    pending.resolve({ ...pageOf([2]), projections: { asOfSeq: 2, values: { inbox: {} } } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(received).not.toHaveBeenCalled()
+    client.stop()
+  })
+
+  it('pins a multi-page refill to its initial SDK cut, with an independent projection revision', async () => {
+    const { factory } = makeSources()
+    const pollLatest = vi.fn(async (_id: string, before?: number, _cut?: number): Promise<HistoryPage> => {
+      if (before) return { ...pageOf([2, 3]), throughSeq: 5, source: 'events' }
+      if (pollLatest.mock.calls.length === 1) return { ...pageOf([1]), throughSeq: 1, source: 'events' }
+      return { ...pageOf([4, 5]), hasMore: true, source: 'events', throughSeq: 5, projections: { asOfSeq: 9, values: { inbox: {} } } }
+    })
+    const client = new MuxClient('/', baseOptions(pollLatest, factory))
+    const received: unknown[] = []
+    client.onFrame(frame => received.push(frame))
+    client.start()
+    client.observe('s1')
+    await vi.advanceTimersByTimeAsync(1600)
+    expect(pollLatest).toHaveBeenCalledWith('s1', 4, 5)
+    expect(received).toContainEqual(expect.objectContaining({ type: 'session/projection', seq: 9 }))
+    client.stop()
+  })
+
+  it('ignores replayed boundaries and stale same-key projections while accepting other keys and fractional chunks', () => {
+    const { factory, sources } = makeSources()
+    const client = new MuxClient('/', baseOptions(async () => pageOf([]), factory))
+    const seen: number[] = []
+    client.onFrame(frame => {
+      if (frame.type === 'session/event') seen.push(frame.event.seq)
+      if (frame.type === 'session/projection') seen.push(frame.seq)
+    })
+    client.start()
+    client.observe('s1')
+    const send = (payload: unknown) => sources[0]?.onmessage?.({ data: envelopeWith(payload) })
+    for (const seq of [8, 8.5, 8.75, 9, 8]) send({
+      type: 'session/event', sessionId: 's1', event: { type: seq === 8 ? 'turn/start' : seq === 9 ? 'turn/end' : 'assistant/chunk', seq, time: 1, data: {} },
+    })
+    for (const [key, seq] of [['goal', 15], ['goal', 11], ['permissions', 12]]) send({
+      type: 'session/projection', sessionId: 's1', key, seq, value: {},
+    })
+    expect(seen).toEqual([8, 8.5, 8.75, 9, 15, 12])
+    expect(client.runningSnapshot()).toEqual([])
+    client.stop()
+  })
+
+  it('rejects a delayed running probe after a live turn/end or a new transport generation', async () => {
+    for (const action of ['end', 'pause', 'reconnect', 'stop']) {
+      const { factory, sources } = makeSources()
+      const answer = Promise.withResolvers<boolean>()
+      const client = new MuxClient('/', { ...baseOptions(async () => pageOf([]), factory), verifyRunning: () => answer.promise })
+      client.start()
+      const sync = client.syncRunningFromProbe(['old'])
+      if (action === 'end') sources[0]?.onmessage?.({ data: envelopeWith({ type: 'session/event', sessionId: 'old', event: { type: 'turn/end', seq: 2, data: {} } }) })
+      if (action === 'pause') client.pause()
+      if (action === 'reconnect') client.reconnect()
+      if (action === 'stop') client.stop()
+      answer.resolve(true)
+      await sync
+      expect(client.runningSnapshot(), action).toEqual([])
+      client.stop()
+    }
+  })
+
+  it('does not emit an old projection after the real event stream recovered', async () => {
+    const { factory, sources } = makeSources()
+    const pending = Promise.withResolvers<HistoryPage>()
+    const client = new MuxClient('/m/api/events.mux', baseOptions(async () => pending.promise, factory))
+    const received = vi.fn()
+    client.onFrame(received)
+    client.start()
+    client.observe('s1')
+    await vi.advanceTimersByTimeAsync(1200)
+    sources[0]?.onmessage?.({ data: envelopeWith({ type: 'session/event', sessionId: 's1', event: { type: 'user/message', seq: 4, time: 4, data: {} } }) })
+    pending.resolve({ ...pageOf([3]), projections: { values: { inbox: {} } } } as never)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(received).toHaveBeenCalledTimes(1)
+    client.stop()
+  })
+
+  it('never overlaps a slow poll when repeatedly poked', async () => {
+    const { factory } = makeSources()
+    const pending = Promise.withResolvers<HistoryPage>()
+    const poll = vi.fn(async () => pending.promise)
+    const client = new MuxClient('/m/api/events.mux', baseOptions(poll, factory))
+    client.start()
+    client.observe('s1')
+    await vi.advanceTimersByTimeAsync(1200)
+    client.poke()
+    await vi.advanceTimersByTimeAsync(800)
+    expect(poll).toHaveBeenCalledTimes(1)
+    pending.resolve(pageOf([]))
+    await vi.advanceTimersByTimeAsync(0)
+    client.stop()
+  })
+
+  it('invalidates the trusted page across unobserved periods and lost transports', () => {
+    const { factory, sources } = makeSources()
+    const client = new MuxClient('/m/api/events.mux', baseOptions(async () => pageOf([]), factory))
+    client.start()
+    client.observe('s1')
+    noteChatSynced('s1')
+    client.observe('s2')
+    expect(canSkipEntryRead('s1')).toBe(false)
+    noteChatSynced('s2')
+    sources[0]?.onerror?.({})
+    expect(canSkipEntryRead('s2')).toBe(false)
+    noteChatSynced('s2')
+    client.pause()
+    expect(canSkipEntryRead('s2')).toBe(false)
+    client.stop()
+  })
+
+  it('resumes a gap larger than ten pages without ever advancing the consumer past missing rows', async () => {
+    const { factory } = makeSources()
+    let first = true
+    const poll = async (_id: string, before?: number): Promise<HistoryPage> => {
+      if (first) { first = false; return pageOf([1]) }
+      return pageOf([(before ?? 24) - 1])
+    }
+    const client = new MuxClient('/m/api/events.mux', baseOptions(poll, factory))
+    const seqs: number[] = []
+    client.onFrame(frame => {
+      if (frame.type === 'session/event') seqs.push(frame.event.seq as number)
+    })
+    client.start()
+    client.observe('s1')
+    await vi.advanceTimersByTimeAsync(4800)
+    expect(seqs).toEqual(buildRange(1, 23))
+    client.stop()
   })
 
   it('does not poll while the SSE channel is fresh', async () => {

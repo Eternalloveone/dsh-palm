@@ -161,6 +161,13 @@
   --palm-dock-pad: 14px;      /* 2026-11-12：「一行放不了几个字」→ 18→14，一行多约一个字 */
   --palm-dock-gap: 6px;       /* 2026-11-12：10→8→6（配合 + 缩到 28，一行多约 1 个字） */
   --palm-dock-field-h: 48px;
+  --palm-dock-inset: 5px;
+  --palm-dock-bottom: 9px;
+  --palm-dock-radius: 21px;
+  --palm-dock-row: 37px;
+  --palm-dock-max: 147px;
+  --palm-dock-tool-gap: 6px;
+  --palm-dock-edge: 2px;
   --palm-dock-field-r: 20px;
   --palm-dock-input-h: 44px;
   --palm-dock-circle: 36px;

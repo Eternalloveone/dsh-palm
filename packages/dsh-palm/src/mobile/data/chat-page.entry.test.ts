@@ -27,8 +27,8 @@ vi.mock('../session/outline-cache.ts', () => ({ getCachedOutline: () => undefine
 
 const { history, logTail, readChat, sessionState } = await import('../api.ts')
 const { loadChatPage, resetEntrySupportForTest } = await import('./chat-page.ts')
-const { resetChatSyncLedger, noteChatSynced, canSkipEntryRead } = await import('../session/chat-sync-ledger.ts')
-const { loadCachedHistory } = await import('../session/history-cache.ts')
+const { resetChatSyncLedger, noteChatSynced, noteChatFrame, canSkipEntryRead } = await import('../session/chat-sync-ledger.ts')
+const { loadCachedHistory, saveCachedHistory } = await import('../session/history-cache.ts')
 
 const loadCachedHistoryMock = vi.mocked(loadCachedHistory)
 
@@ -60,6 +60,7 @@ const entry = (n: number) => ({
 
 beforeEach(() => {
   vi.clearAllMocks()
+  loadCachedHistoryMock.mockReset().mockResolvedValue(undefined)
   resetEntrySupportForTest()
   // 切会话账本是模块级：同一场第二次进会走"本地那份"（见 chat-sync-ledger），
   // 不清就会让下一条用例读到上一条的同步记录，看起来像"宿主请求没发出去"。
@@ -70,6 +71,31 @@ beforeEach(() => {
 })
 
 describe('首屏取数：sessionState 优先', () => {
+  it('保留 0.4 的权威空会话，避免重复读盘和错误复活旧内容', async () => {
+    stateMock.mockResolvedValueOnce({ ...entry(0), hasMore: false, source: 'events', throughSeq: -1, maxSeq: -1 } as never)
+    expect(await loadChatPage('s-1')).toMatchObject({ source: 'events', throughSeq: -1, rows: [], hasMore: false })
+    expect(tailMock).not.toHaveBeenCalled()
+    expect(chatMock).not.toHaveBeenCalled()
+  })
+
+  it('过期的页面只供临时展示，不写入缓存或信任账本', async () => {
+    stateMock.mockResolvedValueOnce({ ...entry(16), source: 'log', stale: true, throughSeq: 16 } as never)
+    expect(await loadChatPage('s-1')).toMatchObject({ stale: true, maxSeq: 16, source: 'log' })
+    expect(saveCachedHistory).not.toHaveBeenCalled()
+    expect(canSkipEntryRead('s-1')).toBe(false)
+  })
+
+  it('同会话的新请求完成后，迟到的旧响应不能落盘', async () => {
+    const old = Promise.withResolvers<never>()
+    stateMock.mockImplementationOnce(() => old.promise).mockResolvedValueOnce(entry(23) as never)
+    const pending = loadChatPage('s-1')
+    await loadChatPage('s-1')
+    old.resolve(entry(18) as never)
+    await pending
+    expect(saveCachedHistory).toHaveBeenCalledTimes(1)
+    expect(saveCachedHistory).toHaveBeenCalledWith('s-1', expect.objectContaining({ maxSeq: 23 }))
+  })
+
   it('宿主支持时只用一次请求：拿到行与目标，且不再打 logTail', async () => {
     stateMock.mockResolvedValue(entry(120) as never)
     const page = await loadChatPage('s-1')
@@ -155,14 +181,51 @@ describe('首屏取数：sessionState 优先', () => {
     expect(canSkipEntryRead('s-stale')).toBe(true)
   })
 
-  it('不传 bypass：账本有效时仍然直通本地那份（切换会话的加速路径不受影响）', async () => {
-    noteChatSynced('s-fast')
-    const cached = { rows: rows(10), maxSeq: 100, hasMore: true }
-    loadCachedHistoryMock.mockResolvedValueOnce(cached)
-
+  it('复用已成功读到的那份，不能把未写完的老磁盘页当成它，也不重复校时', async () => {
+    stateMock.mockResolvedValue({ ...entry(100), serverNow: 3 } as never)
+    loadCachedHistoryMock.mockResolvedValue({ rows: rows(1), maxSeq: 1, hasMore: false })
+    await loadChatPage('s-fast')
     const page = await loadChatPage('s-fast')
-
-    expect(stateMock).not.toHaveBeenCalled()
+    expect(stateMock).toHaveBeenCalledTimes(1)
     expect(page.maxSeq).toBe(100)
+    expect(page.serverNow).toBeUndefined()
+  })
+
+  it('读页期间有新帧，迟来的快照不能再把账本标成可信', async () => {
+    stateMock.mockImplementationOnce(async () => {
+      noteChatFrame('s-1')
+      return entry(12) as never
+    })
+    await loadChatPage('s-1')
+    expect(canSkipEntryRead('s-1')).toBe(false)
+  })
+
+  it('已取消的首屏请求不能写盘、记账或继续补读', async () => {
+    const controller = new AbortController()
+    stateMock.mockImplementationOnce(async () => {
+      controller.abort()
+      return entry(12) as never
+    })
+    await expect(loadChatPage('s-1', undefined, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(saveCachedHistory).not.toHaveBeenCalled()
+    expect(tailMock).not.toHaveBeenCalled()
+    expect(canSkipEntryRead('s-1')).toBe(false)
+  })
+
+  it('原始历史页保留最后一条非渲染事件的水位', async () => {
+    chatMock.mockRejectedValueOnce(new Error('old host'))
+    historyMock.mockResolvedValueOnce({ events: [
+      { event: { seq: 3, type: 'user/message', data: { id: 'u', content: [{ type: 'text', text: 'x' }] } } },
+      { event: { seq: 9, type: 'ignored/metadata', data: {} } },
+    ], hasMore: false } as never)
+    const page = await loadChatPage('s-1', 10)
+    expect(page.maxSeq).toBe(9)
+  })
+
+  it('旧宿主只能提供 readChat 时也保存尾页，保障断网重进', async () => {
+    stateMock.mockRejectedValueOnce(new Error('unsupported'))
+    tailMock.mockRejectedValueOnce(new Error('unsupported'))
+    const page = await loadChatPage('s-1')
+    expect(saveCachedHistory).toHaveBeenCalledWith('s-1', page)
   })
 })

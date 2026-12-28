@@ -58,7 +58,7 @@ export const SKIN_HINT: Record<MobileSkin, string> = {
   'gruvbox-dark': '暖土黄 + 砖红，像老式终端',
   'blue-fantasy': '深蓝梦境，冰光高光',
   'whale-mom': '冰蓝浅海，温柔奶白',
-  'maid-atelier': '奶油粉白，蕾丝边',
+  'maid-atelier': '奶油粉白，人物立绘',
   'war-thunder': '军绿铁灰，弹药黄',
   harbor: '黄昏港湾，暖橘灯火',
   'whale-song': '深海鲸语，冰蓝金线',

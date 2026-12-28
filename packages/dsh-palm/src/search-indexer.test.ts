@@ -69,6 +69,106 @@ const openIndex = async (): Promise<SearchIndex> => {
 const describeIndex = (await SearchIndex.inMemory()) === undefined ? describe.skip : describe
 
 describeIndex('SearchIndexer：回填 / 增量 / 续跑 / 清理', () => {
+  it('提问时间没变，宿主序号推进仍会补后续回复，并记住无正文事件', async () => {
+    const index = await openIndex()
+    let seq = 3
+    let calls = 0
+    const indexer = new SearchIndexer({
+      index,
+      listSessions: async () => [{ sessionId: 's', updatedAt: 500, asOfSeq: seq }],
+      readRows: async () => { calls++; return { rows: rowsFor(seq - 1, 'a'), throughSeq: seq, hasMore: false } },
+    })
+    await indexer.runOnce()
+    seq = 7
+    await indexer.runOnce()
+    expect(index.sessionState('s')).toMatchObject({ complete: true, indexedThroughSeq: 7, docs: 6 })
+    expect((await indexer.runOnce()).skipped).toBe(1)
+    expect(calls).toBe(2)
+  })
+
+  it('列表快照落后于聊天页时以实读序号补齐，且不反复扫描', async () => {
+    const index = await openIndex()
+    const sessions = { s: { updatedAt: 1, rows: rowsFor(2, 'a') } }
+    const source = makeSource(sessions)
+    const indexer = new SearchIndexer({ index, ...source })
+    await indexer.runOnce()
+    sessions.s.rows = rowsFor(6, 'a')
+    indexer.observeTail('s', 6)
+    await indexer.runOnce()
+    expect(index.query('支付')).toHaveLength(6)
+    expect((await indexer.runOnce()).skipped).toBe(1)
+  })
+
+  it('keeps the opening title through an interrupted walk without re-reading a cold roster', async () => {
+    const index = await openIndex()
+    let calls = 0
+    const indexer = new SearchIndexer({
+      index, maxPagesPerSession: 1, listSessions: async () => [{ sessionId: 's', updatedAt: 5 }],
+      readRows: async (_id, beforeSeq) => {
+        calls++
+        return beforeSeq === undefined
+          ? { rows: [], title: '新标题', nextBeforeSeq: 6, throughSeq: 9, hasMore: true }
+          : { rows: [], title: '较早标题', nextBeforeSeq: 1, throughSeq: 5, hasMore: false }
+      },
+    })
+    await indexer.runOnce()
+    await indexer.runOnce()
+    expect(index.titleHits('新标题')).toHaveLength(1)
+    expect((await indexer.runOnce()).skipped).toBe(1)
+    expect(calls).toBe(2)
+    index.close()
+  })
+
+  it('同一更新时间的会话改名也要更新标题索引', async () => {
+    const index = await openIndex()
+    const sessions = { s: { title: '原名', updatedAt: 5, rows: rowsFor(1, 'a') } }
+    const indexer = new SearchIndexer({ index, ...makeSource(sessions) })
+    await indexer.runOnce()
+    sessions.s.title = '新的标题'
+    await indexer.runOnce()
+    expect(index.titleHits('新的标题', 10)).toHaveLength(1)
+    expect(index.titleHits('原名', 10)).toHaveLength(0)
+  })
+
+  it('连续触发同步时复用在途读取，局部列表不清理缺席会话', async () => {
+    const index = await openIndex()
+    const sessions = { a: { updatedAt: 1, rows: rowsFor(1, 'a') }, b: { updatedAt: 2, rows: rowsFor(2, 'b') } }
+    const source = makeSource(sessions)
+    let partial = false
+    const indexer = new SearchIndexer({ ...source, index, listSessions: async () => {
+      const rows = await source.listSessions()
+      return partial ? { sessions: rows.slice(0, 1), partial } : rows
+    } })
+    await Promise.all([indexer.runOnce(), indexer.runOnce()])
+    expect(source.calls).toHaveLength(2)
+    partial = true
+    expect((await indexer.runOnce()).dropped).toBe(0)
+    expect(index.stats().sessions).toBe(2)
+  })
+
+  it('增量超出单轮页数上限会保留续读位置，不把中段缺失标成完成', async () => {
+    const index = await openIndex()
+    const sessions = { s: { updatedAt: 1, rows: rowsFor(2, 'a') } }
+    const indexer = new SearchIndexer({ index, ...makeSource(sessions, { pageSize: 3 }), maxPagesPerSession: 1, throttleMs: 0 })
+    await indexer.runOnce()
+    sessions.s = { updatedAt: 2, rows: rowsFor(11, 'a') }
+    expect((await indexer.runOnce()).truncated).toBe(1)
+    expect(index.sessionState('s')).toMatchObject({ complete: false, oldestSeq: 9 })
+    for (let i = 0; i < 4; i++) await indexer.runOnce()
+    expect(index.sessionState('s')).toMatchObject({ complete: true, indexedThroughSeq: 11, docs: 11 })
+  })
+
+  it('续读旧历史时新消息到达，旧游标不能吞掉本次新增的尾部', async () => {
+    const index = await openIndex()
+    const sessions = { s: { updatedAt: 1, rows: rowsFor(5, 'a') } }
+    const indexer = new SearchIndexer({ index, ...makeSource(sessions, { pageSize: 3 }), maxPagesPerSession: 1, throttleMs: 0 })
+    await indexer.runOnce()
+    sessions.s = { updatedAt: 2, rows: rowsFor(6, 'a') }
+    await indexer.runOnce()
+    await indexer.runOnce()
+    expect(index.sessionState('s')).toMatchObject({ complete: true, indexedThroughSeq: 6, docs: 6 })
+  })
+
   it('首次全量回填，第二次零读取（skip）', async () => {
     const index = await openIndex()
     const source = makeSource({ s1: { updatedAt: 500, title: '支付专项排查', rows: rowsFor(5, 's1') } })

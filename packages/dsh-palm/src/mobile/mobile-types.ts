@@ -7,11 +7,11 @@
  *
  * @module dsh-palm/mobile/mobile-types
  */
-import type { AgentPresetEntry, SessionModels, SessionProjectionsBlock, SessionSummary, SubagentCatalog, WorkspaceView } from '../api-proxy-types'
+import type { AgentPresetEntry, HistoryCut, SessionModels, SessionProjectionsBlock, SessionSummary, SubagentCatalog, WorkspaceView } from '../api-proxy-types'
 import type { RenderMessage, TodoSnapshot } from './render/messages.ts'
 
 /** One folded chat page (v3 `mobile.readChat`): rows, watermark, and seeds. */
-export interface ChatPage {
+export interface ChatPage extends HistoryCut {
   /** Folded message rows (never coalesced — the surface coalesces at render). */
   rows: RenderMessage[]
   /** Event-seq watermark of the page's source window (replay floor for live
@@ -50,6 +50,7 @@ export interface ChatPage {
  * simply omit those rows instead of showing `undefined`.
  */
 export interface MobileHealthView {
+  capabilities?: import('../host-capabilities.ts').HostCapabilities
   /** Dependency self-check (setup registration + runtime frame counts). */
   checks: DependencyCheckView[]
   /** dsh-palm version answering. */
@@ -289,11 +290,7 @@ export interface SessionPreview {
 }
 
 /** One slash command the host registry advertises (name + description). */
-export interface CommandDescriptor {
-  name: string
-  description: string
-  input?: { hint?: string }
-}
+export type CommandDescriptor = import('../commands/slash.ts').SlashEntry
 
 /** Read-only display preferences the plugin answers locally on `/m/api`. */
 export interface MobilePreferences {
@@ -362,6 +359,7 @@ export type ChatOpenInclude = 'models' | 'subagents'
 export interface CommandExecOutcome {
   /** false: the line did not resolve to a registered command (nothing ran). */
   matched: boolean
+  skill?: boolean
   kind?: 'success' | 'error'
   /** The command's own human result text (usage/state feedback), when any. */
   text?: string
@@ -375,7 +373,7 @@ export interface CreatedSession {
 }
 
 /** One history page (already bounded to whole messages by the host). */
-export interface HistoryPage {
+export interface HistoryPage extends HistoryCut {
   events: import('../api-proxy-types').HistoryEntry[]
   hasMore: boolean
   /**
@@ -389,7 +387,11 @@ export interface IndexedSearchResult {
   items: IndexedSearchItem[]
   total: number
   hasMore: boolean
-  /** 下一页的 offset（原样传回来就是「加载更多」）。 */
+  /** 0.4 使用不透明游标，旧版按 nextOffset 继续。 */
+  cursor?: string
+  partial?: boolean
+  progress?: string
+  available?: boolean
   nextOffset?: number
   /** 宿主侧索引耗时（不含网络）。 */
   tookMs: number
@@ -402,7 +404,7 @@ export interface IndexedSearchResult {
   indexComplete?: boolean
   /** true = 索引还没建好（或宿主没有 node:sqlite），调用方应退回 searchAll。 */
   fallback?: boolean
-  source?: 'index'
+  source?: 'index' | 'host' | 'combined'
 }
 
 /** 手机上能点的四种目标动作（与桌面端 remote.goals.* 同一套语义）。 */
@@ -427,6 +429,7 @@ export type QueueAction =
 export interface QueueItemView {
   /** Message identity used by queue mutations. */
   id: string
+  requestId?: string
   /** FIFO placement: queued (next turn) / steering (next step) / context. */
   placement: 'queued' | 'steering' | 'context'
   /** The pending message's preview text (empty for non-text content). */
@@ -545,6 +548,7 @@ export interface TurnState {
 export interface IndexedSearchItem {
   kind: 'title' | 'message'
   sessionId: string
+  field?: 'title' | 'prompt' | 'response'
   title?: string
   /** 命中处的摘要（两侧可能带省略号）。 */
   snippet?: string

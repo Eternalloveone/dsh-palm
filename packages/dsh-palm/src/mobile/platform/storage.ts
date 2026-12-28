@@ -16,6 +16,19 @@
  * @module dsh-palm/mobile/storage
  */
 
+/** Only enumerate at identity teardown. Quota errors can leave values without an index. */
+export function ownedStorageKeys(store: Storage, prefixes: readonly string[], known: string[]): string[] {
+  const owned = (key: string) => prefixes.some(prefix => key.startsWith(prefix))
+  const keys = new Set(known.filter(owned))
+  try {
+    for (let i = 0; i < store.length; i++) {
+      const key = store.key(i)
+      if (key && owned(key)) keys.add(key)
+    }
+  } catch { /* a restricted store may allow only named reads */ }
+  return [...keys]
+}
+
 export interface StorageInfo {
   /** `navigator.storage.persisted()` — the bucket is exempt from eviction. */
   persisted: boolean

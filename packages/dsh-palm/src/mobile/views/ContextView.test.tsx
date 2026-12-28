@@ -11,6 +11,8 @@ describe('上下文占用页（P6 ⑦ 屏）', () => {
     expect(screen.getByText('128.0k')).toBeDefined()
     expect(screen.getByText('41.2k')).toBeDefined()
     expect(screen.getByText('58.0k')).toBeDefined()
+    expect(screen.getByText('70.0k')).toBeDefined()
+    expect(screen.getByText('上次请求用量')).toBeDefined()
   })
 
   it('占用比例直接写在数字旁边（原来只有读屏能听到百分比）', () => {

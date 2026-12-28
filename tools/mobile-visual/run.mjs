@@ -14,7 +14,7 @@
  */
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { PAIR_DEVICE_ID } from '../lib/pair-cookie.mjs'
-import { BASE, WORKSPACE, chatUrl, pw, pressAndWait, rpc } from '../mobile-scenarios/lib/env.mjs'
+import { BASE, WORKSPACE, chatUrl, launchBrowser, pressAndWait, rpc } from '../mobile-scenarios/lib/env.mjs'
 
 const BASELINE_DIR = new URL('./baseline/', import.meta.url)
 const REPORT_DIR = new URL('./reports/', import.meta.url)
@@ -91,10 +91,14 @@ async function openSettings(page) {
 }
 
 /** 每屏都从 about:blank 重新进：抽屉/设置不会随同 URL goto 自动重置。 */
-async function openChat(page, wait = 2500) {
+async function openChat(page, wait = 2500, target = sessionId) {
   await page.goto('about:blank')
-  await page.goto(chatUrl(sessionId), { waitUntil: 'domcontentloaded' })
+  await page.goto(chatUrl(target), { waitUntil: 'domcontentloaded' })
+  await page.waitForSelector('[aria-label="会话抽屉"]', { timeout: 20000 })
   await page.waitForTimeout(wait)
+  if (target && await page.evaluate(id => JSON.parse(localStorage.getItem('dsh-palm.last-chat.v1') ?? '{}').sessionId !== id, target)) {
+    throw new Error('实际打开的会话与视觉样本不一致')
+  }
 }
 
 /**
@@ -104,6 +108,11 @@ async function openChat(page, wait = 2500) {
  */
 async function stabilizeDrawer(page) {
   await page.evaluate(() => {
+    // 工作区名称和本机路径也会变。仅替换文字，保留下拉箭头。
+    const name = document.querySelector('.palm-drawer-ws b')?.firstChild
+    if (name?.nodeType === Node.TEXT_NODE) name.textContent = 'dsh-palm'
+    const path = document.querySelector('.palm-drawer-ws small')
+    if (path !== null) path.textContent = 'D:\\work\\dsh-palm'
     document.querySelectorAll('.palm-drawer-row').forEach((row, index) => {
       row.classList.remove('palm-drawer-row-current', 'palm-drawer-row-pinned')
       const title = row.querySelector('.palm-drawer-title')
@@ -126,7 +135,16 @@ const surfaces = [
     id: 'chat-composer',
     title: '聊天输入区',
     async prepare(page) {
-      await openChat(page, 3500)
+      await openChat(page, 3500, process.env.PALM_VISUAL_COMPOSER)
+      await page.waitForSelector('textarea', { state: 'visible', timeout: 10000 })
+      // Keep the randomly selected idle copy stable across pixel comparisons.
+      await page.locator('textarea.chat-input').evaluate(input => {
+        if (input.value || !input.placeholder) throw new Error('输入区基线要求空草稿且占位提示可见')
+        input.placeholder = '让它做点什么'
+      })
+      if (process.env.PALM_VISUAL_COMPOSER && await page.locator('[data-message-id]').count()) {
+        throw new Error('输入区基线要求空会话')
+      }
     },
     // 固定截**视口最下面 300px**（输入区所在）：按 composer 实测高度去裁，
     // 排队条/附件芯片一出现高度就变，裁剪框跟着变 → 两次截图差 54%（实测）。
@@ -173,19 +191,21 @@ const surfaces = [
     id: 'artifacts',
     title: '产物页',
     async prepare(page) {
-      await openChat(page, 3000)
+      await openChat(page, 3000, process.env.PALM_VISUAL_ARTIFACTS)
       await page.waitForTimeout(300)
       await page.locator('[aria-label="更多"]').first().click()
       await page.waitForSelector('[role="menuitem"]', { timeout: 5000 })
       await domClickByText(page, '[role="menuitem"]', '这一轮的产物')
       await page.waitForSelector('.artifacts-page-sub', { timeout: 15_000 })
       await page.waitForTimeout(700)
+      if (process.env.PALM_VISUAL_ARTIFACTS && !/^1 个文件/.test(await page.locator('.artifacts-page-sub').innerText())) {
+        throw new Error('产物基线要求一条单文件记录')
+      }
     },
   },
 ]
 
 async function pickSession() {
-  const explicit = process.env.PALM_SESSION
   const list = (await rpc('session.list', { workspaceId: WORKSPACE }))?.value?.items ?? []
   const entries = list
     .map(item => ({
@@ -194,17 +214,14 @@ async function pickSession() {
       running: item.running === true,
     }))
     .filter(entry => typeof entry.id === 'string' && entry.id !== '')
-  // PALM_SESSION 不生效：换一个会话，输入区/产物页的内容就变了，像素基线必然漂（实测 36%）。
-  // 像素基线只能绑在「固定挑法」上（空闲优先 + id 排序）。
-  if (explicit !== undefined && explicit !== '') {
-    console.warn('视觉基线固定挑「空闲 + id 排序」的会话，PALM_SESSION 不生效')
-  }
+  // 日常长会话和视觉样本分开指定。未设置时仍按空闲优先、ID 排序选取。
   const ranked = entries
     // 优先挑**空闲**会话：在跑的会话输入区有排队条/停止按钮，截两次差 12%（实测）。
     // 同为空闲时按 id 排序（不是 turns/时间）：后两者会随活动变化，导致两次运行
     // 挑中不同会话，基线自然对不上（实测 chat-composer 相差 26%）。
     .sort((a, b) => Number(a.running) - Number(b.running) || String(a.id).localeCompare(String(b.id)))
-  return ranked[0]?.id
+  if (!ranked.length) throw new Error('视觉检查没有可读取的会话')
+  return ranked[0].id
 }
 
 /** 在浏览器里比两张 PNG，返回"明显差异像素占比"。 */
@@ -245,13 +262,12 @@ const sessionId = await pickSession()
 await mkdir(BASELINE_DIR, { recursive: true })
 await mkdir(REPORT_DIR, { recursive: true })
 
-const browser = await pw.chromium.launch({ channel: 'chrome', headless: !headed })
+const browser = await launchBrowser(headed)
 const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
 await context.addCookies([{
   name: 'dsh_pair',
   value: PAIR_DEVICE_ID,
-  domain: '127.0.0.1',
-  path: '/',
+  url: BASE,
 }])
 const page = await context.newPage()
 const results = []
@@ -311,5 +327,6 @@ for (const result of results) {
   console.log(`${result.title.padEnd(10)}${String(result.diffPct).padEnd(10)}≤${result.threshold}%   ${result.ok ? 'PASS' : 'FAIL'}`)
 }
 await writeFile(new URL('latest.json', REPORT_DIR), JSON.stringify({ at: new Date().toISOString(), results }, null, 2), 'utf8')
-console.log(failed.length === 0 ? '\n结论：视觉无回归 ✓' : `\n结论：${failed.length} 个界面有差异 ✗（确认是预期改动就 --update）`)
-process.exit(failed.length === 0 ? 0 : 1)
+const missing = results.filter(result => result.action === 'no-baseline').length
+console.log(failed.length || missing ? `\n结论：${failed.length} 个界面有差异，${missing} 个缺少基线` : '\n结论：视觉无回归 ✓')
+process.exit(failed.length || (process.env.PALM_VERIFY_STRICT === '1' && (missing || !results.length)) ? 1 : 0)

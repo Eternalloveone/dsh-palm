@@ -8,6 +8,24 @@
  */
 import type { SessionModels } from '../../api-proxy-types'
 
+/** Hosts may only return the current model. Never let a partial directory take down the transcript. */
+export function parseModelDirectory(data: SessionModels | undefined): SessionModels | undefined {
+  if (!data || typeof data.current?.provider !== 'string' || typeof data.current.model !== 'string') return undefined
+  const named = (item: { id: string; name: string }): boolean =>
+    typeof item?.id === 'string' && typeof item.name === 'string'
+  const groups = (Array.isArray(data.groups) ? data.groups : [])
+    .filter(group => named(group) && Array.isArray(group.models))
+    .map(group => ({
+      ...group,
+      models: group.models.filter(named).map(model => {
+        const { reasoning, ...base } = model
+        if (!reasoning || !Array.isArray(reasoning.efforts)) return base
+        return { ...base, reasoning: { ...reasoning, efforts: reasoning.efforts.filter(named) } }
+      }),
+    }))
+  return { ...data, groups, routable: data.routable === true, failures: Array.isArray(data.failures) ? data.failures : [] }
+}
+
 export interface ModelChoice {
   group: SessionModels['groups'][number]
   model: SessionModels['groups'][number]['models'][number]

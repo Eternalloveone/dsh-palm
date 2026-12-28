@@ -130,15 +130,23 @@ export function SpecTag({ kind, children }: { kind: 'ok' | 'edit' | 'warn' | 'da
 
 /**
  * 关键词高亮：把 `term` 在 `text` 里的每一处包成 `<mark>`。
- * 只做字面匹配（不区分大小写）——宿主给的已是命中片段，这里不猜词根。
+ * 优先采用宿主给出的 UTF-16 区间（分词匹配时不一定有连续字面串）。
  */
-export function Highlight({ text, term }: { text: string; term: string }) {
+export function Highlight({ text, term, ranges }: { text: string; term: string; ranges?: [number, number][] }) {
   if (term === '' || text === '') return <>{text}</>
   const haystack = text.toLowerCase()
   const needle = term.toLowerCase()
   const parts: ReactNode[] = []
   let from = 0
-  for (;;) {
+  if (ranges?.length) {
+    for (const [start, end] of ranges) {
+      if (start < from || end > text.length || start >= end || !Number.isInteger(start) || !Number.isInteger(end)) continue
+      if (start > from) parts.push(text.slice(from, start))
+      parts.push(<mark className="palm-spec-mark" key={start}>{text.slice(start, end)}</mark>)
+      from = end
+    }
+  }
+  if (!parts.length) for (;;) {
     const at = haystack.indexOf(needle, from)
     if (at === -1) break
     if (at > from) parts.push(text.slice(from, at))

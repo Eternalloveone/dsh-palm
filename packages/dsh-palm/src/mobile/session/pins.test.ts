@@ -7,14 +7,14 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
-  clearPinsForTest,
+  clearPins,
   loadPinnedSessions,
   loadPinnedWorkspaces,
   togglePinnedSession,
   togglePinnedWorkspace,
 } from './pins.ts'
 
-beforeEach(() => { clearPinsForTest(); localStorage.clear() })
+beforeEach(() => { clearPins(); localStorage.clear() })
 
 describe('会话置顶', () => {
   it('初始为空', () => {

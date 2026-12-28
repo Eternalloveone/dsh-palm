@@ -12,6 +12,7 @@
  */
 
 import type { SessionView } from '../shared/session-view.ts'
+import { ownedStorageKeys } from '../platform/storage.ts'
 
 /** Cross-mount list cache (v3.2): returning from a chat remounts the list view,
  *  which must render INSTANTLY from the previous visit's rows while the
@@ -43,41 +44,36 @@ export function isArchivedSessionId(sessionId: string): boolean {
   return archivedIds.has(String(sessionId))
 }
 
-/** Drop one session row from every cached roster (memory + persisted), before
- *  navigating back, so the returning list never flashes the revoked row. */
-export function dropSessionFromCaches(sessionId: string): void {
+/** Flush the latest queued page first. Editing an older copy can resurrect removed rows. */
+function updateSessionRows(sessionId: string, title?: string): void {
+  const changed = (rows: SessionView[]) => title === undefined
+    ? rows.filter(row => row.sessionId !== sessionId)
+    : rows.map(row => row.sessionId === sessionId ? { ...row, title } : row)
+  flushPersistedWrites()
   for (const [key, entry] of sessionListCache) {
-    const rows = entry.rows.filter(row => row.sessionId !== sessionId)
-    if (rows.length !== entry.rows.length) {
-      sessionListCache.set(key, { ...entry, rows })
-      // Through the queue, never straight to storage: a deferred page for this
-      // workspace could otherwise land after this drop and resurrect the row.
-      queuePersistedList(key, { rows, cursor: entry.cursor, hasMore: entry.hasMore })
+    if (entry.rows.some(row => row.sessionId === sessionId)) {
+      sessionListCache.set(key, { ...entry, rows: changed(entry.rows) })
     }
   }
-  /**
-   * 落盘页同样要扫（2026-11-15 真机：已删除的会话又出现在列表里）：抽屉首帧画的
-   * 就是落盘行，而宿主那页走并集合并，不清落盘的话它下次打开还会画回来。
-   */
-  if (hasStorage()) {
-    for (const key of indexedKeys()) {
-      if (!key.startsWith(LIST_PREFIX)) continue
-      const entry = readJson<PersistedList>(readRaw(key))
-      if (entry === undefined || !Array.isArray(entry.rows)) continue
-      if (!entry.rows.some(row => String(row?.sessionId) === sessionId)) continue
-      queuePersistedList(key.slice(LIST_PREFIX.length), {
-        rows: entry.rows.filter(row => String(row?.sessionId) !== sessionId),
-        cursor: entry.cursor,
-        hasMore: entry.hasMore,
-      })
+  for (const key of indexedKeys()) {
+    if (!key.startsWith(LIST_PREFIX)) continue
+    const entry = loadPersistedList(key.slice(LIST_PREFIX.length))
+    if (entry?.rows.some(row => row.sessionId === sessionId)) {
+      write(key, JSON.stringify({ ...entry, rows: changed(entry.rows) }))
     }
-    // 立即落盘：手机随时可能被切到后台（page-hide 才会 flush），而删掉的行不能等。
-    flushPersistedWrites()
   }
-  // A revoked blank session's draft is meaningless — drop it too.
+}
+
+export function dropSessionFromCaches(sessionId: string): void {
+  if (loadLastChat()?.sessionId === sessionId) removeKeys([LAST_CHAT_STORAGE])
+  archivedIds.add(sessionId)
+  updateSessionRows(sessionId)
   removeDraft(sessionId)
 }
 
+export function renameSessionInCaches(sessionId: string, title: string): void {
+  updateSessionRows(sessionId, title)
+}
 /** One workspace's persisted list page (rows + paging position). */
 export interface PersistedList {
   /** Schema version (bump to drop incompatible stores). */
@@ -89,6 +85,8 @@ export interface PersistedList {
 }
 
 const LIST_PREFIX = 'dsh-palm.list.v1.'
+const LAST_CHAT_STORAGE = 'dsh-palm.last-chat.v1'
+const NAME_PREFIX = 'dsh-palm.workspace-name.v1.'
 const DRAFT_PREFIX = 'dsh-palm.draft.v1.'
 /** Retired reading-bookmark prefixes. The 「回到上次」 chip is gone (it kept
  *  offering a jump the reader never asked for), so nothing reads these any
@@ -111,7 +109,7 @@ const LIST_PERSIST_TTL_MS = 24 * 60 * 60 * 1000
 function readJson<T>(raw: string | null): T | undefined {
   if (raw === null) return undefined
   try {
-    return JSON.parse(raw) as T
+    return (JSON.parse(raw) as T | null) ?? undefined
   } catch {
     return undefined
   }
@@ -129,7 +127,7 @@ function write(key: string, value: string): void {
 /** Record one persisted key in the registry (environment-proof eviction). */
 function registerKey(key: string): void {
   try {
-    const index = readJson<string[]>(localStorage.getItem(INDEX_KEY)) ?? []
+    const index = indexedKeys()
     if (index.includes(key)) return
     index.push(key)
     localStorage.setItem(INDEX_KEY, JSON.stringify(index))
@@ -140,7 +138,8 @@ function registerKey(key: string): void {
 
 /** All keys this module has persisted (registry-backed). */
 function indexedKeys(): string[] {
-  return readJson<string[]>(readRaw(INDEX_KEY)) ?? []
+  const keys = readJson<unknown>(readRaw(INDEX_KEY))
+  return Array.isArray(keys) ? keys.filter((key): key is string => typeof key === 'string') : []
 }
 
 /** Remove keys and keep the registry in step. */
@@ -162,7 +161,7 @@ function removeKeys(keys: readonly string[]): void {
 }
 
 function hasStorage(): boolean {
-  return typeof localStorage !== 'undefined'
+  try { return typeof localStorage !== 'undefined' && localStorage !== null } catch { return false }
 }
 
 /** Read one raw storage key, tolerating a storage access failure (private
@@ -203,7 +202,7 @@ let flushHooksInstalled = false
 function installFlushHooks(): void {
   if (flushHooksInstalled || typeof document === 'undefined') return
   flushHooksInstalled = true
-  document.addEventListener('pagehide', () => { flushPersistedWrites() })
+  window.addEventListener('pagehide', flushPersistedWrites, { capture: true })
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flushPersistedWrites()
   })
@@ -255,9 +254,38 @@ export function loadPersistedList(workspaceId: string): PersistedList | undefine
   if (!hasStorage()) return undefined
   const entry = readJson<PersistedList>(readRaw(LIST_PREFIX + workspaceId))
   if (entry === undefined || entry.v !== 1 || !Array.isArray(entry.rows)) return undefined
-  if (entry.rows.some(row => row === null || typeof row !== 'object' || typeof row.sessionId !== 'string')) return undefined
-  if (Date.now() - entry.savedAt > LIST_PERSIST_TTL_MS) return undefined
+  if (entry.rows.some(row => !row || typeof row.sessionId !== 'string' || typeof row.title !== 'string'
+    || !Number.isFinite(row.updatedAt) || (row.cwd !== undefined && typeof row.cwd !== 'string'))) return undefined
+  if (!Number.isFinite(entry.savedAt) || entry.savedAt > Date.now() || Date.now() - entry.savedAt > LIST_PERSIST_TTL_MS) return undefined
   return entry
+}
+
+/** 离线从首页打开时只记录定位信息，正文仍须通过独立的缓存校验。 */
+export function saveLastChat(workspaceId: string, sessionId: string): void {
+  if (sessionId && !isArchivedSessionId(sessionId)) {
+    write(LAST_CHAT_STORAGE, JSON.stringify({ workspaceId, sessionId, savedAt: Date.now() }))
+  } else removeKeys([LAST_CHAT_STORAGE])
+}
+
+export function loadLastChat(workspaceId?: string) {
+  const entry = readJson<{ workspaceId: string; sessionId: string; savedAt: number }>(readRaw(LAST_CHAT_STORAGE))
+  if (!entry || typeof entry.sessionId !== 'string' || !entry.sessionId || isArchivedSessionId(entry.sessionId)
+    || typeof entry.workspaceId !== 'string' || (workspaceId !== undefined && entry.workspaceId !== workspaceId)
+    || !Number.isFinite(entry.savedAt)) return undefined
+  const age = Date.now() - entry.savedAt
+  return age >= 0 && age <= LIST_PERSIST_TTL_MS ? entry : undefined
+}
+
+/** Offline headers only need a label, never the workspace path or ownership list. */
+export function saveWorkspaceName(workspaceId: string, name: string): void {
+  if (workspaceId && name.trim()) write(NAME_PREFIX + workspaceId, JSON.stringify({ name, savedAt: Date.now() }))
+}
+
+export function loadWorkspaceName(workspaceId: string): string | undefined {
+  const entry = readJson<{ name: string; savedAt: number }>(readRaw(NAME_PREFIX + workspaceId))
+  if (!entry || typeof entry.name !== 'string' || !entry.name.trim() || !Number.isFinite(entry.savedAt)) return undefined
+  const age = Date.now() - entry.savedAt
+  return age >= 0 && age <= LIST_PERSIST_TTL_MS ? entry.name : undefined
 }
 
 /** Persist one workspace's list page (rows + paging position). */
@@ -285,13 +313,13 @@ export function loadDraft(sessionId: string): string {
   if (!hasStorage()) return ''
   const record = readJson<DraftRecord>(readRaw(DRAFT_PREFIX + sessionId))
   if (record === undefined || typeof record.v !== 'string') return ''
-  if (Date.now() - record.t > DRAFT_TTL_MS) return ''
+  if (!Number.isFinite(record.t) || record.t > Date.now() || Date.now() - record.t > DRAFT_TTL_MS) return ''
   return record.v
 }
 
 /** Persist one session's draft ('' removes it). LRU-trimmed past the cap. */
 export function saveDraft(sessionId: string, text: string): void {
-  if (text === '') {
+  if (text === '' || isArchivedSessionId(sessionId)) {
     removeDraft(sessionId)
     return
   }
@@ -321,12 +349,12 @@ function trimDrafts(): void {
 
 /** Drop every persisted cache (pairing eviction / re-pair on this device). */
 export function clearPairingCaches(): void {
-  archivedIds = new Set() // 吊销的设备不该继续知道别人的归档
-  if (!hasStorage()) return
-  // Anything queued was armed before the eviction, so it must not run after it.
+  archivedIds = new Set()
+  sessionListCache.clear()
   cancelPersistedWrites()
-  const doomed = indexedKeys().filter(key =>
-    key.startsWith(LIST_PREFIX) || key.startsWith(DRAFT_PREFIX) || LEGACY_READING_PREFIXES.some(prefix => key.startsWith(prefix)))
+  if (!hasStorage()) return
+  const prefixes = [LAST_CHAT_STORAGE, LIST_PREFIX, NAME_PREFIX, DRAFT_PREFIX, ...LEGACY_READING_PREFIXES]
+  const doomed = ownedStorageKeys(localStorage, prefixes, indexedKeys())
   removeKeys(doomed)
 }
 
@@ -338,6 +366,8 @@ export function maintainPersistedCaches(): void {
   const doomed = indexedKeys().filter(key => {
     // Retired reading records are never read again — drop them outright.
     if (LEGACY_READING_PREFIXES.some(prefix => key.startsWith(prefix))) return true
+    if (key === LAST_CHAT_STORAGE) return !loadLastChat()
+    if (key.startsWith(NAME_PREFIX)) return loadWorkspaceName(key.slice(NAME_PREFIX.length)) === undefined
     if (key.startsWith(LIST_PREFIX)) {
       const entry = readJson<PersistedList>(readRaw(key))
       return entry === undefined || now - entry.savedAt > LIST_PERSIST_TTL_MS

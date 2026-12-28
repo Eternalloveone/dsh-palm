@@ -8,6 +8,7 @@
  *
  * @module dsh-palm/mobile/api/mobile-action-handlers
  */
+import { executeSlash, type CommandDeps } from '../../host/session-commands.ts'
 import type { ServerResponse } from 'node:http'
 import { writeJson } from '../../http.ts'
 import { PREVIEWS_MAX_SESSIONS } from '../../preview-cache.ts'
@@ -78,30 +79,14 @@ export interface CommandExecContext {
  */
 export async function mobileCommandExec(ctx: CommandExecContext): Promise<void> {
   const { res, parsed, rpcId } = ctx
-  const deps = ctx.deps as {
-    commands?: {
-      execute: (
-        agent: unknown,
-        line: string,
-        args: unknown[],
-        signal: AbortSignal,
-      ) => Promise<{ commandId: string; result: { kind: string; text?: string } }>
-    }
-    agents?: { get: (sessionId: string) => unknown }
-  }
   const body = parsed.payload as { sessionId?: unknown; line?: unknown } | undefined
   const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : undefined
   const line = typeof body?.line === 'string' ? body.line : undefined
   const abort = new AbortController()
   res.on('close', () => { if (!res.writableEnded) abort.abort() })
-  let execution: { commandId: string; result: { kind: string; text?: string } } | undefined
   try {
-    const agent = sessionId === undefined || deps.agents === undefined
-      ? undefined
-      : deps.agents.get(sessionId)
-    execution = agent === undefined || deps.commands === undefined || line === undefined
-      ? undefined
-      : await deps.commands.execute(agent, line, [], abort.signal)
+    const value = await executeSlash(ctx.deps as CommandDeps, sessionId, line, abort.signal)
+    writeJson(res, 200, { type: 'server-response', rpcId, result: { ok: true, value } })
   } catch (error) {
     // 设备中断或处理器崩溃：生命周期宿主侧已经记过账，手机只需要一个终态应答。
     // 宿主的错误信息属于内部细节，绝不回传给手机。
@@ -114,16 +99,5 @@ export async function mobileCommandExec(ctx: CommandExecContext): Promise<void> 
         error: { code: 'command-failed', message: '命令执行失败，请稍后重试' },
       },
     })
-    return
   }
-  writeJson(res, 200, {
-    type: 'server-response',
-    rpcId,
-    result: {
-      ok: true,
-      value: execution === undefined
-        ? { matched: false }
-        : { matched: true, kind: execution.result.kind, ...(execution.result.text !== undefined ? { text: execution.result.text } : {}) },
-    },
-  })
 }

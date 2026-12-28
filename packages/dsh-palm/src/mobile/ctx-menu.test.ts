@@ -1,8 +1,20 @@
 import { describe, expect, it } from 'vitest'
-import { CTX_MENU_GAP, CTX_MENU_MARGIN, placeCtxMenu } from './ctx-menu.ts'
+import { CTX_MENU_GAP, CTX_MENU_MARGIN, placeCtxMenu, placeMessageMenu } from './ctx-menu.ts'
 
 const viewport = { width: 390, height: 844 }
 const size = { width: 168, height: 240 }
+
+describe('placeMessageMenu', () => {
+  it('reserves space for the step header and nonempty commands', () => {
+    const anchor = { top: 570, bottom: 595, left: 24, right: 360 }
+    const row = { title: '执行', summary: '', state: '' }
+    const plain = placeMessageMenu({ text: 'ok', row }, anchor, viewport)
+    const command = placeMessageMenu({ text: 'ok', row: { ...row, command: 'echo ok' } }, anchor, viewport)
+    expect(plain.y).toBe(anchor.bottom + CTX_MENU_GAP)
+    expect(command.y).toBeLessThan(anchor.top)
+    expect(command.row?.command).toBe('echo ok')
+  })
+})
 
 describe('placeCtxMenu', () => {
   it('sits below the pressed row when the lower half has room', () => {

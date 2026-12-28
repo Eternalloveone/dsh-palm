@@ -1,7 +1,7 @@
 // @vitest-environment node
 /** Foreground-subagent flat list helpers: one-shot fetch, running count, sort. */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { countRunningSubagents, fetchSubagentsFlat, sortSubagentsRunningFirst, type SubagentFlatNode } from './subagent-tree.ts'
+import { countRunningSubagents, fetchSubagents, fetchSubagentsFlat, sortSubagentsRunningFirst, type SubagentFlatNode } from './subagent-tree.ts'
 
 vi.mock('../api.ts', () => ({
   subagentsList: vi.fn(),
@@ -19,6 +19,17 @@ const node = (id: string, activity: 'running' | 'inactive'): SubagentFlatNode =>
 beforeEach(() => { subagentsListMock.mockReset() })
 
 describe('fetchSubagentsFlat', () => {
+  it('区分无法取得的目录、损坏的子任务和确定的空目录', async () => {
+    for (const catalog of [{ parentAvailable: false, entries: [] }, null, {}, { entries: [null] },
+      { entries: [{ kind: 'child', id: 'partial' }] },
+      { entries: [{ kind: 'child', id: 'x', label: {}, activity: 'running' }] }]) {
+      subagentsListMock.mockResolvedValueOnce(catalog as never)
+      expect(await fetchSubagents('root')).toBeUndefined()
+    }
+    subagentsListMock.mockResolvedValueOnce({ parentAvailable: true, entries: [] })
+    expect(await fetchSubagents('root')).toEqual([])
+  })
+
   it('returns the direct children in one call and fills labels', async () => {
     subagentsListMock.mockResolvedValueOnce({
       entries: [child('s1', 'running', '整理记忆'), child('s2', 'inactive')],
@@ -26,8 +37,8 @@ describe('fetchSubagentsFlat', () => {
     })
     const nodes = await fetchSubagentsFlat('root')
     expect(nodes).toEqual([
-      { id: 's1', label: '整理记忆', activity: 'running' },
-      { id: 's2', label: 's2', activity: 'inactive' },
+      { id: 's1', child: { parentSessionId: 'root', mode: 'one-shot' }, label: '整理记忆', activity: 'running' },
+      { id: 's2', child: { parentSessionId: 'root', mode: 'one-shot' }, label: 's2', activity: 'inactive' },
     ])
     // One flat call — no recursive tree walk.
     expect(subagentsListMock).toHaveBeenCalledTimes(1)
@@ -38,7 +49,7 @@ describe('fetchSubagentsFlat', () => {
       entries: [{ kind: 'diagnostic', id: 'd1' as never, reason: 'corrupt' }, child('s1', 'inactive')],
       parentAvailable: true,
     })
-    expect(await fetchSubagentsFlat('root')).toEqual([{ id: 's1', label: 's1', activity: 'inactive' }])
+    expect(await fetchSubagentsFlat('root')).toEqual([{ id: 's1', child: { parentSessionId: 'root', mode: 'one-shot' }, label: 's1', activity: 'inactive' }])
   })
 
   it('returns an empty list on a failed read', async () => {

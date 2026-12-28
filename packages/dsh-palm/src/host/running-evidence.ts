@@ -103,11 +103,11 @@ const RUNNING_BASELINE_SCAN_LIMIT = 12
  * 这个能力在 `api.ts`（要拿全局账本路径与会话标题）。**直接 import 会成环**
  * （api → running-evidence → api），所以改成启动时注入：谁拥有账本谁注册。
  */
-let finishedRunNotifier: ((sessionId: string, finishedAt: number, status: 'done' | 'stopped' | 'error') => void) | undefined
+let finishedRunNotifier: ((sessionId: string, finishedAt: number, status: 'done' | 'stopped' | 'error', seq?: number) => void) | undefined
 
 /** 注册账本回调（api.ts 在模块初始化时调用一次）。 */
 export function setFinishedRunNotifier(
-  notify: (sessionId: string, finishedAt: number, status: 'done' | 'stopped' | 'error') => void,
+  notify: (sessionId: string, finishedAt: number, status: 'done' | 'stopped' | 'error', seq?: number) => void,
 ): void {
   finishedRunNotifier = notify
 }
@@ -342,7 +342,7 @@ export function noteRunningFrame(
     // 或者这条会话是在桌面端跑完的，就**永远不会进账本**（真机：明明刚跑完，运行中页的
     // 「刚结束」里没有它）。宿主在全局 mux 流里本来就看得到所有会话的边界帧，顺手记下来，
     // 账本才完整。
-    finishedRunNotifier?.(sessionId, time ?? Date.now(), 'done')
+    finishedRunNotifier?.(sessionId, time ?? Date.now(), 'done', seq)
   }
   turnBoundaryMirror.set(sessionId, {
     running,
@@ -442,10 +442,11 @@ export async function computeTurnState(
    * 已经读到的边界（例如 `readChatTailPage` 随页带回的那份）。
    * 传了就不再读日志：`mobile.sessionState` 因此从"同一请求读两遍尾页"变成一遍。
    */
-  precomputed?: Awaited<ReturnType<typeof readTurnBoundary>>,
+  precomputed?: Awaited<ReturnType<typeof readTurnBoundary>> | null,
 ): Promise<{ running: boolean; turnStartAt?: number; lastEventAt?: number; asOf: number; seq: number }> {
   // 日志是记录：它写下的边界谁也改不了；帧镜像只是"更快知道"，所以两者按 seq 比新。
-  const boundary = precomputed ?? await readTurnBoundary(sessionId)
+  // Null means a complete SDK cut had no boundary. Never mix it with a later disk read.
+  const boundary = precomputed === undefined ? await readTurnBoundary(sessionId) : precomputed ?? undefined
   const mirror = turnBoundaryMirror.get(sessionId)
   const asOf = Date.now()
   const boundarySeq = boundary?.seq ?? -1

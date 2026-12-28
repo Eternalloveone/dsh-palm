@@ -20,7 +20,7 @@
  *
  *   pnpm verify                       # full CI mirror
  *   pnpm verify --profile push        # what the pre-push hook runs
- *   pnpm verify --profile release     # ci + 场景压测（需要宿主在跑）
+ *   pnpm verify --profile release --strict   # 完整发布检查，任何必跑项缺失即失败
  *   pnpm verify --only hygiene,pack   # ad-hoc subset
  *   pnpm verify --skip coverage,audit
  *   pnpm verify --message "v1.3.3: release dsh-palm (...)"
@@ -64,20 +64,18 @@ const HYGIENE_EXCLUDES = [
 ]
 
 const PROFILES = {
-  ci: ['install', 'build', 'coverage', 'typecheck', 'budget', 'contract', 'audit', 'hygiene', 'adr', 'secrets', 'pack', 'commitlint'],
-  push: ['hygiene', 'adr', 'secrets', 'budget', 'contract', 'tests', 'commitlint'],
-  // 发版闸门：CI 那套 + 用户旅程级的场景压测。
-  // 场景需要一台**正在跑的宿主**（默认 127.0.0.1:3080）；宿主不在时这一步会
-  // 自己跳过并说明原因，不会把"没开宿主"误判成"代码坏了"。
+  ci: ['install', 'build', 'coverage', 'typecheck', 'budget', 'contract', 'fixtures', 'audit', 'hygiene', 'adr', 'secrets', 'pack', 'commitlint'],
+  push: ['hygiene', 'adr', 'secrets', 'budget', 'contract', 'fixtures', 'tests', 'commitlint'],
+  // 验收会新建并归档临时会话，请使用隔离宿主。--strict 下缺少必跑项则失败。
   release: [
-    'install', 'build', 'coverage', 'typecheck', 'budget', 'contract', 'audit', 'hygiene', 'adr', 'secrets', 'pack', 'commitlint',
-    // 真机相关（需要一台在跑的宿主 + PALM_PAIR；缺就 SKIP）
+    'install', 'build', 'coverage', 'typecheck', 'budget', 'contract', 'fixtures', 'audit', 'hygiene', 'adr', 'secrets', 'pack', 'commitlint',
+    'browser',
     'render', 'stress', 'acceptance',
     // 性能预算与视觉回归（前者管"顺不顺"，后者管"看着对不对"）
     'perf', 'visual',
     // 2026-12-15 退役：model / scenarios / manual 是按 11-08 前「首页 + 会话列表 + 运行中」
     // 旧五屏架构写的用户旅程场景。旧入口已删，实测 22 条判据红、首页/列表量到 0 行，
-    // 不再作为发布门禁；真机验收以 tools/mobile-verify（67 条）为准。
+    // 其余验收用 tools/mobile-verify，另按设备 SOP 做实体手机验证。
   ],
 }
 
@@ -92,11 +90,15 @@ const STEPS = {
   },
   coverage: {
     title: 'coverage gate (CI thresholds)',
-    run: () => run('pnpm vitest run --coverage', packageDir, { cleanEnv: true }),
+    run: () => run('pnpm vitest run --coverage' + workerFlag(), packageDir, { cleanEnv: true }),
   },
   tests: {
     title: 'tests',
-    run: () => run('pnpm test', packageDir, { cleanEnv: true }),
+    run: () => run('pnpm test' + workerFlag(), packageDir, { cleanEnv: true }),
+  },
+  browser: {
+    title: 'production PWA (HTTP, SSE, offline, pairing)',
+    run: () => run('pnpm vitest run --maxWorkers=1 tests/mobile-browser.spec.ts', packageDir, { browser: true }),
   },
   typecheck: {
     title: 'typecheck',
@@ -115,10 +117,15 @@ const STEPS = {
     title: 'render contracts (static)',
     run: () => run('node tools/render-contract/check.mjs', rootDir),
   },
+  fixtures: {
+    title: 'canary, pairing and replay checks',
+    run: () => run('node --test tools/dsh-canary/fixtures.test.mjs tools/dsh-canary/rpc.test.mjs tools/mobile-perf/replay.test.mjs tools/mobile-render-audit/session-sample.test.mjs', rootDir, { cleanEnv: true }),
+  },
   audit: {
     title: 'audit (production deps)',
     run: () => run('pnpm audit --prod', rootDir),
-  },  hygiene: {
+  },
+  hygiene: {
     title: 'repo hygiene scan',
     run: hygieneScan,
   },
@@ -157,14 +164,10 @@ const STEPS = {
     title: 'mobile scenarios (user journeys)',
     run: () => {
       const base = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
-      if (!hostIsUp(base)) {
-        process.stdout.write(`[verify] 宿主 ${base} 没在跑，场景压测跳过（发版前请先开宿主）\n`)
-        return true
-      }
       const env = process.env.PALM_SESSION === undefined || process.env.PALM_SESSION === ''
         ? { ...process.env, PALM_SESSION: pickAnySession(base) }
         : process.env
-      return run('node tools/mobile-scenarios/run.mjs', rootDir, { env })
+      return run('node tools/mobile-scenarios/run.mjs', rootDir, { env, paired: true })
     },
   },
   model: {
@@ -194,14 +197,7 @@ const STEPS = {
      * 依赖在跑的宿主；不在就跳过。
      */
     title: 'mobile scenarios (manual · dedicated session)',
-    run: () => {
-      const base = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
-      if (!hostIsUp(base)) {
-        process.stdout.write(`[verify] 宿主 ${base} 没在跑，手工场景跳过\n`)
-        return true
-      }
-      return run('node tools/mobile-scenarios/run.mjs --manual --create-test-session', rootDir)
-    },
+    run: () => run('node tools/mobile-scenarios/run.mjs --manual --create-test-session', rootDir, { paired: true }),
   },
   render: {
     /**
@@ -209,14 +205,7 @@ const STEPS = {
      * 首帧完整率、行数回退、重复 key、离底。
      */
     title: 'mobile render audit (4 screens)',
-    run: () => {
-      const base = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
-      if (!hostIsUp(base)) {
-        process.stdout.write(`[verify] 宿主 ${base} 没在跑，渲染审计跳过\n`)
-        return true
-      }
-      return run('node tools/mobile-render-audit/run.mjs', rootDir)
-    },
+    run: () => run('node tools/mobile-render-audit/run.mjs', rootDir, { paired: true }),
   },
   perf: {
     /**
@@ -226,84 +215,53 @@ const STEPS = {
      * tools/mobile-perf/budget.json；超了就红（实测值 1601ms / 59fps / 13ms）。
      */
     title: 'mobile perf baseline (first paint / fps / input)',
-    run: () => {
-      const base = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
-      if (!hostIsUp(base)) {
-        process.stdout.write(`[verify] 宿主 ${base} 没在跑，性能基线跳过\n`)
-        return true
-      }
-      return run('node tools/mobile-perf/run.mjs', rootDir)
-    },
+    run: () => run('node tools/mobile-perf/run.mjs', rootDir, { paired: true }),
   },
   visual: {
     /**
-     * 视觉回归：四个界面截图与基线逐像素比（阈值 1.5%，设置页 4%）。
-     *
-     * 基线在 tools/mobile-visual/baseline/。确认是**预期改动**才 `--update` 重建基线，
-     * 没基线就跳过（不制造假红）。
+     * 五个界面与已提交的基线逐像素比较。确认视觉改动符合预期后才运行 --update。
      */
     title: 'mobile visual regression (5 surfaces)',
-    run: () => {
-      const base = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
-      if (!hostIsUp(base)) {
-        process.stdout.write(`[verify] 宿主 ${base} 没在跑，视觉回归跳过\n`)
-        return true
-      }
-      return run('node tools/mobile-visual/run.mjs', rootDir)
-    },
+    run: () => run('node tools/mobile-visual/run.mjs', rootDir, { paired: true }),
   },
   stress: {
-    /**
-     * 两套压测：
-     *   · 入场高压（stress-entry，600 帧）：同轮多卡、重复 key；
-     *   · 过程条高压（stress-proc，只跑只读段）：过程条消失、误报已完成、历史回退。
-     * stress-proc 的"在跑会话"段需要 PALM_TEST_SESSION；没给就自动跳过那一段，
-     * **不会新建任何会话**。
-     */
-    title: 'render stress (entry + process card)',
-    run: () => {
-      const base = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
-      if (!hostIsUp(base)) {
-        process.stdout.write(`[verify] 宿主 ${base} 没在跑，压测跳过\n`)
-        return true
-      }
-      if (run('node tools/mobile-render-audit/stress-entry.mjs', rootDir) === false) return false
-      return run('node tools/mobile-render-audit/stress-proc.mjs', rootDir)
-    },
+    title: 'read-only stress (entry, process cards, switching)',
+    run: () => run('node tools/mobile-render-audit/stress-entry.mjs --idle', rootDir, { paired: true })
+      && run('node tools/mobile-render-audit/stress-proc.mjs --idle', rootDir, { paired: true }),
   },
   acceptance: {
-    /**
-     * 验收 SOP（mobile-verify，67 条）：只读交互断言，不发送任何消息。
-     *
-     * fixture 会自动挑一条**具备所需内容形态**的会话（带交付卡、有更早分页、
-     * 正文含「编译」），所以不再需要人工准备。实测 40 通过 / 1 跳过 / 0 失败。
-     * 需要宿主；没开就跳过。
-     */
-    title: 'mobile acceptance sop (67 cases)',
-    run: () => {
-      const base = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
-      if (!hostIsUp(base)) {
-        process.stdout.write(`[verify] 宿主 ${base} 没在跑，验收 SOP 跳过\n`)
-        return true
-      }
-      // **不要**替它指定 PALM_SESSION：验收 SOP 自己会挑一条"有交付卡 + 有更早分页
-      // + 正文含编译"的会话；外部硬塞一条会覆盖掉这个能力匹配（实测因此红 2 条）。
-      return run('node tools/mobile-verify/run.mjs', rootDir)
-    },
+    title: 'mobile acceptance SOP',
+    run: () => run('node tools/mobile-verify/run.mjs', rootDir, { paired: true }),
   },
 }
 
-/**
- * 宿主在不在？只探一次 /m/ 的 HTTP 状态，超时 2 秒。
- * 这是同步脚本（verify 全流程同步），所以用 node 的 execFileSync 同步 curl。
- */
-function hostIsUp(base) {
+/** 检查配对后的只读 RPC，不能只看端口或首页。凭据不出现在命令行或报告。 */
+function blockedReason(id) {
+  if (id === 'browser' && !process.env.PALM_PLAYWRIGHT?.trim()) return '需要 PALM_PLAYWRIGHT'
+  if (!PAIRED.has(id)) return ''
+  if (!process.env.PALM_PAIR?.trim()) return '需要 PALM_PAIR'
   const probe = spawnSync(process.execPath, ['-e', `
-    fetch(${JSON.stringify(base)} + '/m/', { method: 'GET' })
-      .then(res => { process.stdout.write(String(res.status)); process.exit(0) })
-      .catch(() => process.exit(1))
-  `], { encoding: 'utf8', timeout: 5000 })
-  return probe.status === 0
+    const base = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
+    fetch(base + '/m/', { redirect: 'error' }).then(async home => {
+      if (!home.ok) process.exit(2)
+      const res = await fetch(base + '/m/api/session.list', {
+        method: 'POST', redirect: 'error',
+        headers: { 'content-type': 'application/json', cookie: 'dsh_pair=' + process.env.PALM_PAIR },
+        body: JSON.stringify({ type: 'client-request', rpcId: 'probe', method: 'session.list', payload: {} }),
+      })
+      if (!res.ok) process.exit(3)
+      const body = await res.json()
+      process.exit(body?.result?.ok === true && Array.isArray(body.result.value?.items) ? 0 : 3)
+    }).catch(() => process.exit(2))
+  `], { encoding: 'utf8', timeout: 12_000 })
+  return probe.status === 0 ? '' : probe.status === 3 ? '配对或会话列表不可用' : '宿主不可达'
+}
+
+function workerFlag() {
+  const workers = process.env.PALM_TEST_WORKERS
+  if (!workers) return ''
+  if (!/^[1-9][0-9]?$/.test(workers)) throw new Error('PALM_TEST_WORKERS must be 1..99')
+  return ' --maxWorkers=' + workers
 }
 
 /** 挑一条"内容最多"的会话给场景用；挑不到就空着（场景自己会跳过）。 */
@@ -340,8 +298,11 @@ if (options.list) {
   process.exit(0)
 }
 
-// release profile 里需要一台配过对的手机的那几层（顺序与 PROFILES.release 一致）。
-const REAL_DEVICE_LAYERS = new Set(['render', 'stress', 'acceptance', 'perf', 'visual'])
+const PAIRED = new Set(['render', 'stress', 'acceptance', 'perf', 'visual', 'scenarios', 'manual'])
+if (options.strict && (options.allowMissingRegex || (options.profile === 'release' && (options.only || options.skip.length)))) {
+  process.stderr.write('[verify] strict release requires all steps and repository checks\n')
+  process.exit(2)
+}
 
 const selected = selectSteps(options)
 const started = Date.now()
@@ -352,11 +313,11 @@ process.stdout.write(`[verify] ${selected.length} steps in ${rootDir}\n`)
 for (const id of selected) {
   const step = STEPS[id]
   const stepStarted = Date.now()
-  // 真机层的前提是"一台配过对的手机"。设备表为空时它们各自抛一段 module 加载栈，
-  // 看起来像门禁坏了，其实是"没设备可测"。统一标 SKIP：不算通过，也不算红。
-  if (REAL_DEVICE_LAYERS.has(id) && !process.env.PALM_PAIR) {
-    process.stdout.write(`\n[verify] ${step.title}\n[verify] SKIP：需要 PALM_PAIR（设备表为空，先在桌面端点「手机」配对一次）\n`)
-    results.push({ id, title: step.title, ok: true, skipped: true, ms: 0 })
+  const reason = blockedReason(id)
+  if (reason) {
+    process.stdout.write(`\n[verify] ${step.title}\n[verify] SKIP ${reason}\n`)
+    results.push({ id, title: step.title, ok: !options.strict, skipped: true, detail: reason, ms: Date.now() - stepStarted })
+    if (options.strict && options.failFast) break
     continue
   }
   process.stdout.write(`\n[verify] ${step.title}\n`)
@@ -372,21 +333,23 @@ for (const id of selected) {
 }
 
 const failed = results.filter((r) => !r.ok)
+const skipped = results.filter(r => r.skipped).length
+const passed = results.filter(r => r.ok && !r.skipped).length
 const total = ((Date.now() - started) / 1000).toFixed(1)
 
 // Strictly additive: without --report nothing below runs, and a report write
 // failure is a warning only — it must never change the gate's verdict.
-if (options.report) writeReport(options.report)
+if (options.report && !writeReport(options.report) && options.strict) process.exit(1)
 
 process.stdout.write('\n[verify] summary\n')
 for (const r of results) {
   process.stdout.write(`  ${r.skipped ? 'SKIP' : r.ok ? 'PASS' : 'FAIL'}  ${r.title.padEnd(32)} ${(r.ms / 1000).toFixed(1)}s\n`)
 }
 if (failed.length > 0) {
-  process.stderr.write(`[verify] FAIL - ${results.length - failed.length}/${results.length} steps in ${total}s; failed: ${failed.map((f) => f.title).join(', ')}\n`)
+  process.stderr.write(`[verify] FAIL - ${passed}/${selected.length} steps passed in ${total}s; failed: ${failed.map((f) => f.title).join(', ')}\n`)
   process.exit(1)
 }
-process.stdout.write(`[verify] PASS - ${results.length}/${results.length} steps in ${total}s\n`)
+process.stdout.write(`[verify] ${skipped ? 'INCOMPLETE' : 'PASS'} - ${passed}/${selected.length} steps in ${total}s, skipped ${skipped}\n`)
 
 /**
  * Write the lifecycle report consumed by the user-level `palm` orchestrator
@@ -394,10 +357,10 @@ process.stdout.write(`[verify] PASS - ${results.length}/${results.length} steps 
  * self-describing (`context.known` / `context.selected`) so the consumer can
  * detect gate drift instead of silently trusting an outdated mapping.
  *
- * Fail-soft by contract: any error here is a warning, never a verdict change.
+ * In strict mode a requested report is part of verification.
  */
 function writeReport(path) {
-  const checks = results.map((r) => ({ id: r.id, status: r.ok ? 'pass' : 'fail', ms: r.ms, detail: '' }))
+  const checks = results.map(r => ({ id: r.id, status: r.skipped ? 'skip' : r.ok ? 'pass' : 'fail', ms: r.ms, detail: r.detail ?? '' }))
   for (const id of selected) {
     if (!results.some((r) => r.id === id)) {
       checks.push({ id, status: 'skip', ms: 0, detail: 'not run (fail-fast)' })
@@ -418,6 +381,8 @@ function writeReport(path) {
       commit: git(['rev-parse', '--short', 'HEAD']).stdout || null,
       bundleHash: hashFile(join(packageDir, 'lib', 'mobile.js')),
       profile: options.profile,
+      strict: options.strict,
+      complete: !skipped && results.length === selected.length,
       selected,
       known: Object.keys(STEPS),
     },
@@ -429,8 +394,10 @@ function writeReport(path) {
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
     process.stdout.write(`[verify] report: ${path}\n`)
+    return true
   } catch (error) {
     process.stderr.write(`[verify] could not write --report to ${path}: ${error?.message ?? error}\n`)
+    return false
   }
 }
 
@@ -451,7 +418,7 @@ function hashFile(path) {
 }
 
 function parseArgs(argv) {
-  const parsed = { profile: 'ci', only: null, skip: [], message: null, hygieneRev: null, allowMissingRegex: false, failFast: true, help: false, list: false, report: null }
+  const parsed = { strict: false, profile: 'ci', only: null, skip: [], message: null, hygieneRev: null, allowMissingRegex: false, failFast: true, help: false, list: false, report: null }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     const [flag, inline] = arg.startsWith('--') && arg.includes('=') ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)] : [arg, null]
@@ -478,11 +445,14 @@ function parseArgs(argv) {
       case '--message': parsed.message = value; if (inline === null) i += 1; break
       case '--hygiene-rev': parsed.hygieneRev = value; if (inline === null) i += 1; break
       case '--report': parsed.report = value; if (inline === null) i += 1; break
+      case '--strict': parsed.strict = true; break
       case '--allow-missing-regex': parsed.allowMissingRegex = true; break
       case '--no-fail-fast': parsed.failFast = false; break
       case '--list': parsed.list = true; break
       case '--help': case '-h': parsed.help = true; break
-      default: break
+      default:
+        process.stderr.write(`[verify] unknown option: ${arg}\n`)
+        process.exit(2)
     }
   }
   return parsed
@@ -511,9 +481,16 @@ function selectSteps({ profile, only, skip }) {
   return ids
 }
 
-function run(command, cwd, { cleanEnv = false } = {}) {
-  const env = { ...process.env }
-  if (cleanEnv) for (const name of PROXY_VARS) delete env[name]
+function run(command, cwd, { cleanEnv = false, browser = false, paired = false, env: inherited = process.env } = {}) {
+  const env = { ...inherited }
+  if (cleanEnv) {
+    for (const name of PROXY_VARS) delete env[name]
+    // 浏览器单独验收，避免覆盖率采集与布局计时互相影响。
+    if (selected.includes('browser')) delete env.PALM_PLAYWRIGHT
+  }
+  if (!paired) delete env.PALM_PAIR
+  if (browser && env.PALM_PLAYWRIGHT?.startsWith('file:')) env.PALM_PLAYWRIGHT = fileURLToPath(env.PALM_PLAYWRIGHT)
+  if (options.strict) env.PALM_VERIFY_STRICT = '1'
   const result = spawnSync(command, { cwd, shell: true, stdio: 'inherit', env })
   if (result.error) {
     process.stderr.write(`[verify] could not run "${command}": ${result.error.message}\n`)
@@ -682,7 +659,7 @@ function commitlint() {
       const head = git(['log', '-1', '--format=%B', 'HEAD'])
       if (head.status !== 0) {
         process.stdout.write('[verify] no origin/main or parent commit - skipping commitlint\n')
-        return true
+        return !options.strict
       }
       const file = join(dir, 'message.txt')
       writeFileSync(file, `${head.stdout}\n`)
@@ -692,6 +669,13 @@ function commitlint() {
     const base = hasOriginMain ? 'origin/main' : 'HEAD~1'
     const range = git(['rev-list', '--count', `${base}..HEAD`])
     if (range.status === 0 && range.stdout === '0') {
+      if (options.strict) {
+        const head = git(['log', '-1', '--format=%B', 'HEAD'])
+        if (head.status !== 0) return false
+        const file = join(dir, 'message.txt')
+        writeFileSync(file, head.stdout)
+        return run(`npx --prefix "${rootDir}" commitlint --edit "${file}"`, rootDir)
+      }
       process.stdout.write(`[verify] no commits in ${base}..HEAD - nothing to lint\n`)
       return true
     }

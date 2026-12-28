@@ -7,7 +7,8 @@
  *
  * 日志本体是「裸拼接的 zstd 帧序列」（每 append 一行就写一整帧），所以夹具也按帧写。
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as tailSource from './session-log-tail.ts'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -40,9 +41,86 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
   delete process.env.DSH_HOME
   rmSync(root, { recursive: true, force: true })
   resetLogPathCache()
+})
+
+describe('log format, stable cuts and pagination', () => {
+  const line = (seq: number) => JSON.stringify({
+    type: 'user/message', seq, time: seq * 1000, data: { role: 'user', content: [{ type: 'text', text: '消息 🌴 ' + seq }] },
+  })
+
+  it('does not silently treat a newer unknown log format as v4 or fall back to its old sibling', async () => {
+    writeGeneration('session.v4.jsonl.zstd', 2, 60)
+    writeGeneration('session.v55.jsonl.zstd', 3, 0)
+    expect(await readChatTailPage('s-1')).toBeUndefined()
+  })
+
+  it('uses the contiguous suffix only and marks a broken log as stale', async () => {
+    writeFileSync(join(sessionDir, 'session.v4.jsonl'), [line(1), '{', line(3), line(4)].join('\n'))
+    const page = await readChatTailPage('s-1')
+    expect(page?.rows.map(row => row.seq)).toEqual([3, 4])
+    expect(page).toMatchObject({ source: 'log', throughSeq: 4, stale: true, hasMore: true })
+  })
+
+  it('reads plain UTF-8 JSONL, cuts only at line boundaries and drops a torn last write', async () => {
+    const path = join(sessionDir, 'session.jsonl')
+    const prefix = [line(1), line(2), ''].join('\r\n')
+    const last = line(3) + '\r\n'
+    const torn = '{"type":"user/message","seq":4'
+    writeFileSync(path, prefix + last + torn)
+    for (const overlap of [0, 3, 10]) {
+      const tail = await tailSource.readSessionLogTail(path, { windowBytes: Buffer.byteLength(last + torn) + overlap })
+      expect(tail).toMatchObject({ frames: 1, tornTail: true, from: Buffer.byteLength(prefix), to: Buffer.byteLength(prefix + last), text: last })
+    }
+    const page = await readSessionLogTailPage('s-1', { maxFrames: 2 })
+    expect(page?.lines.map(row => row.event.seq)).toEqual([2, 3])
+    expect(page?.maxSeq).toBe(3)
+  })
+
+  it('allows an intact last line without newline, including a one-line log', async () => {
+    const path = join(sessionDir, 'session.v2.jsonl')
+    writeFileSync(path, line(1))
+    const page = await readChatTailPage('s-1', 3, 4)
+    expect(page).toMatchObject({ hasMore: false, maxSeq: 1, rows: [{ text: '消息 🌴 1' }] })
+    writeFileSync(path, [1, 2, 3].map(line).join('\n'))
+    expect(await readChatTailPage('s-1', 2)).toMatchObject({ hasMore: true, maxSeq: 3, rows: [{ seq: 2 }, { seq: 3 }] })
+  })
+
+  it('does not request earlier pages or decompress the entire file twice if already at the start', async () => {
+    writeGeneration('session.v1.jsonl.zstd', 1, 0)
+    const read = vi.spyOn(tailSource, 'readSessionLogTail')
+    const page = await readChatTailPage('s-1')
+    expect(page).toMatchObject({ hasMore: false, maxSeq: 1 })
+    expect(read).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a valid tail when optional widening fails, but surfaces failure of the initial read', async () => {
+    writeGeneration('session.v1.jsonl.zstd', 1, 0)
+    const original = tailSource.readSessionLogTail
+    const read = vi.spyOn(tailSource, 'readSessionLogTail').mockImplementationOnce(async (path, options) =>
+      ({ ...await original(path, options), from: 17 })).mockRejectedValue(new Error('widen failed'))
+    expect(await readChatTailPage('s-1', 1, 1024)).toMatchObject({ hasMore: true, maxSeq: 1, rows: [{ seq: 1 }] })
+    expect(read).toHaveBeenCalledTimes(2)
+    await expect(readChatTailPage('s-1')).rejects.toThrow('widen failed')
+  })
+
+  it('does not attach a later turn or rows above the watermark when the file grows during widening', async () => {
+    writeGeneration('session.v1.jsonl.zstd', 1, 0)
+    const original = tailSource.readSessionLogTail
+    vi.spyOn(tailSource, 'readSessionLogTail').mockImplementationOnce(async (path, options) => {
+      const tail = await original(path, options)
+      writeFileSync(path, Buffer.concat([line(1), line(2), JSON.stringify({ type: 'turn/start', seq: 3, time: 3000, data: { turn: 1 } })]
+        .map(item => zstdCompressSync(Buffer.from(item + '\n')))))
+      return { ...tail, from: 17 }
+    })
+    const first = await readChatTailPage('s-1', 25, 1024)
+    expect(first).toMatchObject({ maxSeq: 1, rows: [{ seq: 1 }] })
+    expect(first?.turnStartAt).toBeUndefined()
+    expect(await readChatTailPage('s-1')).toMatchObject({ maxSeq: 3, turnStartAt: 3000 })
+  })
 })
 
 describe('log path cache', () => {
@@ -102,6 +180,37 @@ describe('尾页折叠：turn/start 被挤出窗口时，收工用时按日志�
     events.push({ type: 'turn/end', seq: seq++, time: T0 + 300_000, data: { turn: 2, reason: { kind: 'completed' } } })
     return events
   }
+
+  it('reads just one tail when the complete recent turns contain no plan or report', async () => {
+    const events: Array<Record<string, unknown>> = Array.from({ length: 70 }, (_, i) => ({
+      type: 'job/registered', time: T0 + i, data: {},
+    }))
+    for (const turn of [21, 22]) {
+      events.push(
+        { type: 'turn/start', time: T0 + turn * 10, data: { turn } },
+        { type: 'user/message', time: T0 + turn * 10 + 1, data: { turn, text: '问题' } },
+        { type: 'assistant/chunk', time: T0 + turn * 10 + 2, data: { turn, step: 0, chunk: { type: 'text-delta', index: 0, text: '答复' } } },
+        { type: 'turn/end', time: T0 + turn * 10 + 3, data: { turn, reason: { kind: 'completed' } } },
+      )
+    }
+    writeEvents(events.map((event, i) => ({ ...event, seq: i + 1 })))
+    const read = vi.spyOn(tailSource, 'readSessionLogTail')
+    const page = await readChatTailPage('s-1', 2, 524288)
+    expect(page).toMatchObject({ hasMore: true, turnOpen: false, throughSeq: events.length })
+    expect(page?.rows).toHaveLength(2)
+    expect(read).toHaveBeenCalledTimes(1)
+  })
+
+  it('recovers a truncated plan on every read of the same turn', async () => {
+    const events = longTurnEvents({ keepStart: true })
+    events.splice(1, 0, { type: 'todo/write', time: T0 + 1, data: { todos: [{ status: 'in_progress', content: '测试计划' }] } })
+    writeEvents(events.map((event, i) => ({ ...event, seq: i + 1 })))
+    for (let i = 0; i < 2; i++) {
+      const page = await readChatTailPage('s-1', 2, 1048576)
+      expect(page?.todo).toEqual({ seq: 2, items: [{ status: 'completed', content: '测试计划' }] })
+      expect(page?.rows.find(row => row.kind === 'assistant')?.turnStartAt).toBe(T0)
+    }
+  })
 
   it('真起点在日志里：用时等于 turn/end 减 turn/start，不是减窗口最早一行', async () => {
     writeEvents(longTurnEvents({ keepStart: true }))

@@ -1,19 +1,7 @@
-/**
- * 「任务」页（2026-11-11 落地）：把「进行中」和「刚完成」的会话收进一屏。
- *
- * 用户的抱怨是：以前能在一个界面看全哪些在跑、哪些刚跑完，现在只能靠抽屉里那行小状态条
- * 一个个翻 —— 而且「刚完成」十分钟后就混进普通会话，看不出哪些是刚才跑完的。
- *
- * 数据全是现成的，这个页面不改宿主：
- * - `mobile.runningSessions` → 在跑的会话 id（没有开始时间，所以只写「运行中」，不编秒数）；
- * - `mobile.finishedRuns({op:'read'})` → 标题 / 结束时间 / 结果 / 耗时；
- * - `session.list` → 把 id 换成会话标题与工作区。
- *
- * @module dsh-palm/mobile/views/TasksView
- */
+/** 按会话合并待处理、进行中和刚完成，保留工作区以便准确跳转。 */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { HostFinishedRun } from '../mobile-types.ts'
-import { cwdTail, toSessionView, type SessionView } from '../shared/session-view.ts'
+import { displaySessionTitle, cwdTail, toSessionView, type SessionView } from '../shared/session-view.ts'
 import { loadSessionMetaFromLog, loadSessionMetaIndex, loadTaskFeed, type SessionMeta } from '../session/task-feed.ts'
 import { clearHostFinishedRuns, fetchFinishedRuns } from '../data/usage.ts'
 import { finishedRuns } from '../session/recent-finished.ts'
@@ -40,6 +28,7 @@ function shortId(sessionId: string): string {
 }
 
 export interface TasksViewProps {
+  attention?: ReadonlyMap<string, string>
   /** 返回上一页。 */
   onBack(): void
   /** 点某一行：回到那个会话。 */
@@ -96,8 +85,15 @@ function statusWord(status: HostFinishedRun['status']): string {
  * @returns 页面
  */
 export function TasksView(props: TasksViewProps) {
+  const [filter, setFilter] = useState<'全部' | '待处理' | '进行中' | '刚完成'>('全部')
   const [running, setRunning] = useState<SessionView[]>([])
-  const [done, setDone] = useState<HostFinishedRun[]>([])
+  const [completed, setDone] = useState<HostFinishedRun[]>([])
+  const { attention } = props
+  const inProgress = new Set([...running.map(row => row.sessionId), ...attention?.keys() ?? []])
+  const listed = useRef(new Map<string, SessionView>())
+  const done = completed.filter(row => !inProgress.has(row.sessionId))
+  const revision = useRef(0)
+  const clearing = useRef(false)
   const [loaded, setLoaded] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | undefined>(undefined)
@@ -115,25 +111,21 @@ export function TasksView(props: TasksViewProps) {
 
   /** 拉一次：在跑的 id + 刚完成的记录 + 会话标题。 */
   const load = useCallback(async (): Promise<void> => {
+    if (clearing.current) return
+    const current = ++revision.current
     try {
-      // 三个请求**并行**发：串行要等最慢那个的两倍时间，真机上就是一直停在「正在读任务…」。
-      const [feed, finished] = await Promise.all([
-        loadTaskFeed(),
-        fetchFinishedRuns().catch(() => [] as HostFinishedRun[]),
-      ])
-      const page = feed.sessions
-      const runningIds = feed.running
+      const [feed, ledger] = await Promise.all([loadTaskFeed(), fetchFinishedRuns().catch(() => undefined)])
+      if (revision.current !== current) return
+      const page = feed.sessions ?? { items: [] }
+      const finished = ledger ?? []
       // 宿主的 `session.list` 回分页对象（items 是 SessionSummary），标题藏在 projections 里：
       // 用 toSessionView 统一转成前端那套（标题优先 projections.title，没有就「新会话」）。
       const sessionRows: SessionView[] = Array.isArray(page)
         ? page
         : (page.items ?? []).map(item => toSessionView(item as Parameters<typeof toSessionView>[0]))
       const byId = new Map(sessionRows.map(session => [session.sessionId, session]))
-      const ids = new Set(runningIds.sessionIds)
-      // 还没进 session.list（刚新建 / 不在这一页）就拿不到标题：写「新会话」，不拿会话 id 顶。
-      const live = runningIds.sessionIds.map(id => byId.get(id) ?? {
-        sessionId: id, title: '新会话', updatedAt: 0, running: true, blank: false,
-      })
+      if (feed.sessions) listed.current = byId
+      const liveIds = feed.running?.sessionIds
       // 首页带 cwd / 标题的行直接进缓存；账本里那些不在首页的 id 补一次翻页索引（只补缺的）。
       for (const session of sessionRows) {
         if (session.cwd !== undefined && session.cwd !== '') cwdCache.current.set(session.sessionId, session.cwd)
@@ -148,6 +140,7 @@ export function TasksView(props: TasksViewProps) {
         .filter(id => !cwdCache.current.has(id) || !titleCache.current.has(id))
       if (missing.length > 0) {
         const extra = await loadSessionMetaIndex(missing).catch(() => new Map<string, SessionMeta>())
+        if (revision.current !== current) return
         for (const [id, meta] of extra) {
           if (meta.cwd !== undefined) cwdCache.current.set(id, meta.cwd)
           if (meta.title !== undefined) titleCache.current.set(id, meta.title)
@@ -160,41 +153,53 @@ export function TasksView(props: TasksViewProps) {
         .filter(id => !titleCache.current.has(id) || !cwdCache.current.has(id))
         .filter(id => !logMetaTried.current.has(id))
       if (stillMissing.length > 0) {
-        for (const id of stillMissing) logMetaTried.current.add(id)
         const fromLog = await loadSessionMetaFromLog(stillMissing).catch(() => new Map<string, SessionMeta>())
+        if (revision.current !== current) return
+        for (const id of stillMissing) logMetaTried.current.add(id)
         for (const [id, meta] of fromLog) {
           if (meta.cwd !== undefined) cwdCache.current.set(id, meta.cwd)
           if (meta.title !== undefined) titleCache.current.set(id, meta.title)
         }
       }
-      setRunning(live)
-      // 已经结束的不再算「进行中」（宿主两边都记着的时候以 running 为准）。
-      // 只留最近一天、按结束时间倒序：宿主的 finishedRuns 是累积文件，不筛会把半年前的也铺出来。
-      setDone(finished
-        .filter(run => !ids.has(run.sessionId))
+      if (liveIds) setRunning(previous => {
+        const known = new Map(previous.map(session => [session.sessionId, session]))
+        return liveIds.map(id => byId.get(id) ?? known.get(id) ?? {
+          sessionId: id, title: '新会话', updatedAt: 0, running: true, blank: false,
+        })
+      })
+      if (ledger) setDone(ledger
         .filter(run => Number.isFinite(run.finishedAt) && Date.now() - run.finishedAt < FRESH_MS)
         .sort((a, b) => b.finishedAt - a.finishedAt))
-      setError(undefined)
+      const missingParts = [!liveIds && '进行中', !ledger && '刚完成', !feed.sessions && '会话标题'].filter(Boolean)
+      setError(missingParts.length ? missingParts.join('、') + '暂不可用，稍后自动重试' : undefined)
     } catch (reason) {
-      setError(errorText(reason))
+      if (revision.current === current) setError(errorText(reason))
     } finally {
-      setLoaded(true)
+      if (revision.current === current) setLoaded(true)
     }
   }, [])
 
   useEffect(() => {
-    void load()
-    const timer = window.setInterval(() => { void load() }, POLL_MS)
-    return () => { window.clearInterval(timer) }
+    let polling = false
+    const poll = async () => {
+      if (polling) return
+      polling = true
+      try { await load() } finally { polling = false }
+    }
+    void poll()
+    const timer = window.setInterval(() => { void poll() }, POLL_MS)
+    return () => { ++revision.current; window.clearInterval(timer) }
   }, [load])
 
   /** 清空「刚完成」的记录（只清这张表，不动会话）。 */
   const clearDone = (): void => {
-    if (busy) return
+    if (clearing.current) return
+    clearing.current = true
+    ++revision.current
     setBusy(true)
     void clearHostFinishedRuns().then(
-      () => { setDone([]); setBusy(false) },
-      (reason: unknown) => { setBusy(false); setError(errorText(reason)) },
+      () => { clearing.current = false; setDone([]); setBusy(false) },
+      (reason: unknown) => { clearing.current = false; setBusy(false); setError(errorText(reason)) },
     )
   }
 
@@ -212,7 +217,7 @@ export function TasksView(props: TasksViewProps) {
   }
   /** 进行中在前、刚完成按结束时间倒序。 */
   const rows: TaskRow[] = [
-    ...running.map(session => ({ sessionId: session.sessionId, title: session.title, status: '运行中', where: cwdTail(session.cwd), running: true })),
+    ...running.map(session => ({ sessionId: session.sessionId, title: displaySessionTitle(session), status: '运行中', where: cwdTail(session.cwd), running: true })),
     ...done.map(run => ({
       sessionId: run.sessionId,
       title: doneTitle(run),
@@ -221,14 +226,6 @@ export function TasksView(props: TasksViewProps) {
       running: false,
     })),
   ]
-  /**
-   * 点某一行时要交给 App 的会话快照。
-   *
-   * **必须带 `cwd`**（2026-11-16）：任务页把所有工作区聚合在一屏，App 靠 `cwd` 把会话
-   * 认回它真正所属的工作区。以前这里只给 id + 标题，于是从「任务」点开别的工作区的会话，
-   * 路由沿用了当前工作区，侧边栏就把那条会话排进了当前工作区的第一行。
-   * 「刚完成」的行来自宿主收工账本（没有 cwd），用上面那份索引补。
-   */
   const openable = new Map<string, SessionView>()
   for (const session of running) openable.set(session.sessionId, session)
   for (const run of done) {
@@ -242,7 +239,21 @@ export function TasksView(props: TasksViewProps) {
       blank: false,
     })
   }
-  /** 点一行：拿不到会话快照就当没点（不该发生，但别让一次脏数据炸掉整页）。 */
+  const waiting: TaskRow[] = []
+  for (const [sessionId, status] of attention ?? []) {
+    const session = openable.get(sessionId) ?? listed.current.get(sessionId) ?? {
+      sessionId, title: titleCache.current.get(sessionId) ?? '', updatedAt: 0, running: false, blank: false,
+    }
+    openable.set(sessionId, session)
+    waiting.push({ sessionId, title: displaySessionTitle(session), status, where: cwdTail(session.cwd), running: session.running })
+  }
+  const groups = [
+    { label: '待处理', items: waiting },
+    { label: '进行中', items: rows.filter(row => row.running && !attention?.has(row.sessionId)) },
+    { label: '刚完成', items: rows.filter(row => !row.running) },
+  ] as const
+  const visibleGroups = groups.filter(group => filter === '全部' || group.label === filter)
+  const showHistory = done.length > 0 && (filter === '全部' || filter === '刚完成')
   const openRow = (sessionId: string): void => {
     const session = openable.get(sessionId)
     if (session !== undefined) props.onOpen(session)
@@ -258,7 +269,7 @@ export function TasksView(props: TasksViewProps) {
             <div className="mobile-headerSlot">
               <IconButton label="返回" className="mobile-back" onClick={props.onBack}>‹</IconButton>
             </div>
-            <h1 className="mobile-title">任务</h1>
+            <h1 className="mobile-title">任务中心</h1>
             <div className="mobile-headerSlot mobile-headerSlot-right" />
           </header>
         ),
@@ -271,56 +282,48 @@ export function TasksView(props: TasksViewProps) {
               </p>
             ) : null}
             {error !== undefined ? <p className="settings-note">读取任务失败：{error}</p> : null}
-            {loaded && rows.length === 0 ? (
+            {loaded && (
+              <div className="tasks-filters" role="group" aria-label="筛选任务">
+                <Button aria-pressed={filter === '全部'} onClick={() => setFilter('全部')}>全部</Button>
+                {groups.map(({ label, items }) => (
+                  <Button key={label} aria-pressed={filter === label} onClick={() => setFilter(label)}>
+                    {label}<span>{items.length}</span>
+                  </Button>
+                ))}
+              </div>
+            )}
+            {loaded && error === undefined && filter !== '全部' && visibleGroups.every(group => !group.items.length) && (
+              <p className="settings-note" role="status">暂无{filter}的任务</p>
+            )}
+            {loaded && error === undefined && filter === '全部' && rows.length === 0 && !waiting.length ? (
               <EmptyState
                 icon={<RowsIcon />}
                 title="现在没有在跑的任务"
                 hint="发起一次对话后，正在跑和刚跑完的会话都会出现在这里。"
               />
             ) : null}
-            {running.length > 0 ? (
-              <section className="tasks-group" aria-label="进行中">
-                <h2 className="tasks-group-head">进行中 {running.length}</h2>
+            {visibleGroups.map(({ label, items }) => items.length > 0 && (
+              <section className="tasks-group" data-state={label === '待处理' ? 'waiting' : label === '进行中' ? 'live' : 'finished'} aria-label={label} key={label}>
+                <h2 className="tasks-group-head">{label} {items.length}</h2>
                 <ul className="tasks-list">
-                  {rows.filter(row => row.running).map(row => (
+                  {items.map(row => (
                     <li key={row.sessionId}>
                       <Button
                         className="tasks-row"
                         onClick={() => { openRow(row.sessionId) }}
                       >
-                        <span className="tasks-dot tasks-dot-live" aria-hidden />
+                        <span className="tasks-meta">{row.status}</span>
                         <span className="tasks-title">{row.title}</span>
                         {row.where === undefined ? null : <span className="tasks-where">{row.where}</span>}
-                        <span className="tasks-meta">{row.status}</span>
-                        <span className="tasks-chev" aria-hidden>›</span>
+                        <span className="tasks-chev" aria-hidden>{label === '待处理' ? '去处理' : '查看会话'} ›</span>
                       </Button>
                     </li>
                   ))}
                 </ul>
               </section>
-            ) : null}
-            {done.length > 0 ? (
-              <section className="tasks-group" aria-label="刚完成">
-                <h2 className="tasks-group-head">刚完成 {done.length}</h2>
-                <ul className="tasks-list">
-                  {rows.filter(row => !row.running).map(row => (
-                    <li key={row.sessionId}>
-                      <Button
-                        className="tasks-row"
-                        onClick={() => { openRow(row.sessionId) }}
-                      >
-                        <span className="tasks-dot" aria-hidden />
-                        <span className="tasks-title">{row.title}</span>
-                        {row.where === undefined ? null : <span className="tasks-where">{row.where}</span>}
-                        <span className="tasks-meta">{row.status}</span>
-                        <span className="tasks-chev" aria-hidden>›</span>
-                      </Button>
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            ) : null}
-            {done.length > 0 ? (
+            ))}
+            {showHistory && <p className="settings-note">只清除完成记录，保留会话和消息。</p>}
+            {showHistory ? (
               <div className="tasks-actions">
                 {/* 只留「清除已完成」：任务页是**看**状态的地方，「新建会话」是抽屉第一行
                     那件蓝按钮的活（2026-11-11 用户问「为什么会有新建会话按钮」—— 确实多余）。 */}

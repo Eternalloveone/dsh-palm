@@ -1,74 +1,60 @@
-/**
- * Pairing teardown: everything that belongs to one device identity, cleared in
- * one place.
- *
- * "Revoke this device" used to clear only the roster cache, drafts and pins
- * (`clearPairingCaches`); the chat transcript cache kept its own index key and
- * was never registered anywhere, so a revoked phone could still open its PWA
- * offline and read the previous identity's conversations. The same applied to
- * the finished-run ledger, queued-echo copies, the offline outbox and the voice
- * service API keys.
- *
- * Every module that persists identity-scoped data registers its own clear here,
- * and the app calls {@link runPairingTeardown} once when the pairing state goes
- * to `unpaired`. Failures are collected, never thrown: one module failing to
- * clear must not stop the others.
- *
- * @module dsh-palm/mobile/teardown
- */
-
-import { dropAllChatCaches } from '../session/chat-cache.ts'
-import { clearFinishedRuns } from '../session/recent-finished.ts'
-import { clearQueuedEchoes } from '../session/queued-echo.ts'
-import { dropOutbox } from './offline.ts'
+/** One failed cleanup must not stop other stores being cleared on unpair. */
+import { dropAllChatCaches, dropChatCache } from '../session/chat-cache.ts'
+import { bustChatSync, resetChatSyncLedger } from '../session/chat-sync-ledger.ts'
+import { clearFinishedRuns, forgetFinishedRun } from '../session/recent-finished.ts'
+import { clearQueuedEchoes, forgetQueuedEcho } from '../session/queued-echo.ts'
+import { clearPins, loadPinnedSessions, togglePinnedSession } from '../session/pins.ts'
+import { clearChatSnapshots, clearTurnReportCache, forgetChatSnapshot } from '../session/chat-snapshot.ts'
+import { markDatabaseForReset } from './palm-db.ts'
+import { dropOutbox, removeOutboxForSession } from './offline.ts'
 import { clearVoiceServices } from './voice-services.ts'
-import { clearPairingCaches } from '../session/list-persist.ts'
+import { clearPairingCaches, dropSessionFromCaches } from '../session/list-persist.ts'
 import { clearHistoryCache } from '../session/history-cache.ts'
+
+/** Run only once the host acknowledges deletion. Never clear another session. */
+export async function purgeArchivedSession(sessionId: string): Promise<void> {
+  dropSessionFromCaches(sessionId)
+  bustChatSync(sessionId)
+  dropChatCache(sessionId)
+  forgetChatSnapshot(sessionId)
+  forgetFinishedRun(sessionId)
+  forgetQueuedEcho(sessionId)
+  if (loadPinnedSessions().has(sessionId)) togglePinnedSession(sessionId)
+  await Promise.all([removeOutboxForSession(sessionId), clearHistoryCache(sessionId)])
+}
 
 /** One teardown step (sync or async). */
 export type PairingTeardown = () => void | Promise<void>
 
-/** Extra steps registered by future modules (executed after the built-ins). */
 const registered = new Set<PairingTeardown>()
 
-/**
- * Register one teardown step.
- * @param step - runs on every `unpaired` transition.
- * @returns an unregister function (tests use it to stay isolated).
- */
 export function onPairingTeardown(step: PairingTeardown): () => void {
   registered.add(step)
   return () => { registered.delete(step) }
 }
 
-/** The identity-scoped stores this build knows about, in a stable order. */
 const BUILTIN: readonly PairingTeardown[] = [
-  // Persisted transcripts first: they are the largest and the most sensitive.
-  () => dropAllChatCaches(),
-  () => clearHistoryCache(),
-  // Local ledgers that quote conversation text.
-  () => clearFinishedRuns(),
-  () => clearQueuedEchoes(),
-  // Outbound work that must not run under the next identity.
-  () => dropOutbox(),
-  // Credentials the user typed into this phone.
-  () => clearVoiceServices(),
-  // List/draft/pin/scroll scaffolding.
-  () => clearPairingCaches(),
+  markDatabaseForReset, resetChatSyncLedger, clearChatSnapshots, clearTurnReportCache,
+  dropAllChatCaches, () => clearHistoryCache(), clearFinishedRuns, clearQueuedEchoes,
+  dropOutbox, clearVoiceServices, clearPins, clearPairingCaches,
 ]
 
-/**
- * Clear every identity-scoped store.
- * @returns the steps that failed, for logging (never throws).
- */
 export async function runPairingTeardown(): Promise<{ failed: string[] }> {
   const failed: string[] = []
-  for (const step of [...BUILTIN, ...registered]) {
+  // Invalidate pending sends and clear synchronous stores before the first IDB wait.
+  const run = async (step: PairingTeardown): Promise<void> => {
     try {
       await step()
     } catch (error) {
       failed.push(error instanceof Error ? error.message : String(error))
     }
   }
+  await Promise.all([...BUILTIN, ...registered].map(run))
   return { failed }
+}
+
+/** Manual codes and QR acceptance both establish a fresh device identity. */
+export function finishPairing(path: string): void {
+  void Promise.race([runPairingTeardown(), new Promise(resolve => setTimeout(resolve, 800))])
+    .finally(() => window.location.replace(path))
 }

@@ -11,11 +11,11 @@
  * 都不算 —— 否则计数把过程里的词算进去，定位却只能落在答案区的 mark 上，表现就是
  * 「数字在动，画面没跳过去」。
  *
- * 匹配规则和渲染高亮共用 `searchTermPattern`：一处出现对应一个 <mark>，
+ * 匹配规则和渲染高亮共用 `compileSearch`：一处出现对应一个 <mark>，
  * 本模块给出的 occurrence 就是该 part 里第几个 <mark>。
  */
 import type { RenderMessage } from '../../../render/messages.ts'
-import { searchTermPattern } from '../../../render/markdown-text.tsx'
+import { compileSearch } from '../../../../search-match.ts'
 import { searchCorpusOf } from '../../../render/search-corpus.ts'
 
 /** 已渲染行里的一处命中。 */
@@ -47,13 +47,14 @@ export function countTermIn(text: string, pattern: RegExp): number {
  * @param query - 搜索词（空词返回空数组）
  */
 export function localSearchHits(list: readonly RenderMessage[], query: string): LocalSearchHit[] {
-  const pattern = searchTermPattern(query)
-  if (pattern === undefined) return []
+  const match = compileSearch(query)
   const hits: LocalSearchHit[] = []
   list.forEach((row, rowIndex) => {
     // 与宿主索引同一把尺子：只数用户气泡正文 / 助手结论正文。
     const corpus = searchCorpusOf(row)
     if (corpus === undefined) return
+    const pattern = match(corpus.text)
+    if (!pattern) return
     const count = countTermIn(corpus.text, pattern)
     for (let index = 0; index < count; index += 1) {
       hits.push({

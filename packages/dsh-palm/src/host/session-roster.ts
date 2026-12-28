@@ -14,7 +14,7 @@
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { ApiProxy } from '../api-proxy-types'
-import type { RosterItem } from './session-list.ts'
+import { ownedByWorkspaces, type RosterItem } from './session-list.ts'
 
 /** 会话清单快照的字节上限。 */
 export const ROSTER_SNAPSHOT_MAX_BYTES = 16_000_000
@@ -38,6 +38,7 @@ let sessionListTtlCache: {
   proxy: ApiProxy
   rawItems: RosterItem[]
   archivedIds: Set<string>
+  workspaceRevision?: number
 } | undefined
 
 /** 账本文件路径（未配置就是 undefined）。 */
@@ -47,7 +48,14 @@ export function rosterFileOf(): string | undefined {
 
 /** 设置账本文件路径（启动时由 deps 注入一次）。 */
 export function setRosterFile(file: string | undefined): void {
+  if (sessionRosterCacheFile === file) return
   sessionRosterCacheFile = file
+  sessionRosterHydrated = false
+  sessionRosterLastRefreshAt = 0
+  sessionListTtlCache = undefined
+  sessionListOwnedCache = undefined
+  archivedOverride = undefined
+  lastKnownArchivedIds = undefined
 }
 
 /** 是否已经尝试过水合（同一个进程只试一次）。 */
@@ -155,7 +163,13 @@ export async function readLiveArchivedIds(apiProxy: ApiProxy, snapshotAt: number
   try {
     const response = await apiProxy.workspace.list({} as never)
     if (response.result.ok !== true) return undefined
-    const value = response.result.value as { archivedSessionIds?: unknown; archivedChangedAt?: unknown }
+    const value = response.result.value
+    const roster = sessionListTtlCache
+    if (roster?.proxy === apiProxy && roster.at === snapshotAt && value?.workspaceRevision !== undefined
+      && value.workspaceRevision !== roster.workspaceRevision && Array.isArray(value.items)) {
+      sessionListOwnedCache = ownedByWorkspaces(value.items, roster.rawItems)
+      roster.workspaceRevision = value.workspaceRevision
+    }
     const changedAt = value.archivedChangedAt
     // 0/缺省 = 还没收到 baseline（或老适配器）：此刻的归档集不可信，宁可继续用快照。
     if (typeof changedAt !== 'number' || changedAt <= 0) return undefined
@@ -213,11 +227,21 @@ export function setRosterOwnedCache(value: Map<string, Set<string>> | undefined)
   sessionListOwnedCache = value
 }
 
-/**
- * 首帧前把落盘的花名册快照读回内存 —— 这是"跨 DSH 重启也不冷启动"的关键：重启后
- * 第一次 session.list 直接毫秒返回，新鲜度交给随后的后台刷新补。`at: 0` 是刻意的：
- * 让这次返回立刻触发一次后台刷新（标准 SWR）。
- */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function ids(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string' && item !== '')
+}
+
+function validRow(value: unknown): value is RosterItem {
+  if (!isRecord(value) || typeof value.sessionId !== 'string' || value.sessionId === '' || !Number.isFinite(value.updatedAt)) return false
+  const projections = value.projections
+  return projections === undefined || (isRecord(projections) && (projections.values === undefined || isRecord(projections.values)))
+}
+
+/** 先校验整份快照，避免坏索引让列表只恢复一半。`at: 0` 要求首次访问刷新。 */
 export function hydrateSessionRoster(apiProxy: ApiProxy): void {
   if (sessionRosterHydrated) return
   sessionRosterHydrated = true
@@ -230,16 +254,26 @@ export function hydrateSessionRoster(apiProxy: ApiProxy): void {
       archivedIds?: string[]
       owned?: Array<[string, string[]]>
     }
-    if (!Array.isArray(parsed.rawItems)) return
+    if (!Array.isArray(parsed.rawItems) || !parsed.rawItems.every(validRow)) return
+    if (parsed.archivedIds !== undefined && !ids(parsed.archivedIds)) return
+    let owned: Map<string, Set<string>> | undefined
+    if (parsed.owned !== undefined) {
+      if (!Array.isArray(parsed.owned)) return
+      owned = new Map()
+      for (const pair of parsed.owned) {
+        if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' || !ids(pair[1])) return
+        owned.set(pair[0], new Set(pair[1]))
+      }
+    }
+    const archivedIds = new Set(parsed.archivedIds)
     sessionListTtlCache = {
       at: 0,
       proxy: apiProxy,
       rawItems: parsed.rawItems,
-      archivedIds: new Set((parsed.archivedIds ?? []).map(String)),
+      archivedIds,
     }
-    sessionListOwnedCache = new Map(
-      (parsed.owned ?? []).map(([id, ids]) => [String(id), new Set(ids.map(String))] as [string, Set<string>]),
-    )
+    sessionListOwnedCache = owned
+    lastKnownArchivedIds = archivedIds
   } catch { /* 没有可用的落盘快照：走全量枚举 */ }
 }
 
@@ -254,7 +288,7 @@ export function persistSessionRoster(): void {
       at: snapshot.at,
       rawItems: snapshot.rawItems,
       archivedIds: [...snapshot.archivedIds],
-      owned: [...(sessionListOwnedCache ?? new Map<string, Set<string>>())].map(([id, ids]) => [id, [...ids]]),
+      owned: sessionListOwnedCache === undefined ? undefined : [...sessionListOwnedCache].map(([id, ids]) => [id, [...ids]]),
     }))
   } catch { /* 落盘失败不影响内存缓存 */ }
 }

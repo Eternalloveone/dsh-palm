@@ -9,8 +9,9 @@
  * 用户选完文件发送框一片空白，看着像"没加进去"。现在选完立刻挂一条 uploading，
  * 成功转 ready、失败转 failed（点一下重传），发送框始终反映用户选了什么。
  */
-import { useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, type Dispatch, type SetStateAction } from 'react'
 import { compressImageFile, MAX_ATTACHED_IMAGES, readAsDataURL, type AttachedImage } from '../../../platform/image.ts'
+import { RpcCallError } from '../../../platform/rpc.ts'
 import { uploadAttachment } from '../../../data/workspace.ts'
 import { toast } from '../../../components/toast.tsx'
 import { useSessionState } from './use-session-scope.ts'
@@ -71,34 +72,44 @@ export function useChatAttachments(options: { sessionId: string }): ChatAttachme
   // 一按发送就把别人的图/文件带出去（receiptId 还是上一场的）。三个状态一起归零。
   /** Images picked or pasted into the composer, awaiting send (community-style attach). */
   const [attachImages, setAttachImages] = useSessionState<AttachedImage[]>(sessionId, [])
-  /** Live mirror of attachImages for the async addImage cap check (no stale closure). */
-  const attachImagesRef = useRef(attachImages)
-  useEffect(() => { attachImagesRef.current = attachImages }, [attachImages])
   const [attachFiles, setAttachFiles] = useSessionState<StagedFile[]>(sessionId, [])
-  /** 正在上传的附件个数：>0 时先别发，免得发出一条缺附件的消息。 */
-  const [uploadingFiles, setUploadingFiles] = useSessionState(sessionId, 0)
-  const attachFilesRef = useRef(attachFiles)
-  useEffect(() => { attachFilesRef.current = attachFiles }, [attachFiles])
-  /** 上一次点出来的文件选择框节点：下一次打开前先摘掉，避免节点堆积。 */
+  const [compressing, setCompressing] = useSessionState(sessionId, 0)
+  const uploadingFiles = compressing + attachFiles.filter(item => item.status === 'uploading').length
   const pickerInputRef = useRef<HTMLInputElement | null>(null)
+  // 同一拍连选时先占名额，不等 React 提交。切走后旧的 FileReader/压缩不再发布结果。
+  const work = useMemo(() => ({
+    active: true, imageCount: 0, files: [] as StagedFile[], uploads: new Map<string, AbortController>(),
+  }), [sessionId])
+  useLayoutEffect(() => {
+    work.imageCount = attachImages.length + compressing
+    work.files = attachFiles
+  }, [work, attachImages, compressing, attachFiles])
+  useLayoutEffect(() => {
+    work.active = true
+    return () => {
+      work.active = false
+      for (const controller of work.uploads.values()) controller.abort()
+      pickerInputRef.current?.remove()
+      pickerInputRef.current = null
+    }
+  }, [work])
 
   /** Add a picked/pasted image: compress it, then append to the attach list. */
   const addImage = useCallback((file: File) => {
-    void compressImageFile(file).then(({ image, failed }) => {
-      // A decode failure (HEIC etc.) can't be sent: drop it and tell the user
-      // instead of silently keeping an unusable attachment.
-      if (failed) {
-        toast('这张图读不出来，已跳过')
-        return
-      }
-      // Over the cap: refuse loudly rather than silently dropping the image.
-      if (attachImagesRef.current.length >= MAX_ATTACHED_IMAGES) {
-        toast(`最多附加 ${MAX_ATTACHED_IMAGES} 张图片`)
-        return
-      }
-      setAttachImages(previous => [...previous, image])
+    if (!work.active) return
+    if (work.imageCount >= MAX_ATTACHED_IMAGES) {
+      toast(`最多附加 ${MAX_ATTACHED_IMAGES} 张图片`)
+      return
+    }
+    work.imageCount += 1
+    setCompressing(count => count + 1)
+    void compressImageFile(file).catch(() => undefined).then(result => {
+      if (!work.active) return
+      setCompressing(count => count - 1)
+      if (!result || result.failed) toast('这张图读不出来，已跳过')
+      else setAttachImages(previous => [...previous, result.image])
     })
-  }, [])
+  }, [work, setAttachImages, setCompressing])
 
   /**
    * 把一条待发附件交给宿主暂存，成功/失败各自改写这条 chip 的状态。
@@ -108,8 +119,9 @@ export function useChatAttachments(options: { sessionId: string }): ChatAttachme
    * 直传通道走桌面鉴权，手机走不通，所以由插件在移动通道里代传。
    */
   const uploadStaged = useCallback((localId: string, file: File): void => {
-    setUploadingFiles(previous => previous + 1)
+    if (!work.active || work.uploads.has(localId)) return
     const controller = new AbortController()
+    work.uploads.set(localId, controller)
     // 挂上取消句柄：chip 上的「取消」用它叫停（超时另有 120 秒兜底）。
     setAttachFiles(previous => previous.map(item => item.localId === localId
       ? { ...item, abort: controller }
@@ -135,21 +147,23 @@ export function useChatAttachments(options: { sessionId: string }): ChatAttachme
             }
           : item))
       },
-      () => {
+      (reason: unknown) => {
+        if (controller.signal.aborted || !work.active) return
+        if (reason instanceof RpcCallError) toast(reason.error.message)
         setAttachFiles(previous => previous.map(item => item.localId === localId ? { ...item, status: 'failed' } : item))
       },
     ).finally(() => {
-      setUploadingFiles(previous => Math.max(0, previous - 1))
+      work.uploads.delete(localId)
       // 句柄用完即弃：留着只会让 chip 记着一个已经结束的 controller。
       setAttachFiles(previous => previous.map(item => item.localId === localId
         ? { ...item, abort: undefined }
         : item))
     })
-  }, [sessionId])
+  }, [sessionId, work, setAttachFiles])
 
   const addFiles = useCallback((files: readonly File[]) => {
-    if (files.length === 0) return
-    const room = MAX_ATTACHED_FILES - attachFilesRef.current.length
+    if (!work.active || files.length === 0) return
+    const room = MAX_ATTACHED_FILES - work.files.length
     if (room <= 0) {
       toast(`最多附加 ${MAX_ATTACHED_FILES} 个文件`)
       return
@@ -163,24 +177,20 @@ export function useChatAttachments(options: { sessionId: string }): ChatAttachme
       }
       const localId = `staged-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
       // 先立 chip（上传中），再传字节：发送框必须立刻显示用户选了什么。
-      setAttachFiles(previous => [...previous, {
-        localId,
-        name: file.name,
-        bytes: file.size,
-        status: 'uploading',
-        file,
-      }])
+      const staged: StagedFile = { localId, name: file.name, bytes: file.size, status: 'uploading', file }
+      work.files = [...work.files, staged]
+      setAttachFiles(previous => [...previous, staged])
       uploadStaged(localId, file)
     }
-  }, [uploadStaged])
+  }, [work, setAttachFiles, uploadStaged])
 
   /** 失败的那条点一下就重传（原 File 还留着；编辑回填的收据条目没有原文件，重传无从谈起）。 */
   const retryStaged = useCallback((localId: string): void => {
-    const target = attachFilesRef.current.find(item => item.localId === localId)
+    const target = work.files.find(item => item.localId === localId)
     if (target === undefined || target.status !== 'failed' || target.file === undefined) return
     setAttachFiles(previous => previous.map(item => item.localId === localId ? { ...item, status: 'uploading' } : item))
     uploadStaged(localId, target.file)
-  }, [uploadStaged])
+  }, [work, setAttachFiles, uploadStaged])
 
   /**
    * 打开图片 / 拍照用的选择框。

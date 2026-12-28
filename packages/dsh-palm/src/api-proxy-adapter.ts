@@ -15,7 +15,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SessionController } from '@deepseek-ai/dsh-api-session-controller'
 import type { WorkspaceController } from '@deepseek-ai/dsh-api-workspace-controller'
 import type { SettingsController } from '@deepseek-ai/dsh-api-settings-controller'
-import type { AgentPresets } from '@deepseek-ai/dsh-agent-presets'
+import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
 import type { SubagentRuntime } from '@deepseek-ai/dsh-subagent'
 // 宿主 ModelCatalog 的结构形状。0.2.x 它从 session-controller/types 导出，0.3.0 搬到
 // settings-controller/types，字段完全一致；单一静态 import 不可能两边都过，所以这里只
@@ -40,10 +40,7 @@ import type {
   SessionModels,
   SessionSummary,
   SessionSearchItem,
-  SessionProjectionsBlock,
-  HistoryEntry,
   WorkspaceView,
-  AgentPresetEntry,
   SubagentCatalog,
   SubagentListEntry,
   SettingsNamespaceView,
@@ -54,6 +51,8 @@ import { RpcId } from './api-proxy-types.ts'
 import type { AttachmentRef } from './mobile/mobile-types.ts'
 import { toolRiskOf } from './tool-risk.ts'
 import { HistoryAdapter } from './api-proxy-history.ts'
+import { childMethod, historyMethod, hostCapabilities, modelMethod, readPassiveState, searchMethod } from './host-capabilities.ts'
+import { collectSearch, streamOf, visibleField } from './host/session-search.ts'
 import { permissionOptionsSource } from './permission-options.ts'
 import { WorkspaceListAdapter } from './api-proxy-workspace.ts'
 import { MuxBroadcast, setupMuxSources } from './api-proxy-mux.ts'
@@ -63,6 +62,25 @@ import type { DependencyCheck, DependencyDiagnostics } from './api-proxy-diag.ts
 
 /** 已读图片的缓存上限（每张最大约 256 KiB base64，够一屏来回滚动复用）。 */
 const ATTACHMENT_CACHE_LIMIT = 16
+
+type SearchResult = { items: SessionSearchItem[]; hasMore: boolean; available?: false }
+/** 旧 session.search 仍只返回摘要，mobile.search 使用带覆盖度和坐标的独立结果。 */
+async function searchSessions(session: SessionController, query: string, signal: AbortSignal): Promise<SearchResult> {
+  const stream = streamOf(session)
+  if (stream) {
+    const { hits, coverage } = await collectSearch(stream, { query }, signal)
+    if (coverage.available === false) return { items: [], hasMore: false, available: false }
+    const items = hits.filter(hit => !hit.field || visibleField(hit.field)).map(({ sessionId, snippet }) => ({ sessionId, snippet }))
+    return { items, hasMore: coverage.hasMore }
+  }
+  const host = session as {
+    search?: (request: { query: string }, signal: AbortSignal) => Promise<{ items: readonly SessionSearchItem[]; hasMore: boolean }>
+  }
+  signal.throwIfAborted()
+  if (typeof host.search !== 'function') throw new Error('宿主未提供 session.searchStream 或 session.search')
+  const { items, hasMore } = await host.search({ query }, signal)
+  return { items: [...items], hasMore }
+}
 
 /**
  * 手机应答里带的审批结论（值跨线到达，形状必须防御性解析）。解析不出时按
@@ -320,7 +338,7 @@ export function makeApiProxyAdapter(
   const session = ctx.get('sessionController') as SessionController
   const workspace = ctx.get('workspaceController') as WorkspaceController
   const settings = ctx.get('settingsController') as SettingsController
-  const agentPresets = ctx.get('agentPresets') as AgentPresets
+  const agentPresets = ctx.get('agentPresets') as AgentPresetRegistry
   const subagents = ctx.get('subagents') as SubagentRuntime
 
   // 0.3.0 把模型目录从 sessionController 搬到了独立的 `modelController` 服务
@@ -328,18 +346,19 @@ export function makeApiProxyAdapter(
   // 现取一次，新服务在就优先用它，不在就退回旧方法（宿主只会提供其中一种）。
   const readModelCatalog = (): Promise<ModelCatalog> => {
     const models = ctx.get('modelController') as { catalog?: () => Promise<ModelCatalog> } | undefined
-    if (typeof models?.catalog === 'function') return models.catalog()
+    if (modelMethod(session, models) === 'catalog' && models?.catalog) return models.catalog()
     const legacy = (session as unknown as { modelCatalog?: () => Promise<ModelCatalog> }).modelCatalog
     if (typeof legacy === 'function') return legacy.call(session) as Promise<ModelCatalog>
     throw new Error('no model catalog source: neither modelController.catalog nor session.modelCatalog exists')
   }
 
-  // 依赖自检（setup 期能证的那部分）：四个 session 方法是否存在。总线订阅的登记
+  // 依赖自检（setup 期能证的那部分）：实际选用的 session 方法是否存在。总线订阅的登记
   // 在各自的 setup 里做，运行期帧数由 note() 统计。
   const methodChecks: Array<[string, DependencyCheck['kind']]> = [
     ['session.control', 'event'],
     ['session.follow', 'method'],
-    ['session.page', 'method'],
+    [`session.${historyMethod(session) ?? 'events/page'}`, 'method'],
+    [`session.${searchMethod(session) ?? 'searchStream/search'}`, 'method'],
     ['session.list', 'method'],
   ]
   for (const [name, kind] of methodChecks) {
@@ -350,8 +369,8 @@ export function makeApiProxyAdapter(
 
   const permissionOptions = permissionOptionsSource(ctx)
   const history = new HistoryAdapter(session, permissionOptions)
-  const workspaceList = new WorkspaceListAdapter(workspace)
   const broadcast = new MuxBroadcast()
+  const workspaceList = new WorkspaceListAdapter(workspace, revision => broadcast.emit({ type: 'host/workspaces-invalidated', revision }))
   const muxSignal = new AbortController()
   const disposeMux = setupMuxSources(ctx, session, broadcast, muxSignal.signal, diagnostics, permissionOptions)
   // 手机正在看的会话的 token 级流式：直接订阅宿主 `agent/assistant-stream` 总线
@@ -493,6 +512,9 @@ export function makeApiProxyAdapter(
   }
 
   const adapter: ApiProxyAdapter = {
+    capabilities: () => hostCapabilities(session, workspace, ctx.get('modelController'), subagents),
+    readState: id => readPassiveState(session, id, muxSignal.signal),
+    get searchStream() { return streamOf(session) },
     setPhoneConnected(connected: boolean): void { phoneConnected = connected },
     pendingFrames(): Array<{ rpcId: string; payload: MuxFrame }> {
       return [
@@ -524,10 +546,9 @@ export function makeApiProxyAdapter(
         }
         return cast<Promise<{ items: SessionSummary[] }>>(session.list(query as never, new AbortController().signal))
       }),
-      history: (request) => call(request.rpcId, () =>
-        history.page(request.payload) as Promise<{ events: HistoryEntry[]; hasMore: boolean; projections?: SessionProjectionsBlock }>),
+      history: (request, signal) => call(request.rpcId, () => history.page(request.payload, signal)),
       search: (request, signal) => call(request.rpcId, () =>
-        cast<Promise<{ items: SessionSearchItem[]; hasMore: boolean }>>(session.search({ query: request.payload.query }, signal ?? new AbortController().signal))),
+        searchSessions(session, request.payload.query, signal ?? new AbortController().signal)),
       create: (request) => call(request.rpcId, () =>
         cast<Promise<{ sessionId: string; agentPreset?: string }>>(session.create(request.payload as never))),
       prompt: (request) => call(request.rpcId, () =>
@@ -545,11 +566,20 @@ export function makeApiProxyAdapter(
         cast<Promise<{ accepted: true }>>(session.cancel(request.payload as never))),
       updateQueue: (request) => call(request.rpcId, () =>
         cast<Promise<{ accepted: true }>>(session.updateQueue(request.payload as never))),
+      resumeQueue: (request) => call(request.rpcId, async () => {
+        const controller = session as unknown as { resumeQueue?(request: { sessionId: string }): Promise<{ accepted?: boolean }> }
+        if (!controller.resumeQueue) throw new Error('当前宿主不支持恢复队列')
+        const result = await controller.resumeQueue({ sessionId: request.payload.sessionId })
+        if (result?.accepted !== true) throw new Error('未收到恢复队列的受理回执')
+        return { accepted: true as const }
+      }),
     },
 
     workspace: {
-      list: (request) => call(request.rpcId, () =>
-        workspaceList.list() as Promise<{ items: WorkspaceView[]; archivedSessionIds: string[] }>),
+      revision: () => workspaceList.peek().workspaceRevision,
+      pinSession: request => call(request.rpcId, () => workspaceList.setPinned(request.payload.sessionId, true)),
+      unpinSession: request => call(request.rpcId, () => workspaceList.setPinned(request.payload.sessionId, false)),
+      list: (request) => call(request.rpcId, () => workspaceList.list()),
       create: (request) => call(request.rpcId, () =>
         cast<Promise<{ workspace: WorkspaceView; created: boolean }>>(workspace.create(request.payload as never))),
       rename: (request) => call(request.rpcId, () =>
@@ -564,8 +594,8 @@ export function makeApiProxyAdapter(
       list: (request) => call(request.rpcId, async () => {
         const roster = await agentPresets.remoteExportList()
         return {
-          presets: cast<AgentPresetEntry[]>(roster.presets),
-          authorable: roster.authorable,
+          presets: [...roster.presets],
+          authorable: 'authorable' in roster && roster.authorable === true,
           // hasDocument 从 roster 移除。宿主 0.1.x 用 settings.canOpenAgentPresetDirectory()，
           // 0.2.x 删了它、改成 settingsController.describe().hasDocument —— 两种都试，都没有就当没有。
           hasDocument: canOpenSettingsDocument(settings),
@@ -574,25 +604,34 @@ export function makeApiProxyAdapter(
     },
 
     subagents: {
-      // 方法名跟着宿主版本走：0.1.x 叫 remoteExportList（直接回带 parentAvailable 的目录），
-      // 0.2.x 换成 listChildren（回裸条目数组，没有 activity）。按运行期是否存在来探测，
-      // 插件就不再因为宿主升级而整块失效 —— 真机上"子代理永远是空"就是这么来的。
+      // 优先读取直接子项。新版只提供递归目录，手机仍按父会话逐层请求。
       list: (request, signal) => call(request.rpcId, async () => {
-        const parentSessionId = request.payload.parentSessionId as never
+        const parentSessionId = request.payload.parentSessionId
         const abort = signal ?? new AbortController().signal
         const runtime = subagents as unknown as {
-          listChildren?: (id: never, signal?: AbortSignal) => Promise<readonly RawSubagentEntry[] | undefined>
-          remoteExportList?: (id: never, signal: AbortSignal) => Promise<SubagentCatalog>
+          listChildren?: (id: string, signal?: AbortSignal) => Promise<readonly RawSubagentEntry[] | undefined>
+          listDescendants?: (id: string, signal?: AbortSignal) => Promise<readonly Descendant[]>
+          remoteExportList?: (id: string, signal: AbortSignal) => Promise<SubagentCatalog>
         }
-        if (typeof runtime.listChildren === 'function') {
+        const method = childMethod(runtime)
+        if (method === 'listChildren' && runtime.listChildren) {
           const rows = await runtime.listChildren(parentSessionId, abort)
           // activity 由调用方（mobile-api）按子会话的日志边界补：这一层拿不到运行态。
-          return { parentAvailable: true, entries: (rows ?? []).map(toCatalogEntry) } satisfies SubagentCatalog
+          return { parentAvailable: rows !== undefined, entries: (rows ?? []).map(toCatalogEntry) } satisfies SubagentCatalog
         }
-        if (typeof runtime.remoteExportList === 'function') {
+        if (method === 'listDescendants' && runtime.listDescendants) {
+          const rows = await runtime.listDescendants(parentSessionId, abort)
+          const entries = rows
+            .filter(row => row.depth === 1 && row.parentId === parentSessionId)
+            .map((row): SubagentListEntry => row.kind === 'diagnostic'
+              ? { kind: 'diagnostic', id: row.id, reason: row.reason }
+              : { ...toCatalogEntry(row), activity: row.activity, hasChildren: row.hasChildren })
+          return { parentAvailable: true, entries }
+        }
+        if (method === 'remoteExportList' && runtime.remoteExportList) {
           return await runtime.remoteExportList(parentSessionId, abort)
         }
-        throw new Error('宿主没有子代理查询能力（listChildren / remoteExportList 都不存在）')
+        throw new Error('宿主未提供 listChildren、listDescendants 或 remoteExportList')
       }),
     },
 
@@ -676,8 +715,13 @@ interface RawSubagentEntry {
   label?: string
 }
 
+type Descendant = { parentId: string; depth: number } & (
+  | (RawSubagentEntry & { kind: 'child'; activity: 'running' | 'inactive'; hasChildren: boolean })
+  | Extract<SubagentListEntry, { kind: 'diagnostic' }>
+)
+
 /** 裸条目 → 手机侧目录行（activity 由 mobile-api 按子会话边界补）。 */
-export function toCatalogEntry(entry: RawSubagentEntry): SubagentListEntry {
+export function toCatalogEntry(entry: RawSubagentEntry): Extract<SubagentListEntry, { kind: 'child' }> {
   const label = typeof entry.label === 'string' && entry.label !== '' ? entry.label : undefined
   const base = {
     kind: 'child' as const,

@@ -15,7 +15,7 @@
  *
  * @module dsh-palm/mobile/views/chat/use-chat-connectivity
  */
-import { useCallback, useEffect } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 
 import { readDiagnostics } from '../../../data/diag.ts'
 import { onConnectivityChange } from '../../../platform/rpc.ts'
@@ -33,6 +33,7 @@ export interface ChatConnectivityDeps {
 /** @returns 手动探一次宿主（发消息前也可以用它确认在线）。 */
 export function useChatConnectivity(deps: ChatConnectivityDeps): { probeHost: () => Promise<boolean> } {
   const { offline, setOffline } = deps
+  const generation = useRef(0)
 
   /**
    * 探一次宿主：成功即在线，失败/超时即仍断。
@@ -59,15 +60,21 @@ export function useChatConnectivity(deps: ChatConnectivityDeps): { probeHost: ()
   }, [])
 
   useEffect(() => {
-    const unsubscribe = onConnectivityChange(online => { setOffline(!online) })
-    const onOfflineHint = (): void => { setOffline(true) }
-    const onOnlineHint = (): void => { void probeHost().then(reachable => { setOffline(!reachable) }) }
+    const evidence = (online: boolean): void => { generation.current++; setOffline(!online) }
+    const unsubscribe = onConnectivityChange(evidence)
+    const onOfflineHint = (): void => { evidence(false) }
+    const onOnlineHint = (): void => {
+      if (document.visibilityState === 'hidden') return
+      const probe = ++generation.current
+      void probeHost().then(reachable => { if (generation.current === probe) setOffline(!reachable) })
+    }
     window.addEventListener('offline', onOfflineHint)
     window.addEventListener('online', onOnlineHint)
     window.addEventListener('focus', onOnlineHint)
     window.addEventListener('pageshow', onOnlineHint)
     document.addEventListener('visibilitychange', onOnlineHint)
     return () => {
+      generation.current++
       unsubscribe()
       window.removeEventListener('offline', onOfflineHint)
       window.removeEventListener('online', onOnlineHint)
@@ -84,9 +91,11 @@ export function useChatConnectivity(deps: ChatConnectivityDeps): { probeHost: ()
     let timer: ReturnType<typeof setTimeout> | undefined
     const tick = (): void => {
       if (cancelled) return
+      if (document.visibilityState === 'hidden') { timer = setTimeout(tick, OFFLINE_PROBE_MS); return }
+      const probe = ++generation.current
       void probeHost().then((reachable) => {
         if (cancelled) return
-        if (reachable) {
+        if (reachable && generation.current === probe) {
           setOffline(false)
         } else {
           timer = setTimeout(tick, OFFLINE_PROBE_MS)

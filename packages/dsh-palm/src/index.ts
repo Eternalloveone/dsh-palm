@@ -487,6 +487,10 @@ function applyImpl(ctx: Context, config?: Config): void {
           // 自建搜索索引：插件自己的派生库，删了会自动重建（期 1 只写影子日志）。
           searchIndexPath: join(dshHome(), 'dsh-palm-search.db'),          mobileEnterToSend: () => resolve().mobileEnterToSend,
           commands: ctx.get('commands'),
+          sessionServices: {
+            controller: ctx.get('sessionController'),
+            catalog: ctx.get('sessionSkillCatalog'),
+          } as import('./host/session-agent.ts').SessionServices,
           agents: ctx.get('agents'),
     // 目标服务（@deepseek-ai/dsh-goal）。宿主没装时 ctx.get 返回 undefined，
     // 目标条退回只读投影 + /goal 命令通道。

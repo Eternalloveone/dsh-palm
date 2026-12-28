@@ -231,6 +231,19 @@ export interface ModelReasoningEffort {
   description?: string
 }
 
+/** The SDK resolves a child only through its own parent and durable mode. */
+export interface SubagentParent {
+  parentSessionId: string
+  mode: 'one-shot' | 'continuable'
+}
+
+/** Host cursor stays fixed across reads of older pages. It is separate from a projection revision. */
+export interface HistoryCut {
+  throughSeq?: number
+  source?: 'events' | 'page' | 'log'
+  stale?: boolean
+}
+
 /** 一条历史页条目：原始事件 + 可选渲染意图。 */
 export interface HistoryEntry {
   event: SessionEvent
@@ -247,6 +260,8 @@ export interface SessionSearchItem {
 export interface WorkspaceView {
   workspaceId: string
   path: string
+  defaultEnvironmentId?: string
+  resourcePaths?: string[]
   title: string
   sessionIds: SessionId[]
   createdAt: string
@@ -256,7 +271,7 @@ export interface WorkspaceView {
 /** 一个 agent preset 行。 */
 export interface AgentPresetEntry {
   readonly id: string
-  readonly trust: 'system' | 'user'
+  readonly trust?: 'system' | 'user'
   readonly isDefault: boolean
   readonly name?: string
   readonly description?: string
@@ -334,6 +349,7 @@ export interface QueuedInboxItem {
 
 /** mux 流帧联合。 */
 export type MuxFrame =
+  | { type: 'host/workspaces-invalidated'; revision: number }
   | { type: 'session/event'; sessionId: SessionId; event: SessionEvent; view?: ToolEventView }
   | { type: 'session/subscribed'; sessionId: SessionId; lastSeq: number }
   // `risk` 是宿主对工具名的危险度判断（tool-risk.ts）。缺省=旧宿主，客户端按
@@ -418,9 +434,12 @@ export type HostFrame =
 
 /** 旧 ApiProxy 根接口：dsh-palm 用到的 domain/method。 */
 export interface ApiProxy {
+  capabilities?(): import('./host-capabilities.ts').HostCapabilities
+  readState?(sessionId: string): Promise<import('./host-capabilities.ts').PassiveState | undefined>
+  searchStream?: import('./host/session-search.ts').HostSearchStream | undefined
   sessions: {
     list(request: RpcRequest<{ cursor?: string }>): Promise<RpcResponse<{ items: SessionSummary[] }>>
-    history(request: RpcRequest<{ sessionId: SessionId; beforeSeq?: number; maxMessages?: number; fresh?: boolean }>): Promise<RpcResponse<{ events: HistoryEntry[]; hasMore: boolean; projections?: SessionProjectionsBlock }>>
+    history(request: RpcRequest<{ sessionId: SessionId; child?: SubagentParent; beforeSeq?: number; maxMessages?: number; fresh?: boolean; throughSeq?: number }>, signal?: AbortSignal): Promise<RpcResponse<HistoryCut & { events: HistoryEntry[]; hasMore: boolean; projections?: SessionProjectionsBlock }>>
     search(request: RpcRequest<{ query: string }>, signal: AbortSignal): Promise<RpcResponse<{ items: SessionSearchItem[]; hasMore: boolean }>>
     create(request: RpcRequest<{ workspaceId?: string; cwd?: string; sessionId?: SessionId; agentPreset?: string }>): Promise<RpcResponse<{ sessionId: SessionId; agentPreset?: string }>>
     prompt(request: RpcRequest<{ sessionId: SessionId; mode: 'queue' | 'steer'; content: unknown[]; clientTimeZone?: string }>): Promise<RpcResponse<{ accepted: true }>>
@@ -429,10 +448,14 @@ export interface ApiProxy {
     rename(request: RpcRequest<{ sessionId: SessionId; title: string }>): Promise<RpcResponse<{ title: string; seq: number }>>
     cancel(request: RpcRequest<{ sessionId: SessionId }>): Promise<RpcResponse<{ accepted: true }>>
     updateQueue(request: RpcRequest<{ sessionId: SessionId; itemId: MessageId; action: unknown }>): Promise<RpcResponse<{ accepted: true }>>
+    resumeQueue?(request: RpcRequest<{ sessionId: SessionId }>): Promise<RpcResponse<{ accepted: true }>>
   }
   workspace: {
+    revision?(): number
+    pinSession?(request: RpcRequest<{ sessionId: SessionId }>): Promise<RpcResponse<{ pinnedSessionIds: string[] }>>
+    unpinSession?(request: RpcRequest<{ sessionId: SessionId }>): Promise<RpcResponse<{ pinnedSessionIds: string[] }>>
     /** `archivedChangedAt` = 归档集最后一次变化的时刻（0/缺省 = 还没有可信的 baseline）。 */
-    list(request: RpcRequest<Record<string, never>>): Promise<RpcResponse<{ items: WorkspaceView[]; archivedSessionIds: SessionId[]; archivedChangedAt?: number }>>
+    list(request: RpcRequest<Record<string, never>>): Promise<RpcResponse<{ items: WorkspaceView[]; archivedSessionIds: SessionId[]; archivedChangedAt?: number; workspaceRevision?: number; pinnedSessionIds?: string[]; canPinSessions?: boolean }>>
     create(request: RpcRequest<{ path: string }>): Promise<RpcResponse<{ workspace: WorkspaceView; created: boolean }>>
     rename(request: RpcRequest<{ workspaceId: string; title: string }>): Promise<RpcResponse<{ workspace: WorkspaceView }>>
     delete(request: RpcRequest<{ workspaceId: string }>): Promise<RpcResponse<{ deleted: true }>>

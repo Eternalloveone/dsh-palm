@@ -23,6 +23,7 @@ const api = vi.hoisted(() => ({
 
 const host = vi.hoisted(() => ({
   createSession: vi.fn(),
+  newRequestId: vi.fn(() => 'first-submit-' + Math.random()),
   listSessions: vi.fn(),
   observeSession: vi.fn(),
   prompt: vi.fn(),
@@ -80,7 +81,7 @@ vi.mock('./ChatView.tsx', () => ({
     workspaceName?: string
     onOpenDrawer?(turns: readonly never[]): void
     onOpenSettings?(): void
-    onStartSession?(text: string): void
+    onStartSession?(text: string): Promise<void>
   }) => (
     <div>
       {props.empty === true ? 'empty-chat' : 'chat-ready'}
@@ -88,7 +89,7 @@ vi.mock('./ChatView.tsx', () => ({
       <span>{props.workspaceName ?? ''}</span>
       <button type="button" aria-label="open-drawer" onClick={() => { props.onOpenDrawer?.([]) }}>drawer</button>
       <button type="button" aria-label="open-settings" onClick={() => { props.onOpenSettings?.() }}>settings</button>
-      <button type="button" aria-label="start-session" onClick={() => { props.onStartSession?.('你好') }}>start</button>
+      <button type="button" aria-label="start-session" onClick={() => { void props.onStartSession?.('你好').catch(() => {}) }}>start</button>
     </div>
   ),
 }))
@@ -214,6 +215,43 @@ describe('启动落点（直接进会话正文页）', () => {
     await waitFor(() => expect(screen.getByRole('status').textContent).toContain('打开会话失败'))
   })
 
+  it('二维码只指定工作区时不把别的工作区最新会话带到空项目', async () => {
+    window.history.replaceState(null, '', '/?workspace=w-2&debug=1')
+    host.listSessions.mockImplementation(async (_: unknown, workspaceId?: string) => ({
+      items: workspaceId === 'w-2' ? [] : [ROW], hasMore: false,
+    }))
+    render(<App />)
+    expect(await screen.findByText('empty-chat')).toBeTruthy()
+    expect(screen.getByText('other')).toBeTruthy()
+    expect(new URLSearchParams(location.search).get('workspace')).toBe('w-2')
+    expect(new URLSearchParams(location.search).get('debug')).toBe('1')
+    expect(new URLSearchParams(location.search).get('session')).toBeNull()
+  })
+
+  it('通知只指定会话时打开目标并补工作区，不能跳到最新会话', async () => {
+    window.history.replaceState(null, '', '/?session=s-notice')
+    host.listWorkspaces.mockResolvedValue([WORKSPACE, { ...OTHER_WORKSPACE, sessionIds: ['s-notice'] }])
+    host.listSessions.mockResolvedValue({ items: [ROW, { ...ROW, sessionId: 's-notice', updatedAt: 3,
+      projections: { values: { title: '通知指向的聊天' } } }], hasMore: false })
+    render(<App />)
+    expect(await screen.findByText('通知指向的聊天')).toBeTruthy()
+    expect(await screen.findByText('other')).toBeTruthy()
+    await waitFor(() => expect(new URLSearchParams(location.search).get('workspace')).toBe('w-2'))
+    expect(new URLSearchParams(location.search).get('session')).toBe('s-notice')
+  })
+
+  it('URL 指名会话且本地没有标题时，先打开再按会话 ID 补标题', async () => {
+    const pending = Promise.withResolvers<{ items: typeof ROW[]; hasMore: boolean }>()
+    host.listSessions.mockReturnValue(pending.promise)
+    window.history.replaceState(null, '', '/?workspace=w-1&session=s-deep')
+    render(<App />)
+    await screen.findByText('chat-ready')
+    pending.resolve({ items: [ROW, { ...ROW, sessionId: 's-deep', projections: { values: { title: '目标会话标题' } } }], hasMore: false })
+    await screen.findByText('目标会话标题')
+    expect(screen.queryByText('最近会话')).toBeNull()
+    expect(new URLSearchParams(window.location.search).get('session')).toBe('s-deep')
+  })
+
   it('URL 指名会话且本地有标题时，首帧直接进那个会话', async () => {
     api.logTail.mockResolvedValue({ rows: [], maxSeq: 0, hasMore: false })
     savePersistedList('w-1', {
@@ -283,7 +321,70 @@ describe('抽屉是唯一导航', () => {
     render(<App />)
     await waitFor(() => expect(screen.getByText('empty-chat')).toBeDefined())
     fireEvent.click(screen.getByRole('button', { name: 'start-session' }))
-    await waitFor(() => expect(host.prompt).toHaveBeenCalledWith('s-new', [{ type: 'text', text: '你好' }]))
+    await waitFor(() => expect(host.prompt).toHaveBeenCalledWith('s-new', [{ type: 'text', text: '你好' }], expect.any(String)))
+  })
+
+  it('首句受理失败后保留输入页，重试沿用新会话和同一条请求的身份', async () => {
+    host.listSessions.mockResolvedValue({ items: [], hasMore: false })
+    host.prompt.mockRejectedValueOnce(new Error('回执丢失'))
+    render(<App />)
+    await screen.findByText('empty-chat')
+    const send = () => fireEvent.click(screen.getByRole('button', { name: 'start-session' }))
+    await act(async () => { send() })
+    expect(host.prompt).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText('empty-chat')).not.toBeNull()
+    await act(async () => { send() })
+    expect(host.createSession).toHaveBeenCalledTimes(1)
+    expect(host.prompt).toHaveBeenCalledTimes(2)
+    expect(host.prompt.mock.calls[0]?.[2]).toEqual(expect.any(String))
+    expect(host.prompt.mock.calls[0]).toEqual(host.prompt.mock.calls[1])
+    expect(await screen.findByText('chat-ready')).toBeTruthy()
+  })
+
+  it('新建请求发出后切到设置，迟到的创建结果不可把读者拉回聊天', async () => {
+    const pending = Promise.withResolvers<{ sessionId: string }>()
+    host.createSession.mockReturnValue(pending.promise)
+    render(<App />)
+    await screen.findByText('chat-ready')
+    const open = () => fireEvent.click(screen.getByRole('button', { name: 'open-drawer' }))
+    open()
+    fireEvent.click(screen.getByRole('button', { name: /新建会话/ }))
+    open()
+    fireEvent.click(screen.getByRole('button', { name: /设置/ }))
+    await screen.findByText('settings-ready')
+    await act(async () => { pending.resolve({ sessionId: 's-late' }) })
+    expect(screen.queryByText('settings-ready')).not.toBeNull()
+    expect(host.prompt).not.toHaveBeenCalled()
+  })
+
+  it('切到空工作区时，全局补查不落到旧项目，抽屉不显示旧项目的会话', async () => {
+    host.listSessions.mockImplementation(async (_cursor: unknown, id?: string) => ({
+      items: id === 'w-2' ? [] : [{ ...ROW, cwd: WORKSPACE.path }], hasMore: false,
+    }))
+    render(<App />)
+    await screen.findByText('chat-ready')
+    fireEvent.click(screen.getByRole('button', { name: 'open-drawer' }))
+    fireEvent.click(screen.getByRole('button', { name: '切换工作区' }))
+    fireEvent.change(await screen.findByLabelText('搜索工作区'), { target: { value: 'other' } })
+    const choice = await screen.findByText('other')
+    await act(async () => { fireEvent.click(choice) })
+    await waitFor(() => expect(host.listSessions).toHaveBeenCalledWith(undefined, 'w-2'))
+    expect(screen.queryByText('empty-chat')).not.toBeNull()
+    expect(screen.queryByText('最近会话')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'open-drawer' }))
+    expect(await screen.findByText('这个工作区还没有会话')).toBeTruthy()
+    expect(screen.queryByText('最近会话')).toBeNull()
+  })
+
+  it('会话列表与补查都失败时结束加载并可原地重试', async () => {
+    host.listSessions.mockRejectedValue(new Error('连接失败'))
+    render(<App />)
+    await screen.findByText('empty-chat')
+    fireEvent.click(screen.getByRole('button', { name: 'open-drawer' }))
+    const retry = await screen.findByRole('button', { name: '重试读取会话' })
+    host.listSessions.mockResolvedValue({ items: [ROW], hasMore: false })
+    fireEvent.click(retry)
+    expect(await screen.findByText('最近会话')).toBeTruthy()
   })
 
   it('负断言：没有会话列表页 / 工作区页的路由入口', async () => {

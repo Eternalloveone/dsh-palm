@@ -47,6 +47,20 @@ function SnapshotHarness({ scope, initial = 0 }: { scope: string; initial?: numb
 }
 
 describe('useSessionState', () => {
+  it('旧回调不能覆盖后来的快照，切回同一会话也不能重放', () => {
+    const view = render(<SnapshotHarness scope="a" />)
+    const late = stateHandle!.set
+    act(() => { stateHandle!.set(11) })
+    view.rerender(<SnapshotHarness scope="b" initial={22} />)
+    act(() => { late(99) })
+    expect(stateHandle!.value).toBe(22)
+    view.rerender(<SnapshotHarness scope="a" />)
+    act(() => { late(value => value + 1) })
+    expect(stateHandle!.value).toBe(11)
+    view.rerender(<SnapshotHarness scope="b" initial={22} />)
+    expect(stateHandle!.value).toBe(22)
+  })
+
   it('同作用域内与 useState 一样：值保留，函数式更新拿到最新值', () => {
     const view = render(<Harness scope="s-1" />)
     act(() => { stateHandle!.set(1) })

@@ -204,6 +204,12 @@ export function DeliveryCard({
           </Button>
         )}
       </div>
+        {testsPassed !== undefined && Number.isFinite(testsPassed) && testsPassed > 0 && (
+          <div className="palm-test-result">
+            <span aria-hidden="true">✓</span>
+            <span><b>{countText(testsPassed)}</b> 测试通过</span>
+          </div>
+        )}
         {reason === undefined || reason === '' ? null : (
           <p className="palm-delivery-reason">{reason}</p>
         )}
@@ -242,9 +248,6 @@ export function DeliveryCard({
                 <b className="palm-delivery-del">−{countText(dels)}</b>
               </span>
             ) : null}
-            {testsPassed === undefined || testsPassed <= 0 ? null : (
-              <span className="palm-delivery-count"><b>{countText(testsPassed)}</b> 测试通过</span>
-            )}
             {commit === undefined ? null : (
               <span className="palm-delivery-commit">提交 {commit}{pushed === true ? ' · 已推送' : ''}</span>
             )}

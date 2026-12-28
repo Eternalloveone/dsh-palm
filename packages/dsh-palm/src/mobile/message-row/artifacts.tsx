@@ -31,7 +31,7 @@ import { ProcessGroup } from './process.tsx'
  * Consecutive tool parts merge into one artifact card (multi-file edits
  * stay a single card); tool parts without a diff view render nothing.
  */
-export function AssistantBody({ message, showToolCalls, forceOpen, focusedQuery, anchorQuery, focusExpand, sessionId, hostNow, hostNowMs, liveTurnStartAt, liveTurn, settled, hydrated, turnGoal, modelName, turnSteps }: {
+export function AssistantBody({ message, showToolCalls, forceOpen, focusedQuery, anchorQuery, focusExpand, sessionId, hostNow, hostNowMs, liveTurnStartAt, liveTurn, settled, hydrated, cachedOnly, turnGoal, modelName, turnSteps }: {
   message: RenderMessage
   showToolCalls: boolean
   forceOpen: boolean
@@ -53,6 +53,7 @@ export function AssistantBody({ message, showToolCalls, forceOpen, focusedQuery,
    * **缺省 = 已水合**：只有会话页知道水合进度，它显式传 false 时门才关上。
    */
   hydrated?: boolean
+  cachedOnly?: boolean
   /** 这一轮的目标（用户请求原文，由 ChatRows 按轮折出来）：任务头第二行。 */
   turnGoal?: string
   /** 模型名：任务头元信息行（拿不到就不显示）。 */
@@ -60,14 +61,8 @@ export function AssistantBody({ message, showToolCalls, forceOpen, focusedQuery,
   /** 这一轮的计划步数（计划快照可能只挂在收尾行上，由 ChatRows 回填）。 */
   turnSteps?: TaskSteps
 }) {
-  /**
-   * 结论资格（水合门的落点）：宿主快照到齐才许下**任何**结论 —— 在跑、停、完成都算。
-   * 以前这里无条件 `deriveTaskStatus(undefined, …)`：「不在跑 + 行上没有失败标记」被
-   * `processOutcome` 兜成 `ok` → 首帧画「已完成」，等宿主的「在跑」一到又改口「运行中」。
-   * 没资格时连 `running` 都不给（不给 = 状态机判 `unknown`），否则首帧先写「思考中」
-   * 再被改写成「已完成」，同样是把结论画两遍。过程条的行模型吃同一个资格。
-   */
-  const authority = hydrated !== false
+  // 只在宿主数据齐全时显示运行结论。离线缓存仍可查看正文、思考和操作记录。
+  const authority = !cachedOnly && hydrated !== false
   // 判据的第二行（第二行状态词）与头的状态词必须同源：[liveTurn] 也要进依赖，
   // 否则活跃轮次一变（turn/end 到了、下一轮开了）这一行的第二行不会重算。
   const model = useMemo(() => processModel(message, liveTurn, settled, authority), [message, liveTurn, settled, authority])
@@ -91,7 +86,7 @@ export function AssistantBody({ message, showToolCalls, forceOpen, focusedQuery,
   // 以前也会画一个静态头，卡面只剩一个「—」，等于在正文上方多留一行空壳。运行中与
   // 结论未知时保留这一行 —— 它是"这一轮还活着"的落点，也是实机测试认的标记。
   const showGroup = message.processCardOwner !== false
-    && (hasProcessRows || (message.turnStartAt !== undefined && running !== false))
+    && (hasProcessRows || (!cachedOnly && message.turnStartAt !== undefined && running !== false))
   // 锚点**只许变早**（真机 2026-11-02 / 11-03：重载后计时从 5分10秒 跳回 1分20秒，
   // 再从小往大长）。秒表现在只剩状态条一处，锚点一抖就是屏幕上的计时一抖。
   //
@@ -146,7 +141,7 @@ export function AssistantBody({ message, showToolCalls, forceOpen, focusedQuery,
   const answer = model.answer
   return (
     <>
-      {message.processCardOwner !== false && (
+      {message.processCardOwner !== false && (!cachedOnly || (!answer && !showGroup)) && (
         <TurnHeader
           kind={status.kind}
           {...(headerSteps === undefined ? {} : { steps: headerSteps })}

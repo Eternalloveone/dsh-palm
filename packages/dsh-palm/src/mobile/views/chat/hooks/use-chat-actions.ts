@@ -49,7 +49,7 @@ export function useChatActions(deps: ChatActionsDeps): {
   runCommand: (line: string) => Promise<void>
 } {
   const {
-    sessionId, mux, toast, setError, errorText, reloadTail, messagesRef,
+    sessionId, mux, toast, errorText, reloadTail, messagesRef,
     setRegenerateState, regenerateInFlightRef, regenerateHintShownRef, regenerateWatchdogRef,
   } = deps
 
@@ -96,26 +96,17 @@ export function useChatActions(deps: ChatActionsDeps): {
     const pending = window.setTimeout(() => {
       toast(`正在执行 ${line.trim().split(/\s+/)[0]}…`)
     }, SLOW_COMMAND_HINT_MS)
-    return sendCommand(sessionId, line).then(
-      (outcome) => {
-        window.clearTimeout(pending)
-        mux?.poke()
-        if (outcome.matched) {
-          // 成功不弹回执：命令卡就是回执。但失败必须说话。
-          if (outcome.kind === 'error' && outcome.text !== undefined && outcome.text !== '') {
-            toast(outcome.text)
-          }
-          reloadTail()
-          return
-        }
-        return prompt(sessionId, textParts(line)).then(() => { mux?.poke() })
-      },
-      (reason: unknown) => {
-        window.clearTimeout(pending)
-        setError(errorText(reason))
-      },
-    )
-  }, [sessionId, mux, reloadTail, setError, errorText, toast])
+    return sendCommand(sessionId, line).then(async outcome => {
+      if (!outcome.matched) throw new Error('当前会话没有这个命令或技能，已保留草稿')
+      if (outcome.kind === 'error') throw new Error(outcome.text || '命令执行失败，已保留草稿')
+      if (outcome.skill) await prompt(sessionId, textParts(line))
+      mux?.poke()
+      reloadTail()
+    }).catch((reason: unknown) => {
+      toast(errorText(reason))
+      throw reason
+    }).finally(() => { window.clearTimeout(pending) })
+  }, [sessionId, mux, reloadTail, errorText, toast])
 
   return { handleRegenerate, runCommand }
 }

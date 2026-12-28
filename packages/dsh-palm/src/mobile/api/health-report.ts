@@ -33,6 +33,7 @@ interface HealthNotifyView {
 
 /** 构建健康报告所需的依赖。 */
 export interface HealthReportDeps {
+  apiProxy?: Pick<import('../../api-proxy-types.ts').ApiProxy, 'capabilities'>
   notify?: HealthNotifyView
   diagnostics?: { snapshot: () => unknown[] }
 }
@@ -44,6 +45,7 @@ export interface HealthReport {
   frames: string[]
   methods: string[]
   checks: unknown[]
+  capabilities?: import('../../host-capabilities.ts').HostCapabilities
   push?: { subscriptions: number; delivery: DeliverySummaryView }
   now: number
 }
@@ -72,6 +74,7 @@ export function buildHealthReport(deps: HealthReportDeps, now: number = Date.now
     frames: [...MUX_FRAME_TYPES],
     methods: [...MOBILE_ALLOWLIST].sort(),
     checks: deps.diagnostics?.snapshot() ?? [],
+    ...(deps.apiProxy?.capabilities ? { capabilities: deps.apiProxy.capabilities() } : {}),
     ...(push !== undefined ? { push } : {}),
     now,
   }

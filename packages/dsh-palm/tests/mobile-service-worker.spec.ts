@@ -42,6 +42,7 @@ async function loadWorker(
   fetcher: (request: WorkerRequest) => Promise<Response>,
   cacheNames: string[] = [CACHE_NAME],
   windowClientUrls: string[] = [],
+  failure?: 'open' | 'match' | 'put',
 ): Promise<WorkerHarness> {
   const handlers = new Map<string, (event: never) => void>()
   const entries = new Map<string, Response>()
@@ -60,13 +61,22 @@ async function loadWorker(
       const key = cacheKey(input)
       entries.set(key, (await fetcher({ method: 'GET', mode: 'same-origin', url: key })).clone())
     },
-    match: async (input: unknown): Promise<Response | undefined> => entries.get(cacheKey(input))?.clone(),
-    put: async (input: unknown, response: Response): Promise<void> => { entries.set(cacheKey(input), response.clone()) },
+    match: async (input: unknown): Promise<Response | undefined> => {
+      if (failure === 'match') throw new Error('CacheStorage cannot read')
+      return entries.get(cacheKey(input))?.clone()
+    },
+    put: async (input: unknown, response: Response): Promise<void> => {
+      if (failure === 'put') throw new Error('quota exceeded')
+      entries.set(cacheKey(input), response.clone())
+    },
     keys: async () => [...entries.keys()].map(key => ({ url: key })),
     delete: async (input: unknown): Promise<boolean> => entries.delete(cacheKey(input)),
   }
   const caches = {
-    open: async (_name: string) => cache,
+    open: async (_name: string) => {
+      if (failure === 'open') throw new Error('CacheStorage disabled')
+      return cache
+    },
     keys: async () => [...cacheNames],
     delete: async (name: string): Promise<boolean> => { deleted.push(name); return true },
   }
@@ -130,6 +140,67 @@ async function loadWorker(
 }
 
 describe('mobile service worker', () => {
+  it.each(['open', 'match', 'put'] as const)('does not turn a healthy host into a blank page if cache.%s fails', async failure => {
+    const worker = await loadWorker(async () => new Response('fresh'), [], [], failure)
+    for (const path of ['/m/?session=s', '/m/mobile.js?v=1122aabb', '/m/mobile/shared-X.js', '/m/assets/app.css', '/m/boot-skin.js']) {
+      const response = await worker.dispatch({ method: 'GET', mode: path.includes('?session') ? 'navigate' : 'same-origin', url: ORIGIN + path })
+      expect(response?.status, path).toBe(200)
+      expect(await response?.text(), path).toBe('fresh')
+    }
+  })
+
+  it('returns a controlled unavailable response if neither network nor cache works', async () => {
+    const worker = await loadWorker(async () => { throw new Error('offline') }, [], [], 'open')
+    for (const path of ['/m/', '/m/mobile/shared-X.js', '/m/mobile.js']) {
+      expect((await worker.dispatch({ method: 'GET', mode: 'navigate', url: ORIGIN + path }))?.status).toBe(503)
+    }
+  })
+
+  it('never replaces a working shell with a server error during installation', async () => {
+    const worker = await loadWorker(async () => new Response('busy', { status: 503 }))
+    worker.setCached('/m/', new Response('good'))
+    await expect(worker.dispatchLifecycle('install')).rejects.toThrow('shell')
+    expect(worker.lifecycle.skipped).toBe(0)
+    expect(await worker.cached('/m/')?.text()).toBe('good')
+  })
+
+  it('precaches only this build’s local modules, including dynamic imports, on first visit', async () => {
+    const worker = await loadWorker(async request => {
+      const url = cacheKey(request)
+      if (url === ORIGIN + '/m/') return new Response('<script src="/m/mobile.js?v=abcdef12"></script>')
+      if (url.endsWith('mobile.js?v=abcdef12')) return new Response([
+        'import {h}from"./mobile/vendor-HASH.js";import "./mobile/shared-A_2.js";',
+        'await import(`./mobile/ChatView-b4ID.js`);import("./mobile/../api/token.js");',
+        'import("https://external.invalid/remote.js");import("./mobile/no.js?not-local");',
+      ].join(''))
+      return new Response('module')
+    })
+    await worker.dispatchLifecycle('install')
+    for (const path of ['/m/boot-skin.js', '/m/running-whale.png', '/m/mobile/vendor-HASH.js', '/m/mobile/shared-A_2.js', '/m/mobile/ChatView-b4ID.js']) {
+      expect(await worker.cached(path)?.text(), path).toBe('module')
+    }
+    for (const path of ['/m/api/token.js', '/m/mobile/no.js?not-local', 'https://external.invalid/remote.js']) {
+      expect(worker.cached(path)).toBeUndefined()
+    }
+  })
+
+  it('caches requested bundled skin art without caching arbitrary files or query strings', async () => {
+    let online = true
+    const worker = await loadWorker(async () => {
+      if (!online) throw new Error('offline')
+      return new Response('art', { headers: { 'content-type': 'image/jpeg' } })
+    })
+    const read = (path: string) => worker.dispatch({ method: 'GET', mode: 'same-origin', url: ORIGIN + path })
+    const path = '/m/skin-assets/maid-atelier/maid-stand.jpg'
+    expect(await (await read(path))?.text()).toBe('art')
+    online = false
+    expect(await (await read(path))?.text()).toBe('art')
+    for (const other of [path + '?query=1', path + '.html', '/m/skin-assets/other.js', '/m/api/example.jpg']) {
+      expect(await read(other)).toBeUndefined()
+      expect(worker.cached(other)).toBeUndefined()
+    }
+  })
+
   it('boots the cached shell when a navigation cannot reach the host (real offline)', async () => {
     // 审计 P1：导航只回 offline.html → 断网时缓存的会话完全打不开。
     // 现在：网络失败 → 缓存 shell（SPA 自己会显离线条 + 本地缓存）。

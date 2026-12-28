@@ -1,5 +1,5 @@
 /**
- * 会话日志尾部读取：从 session.v<N>.jsonl.zstd 里只解最后几帧。
+ * 会话日志尾部读取：按完整 zstd 帧或未压缩 JSONL 的完整行截取尾部。
  *
  * 该文件是裸拼接的 zstd 帧序列，帧外没有长度前缀也没有分隔符；每次 append 写一整帧
  * （一批以 \n 结尾的 JSONL 行）并 fsync，所以文件天然 append-only。想在手机上读
@@ -22,6 +22,10 @@ import { zstdDecompressSync } from 'node:zlib'
 const ZSTD_MAGIC = 0xfd2fb528
 const DEFAULT_WINDOW_BYTES = 4 * 1024 * 1024
 const DEFAULT_MAX_FRAMES = 64
+// Compressed tool output can expand hundreds of times. Bound both the scan
+// for a frame boundary and the decoded tail retained for parsing.
+const MAX_SCAN_BYTES = 16 * 1024 * 1024
+const MAX_DECODED_BYTES = 16 * 1024 * 1024
 /**
  * Block_Size 在规范里不超过 min(Window_Size, 128 KiB)。这里不还原 Window_Size，
  * 只用 128 KiB 这个全局上限：随机字节被误当成帧头时，块长几乎必然超过它。
@@ -50,10 +54,12 @@ export interface TailReadResult {
 }
 
 export interface TailReadOptions {
-  /** 最多往回读多少字节的尾部窗口（默认 4 MiB）。 */
+  /** 初始尾部窗口（默认 4 MiB，找不到边界时按倍数扩大）。 */
   windowBytes?: number
   /** 最多解多少帧（默认 64）。 */
   maxFrames?: number
+  /** A smaller UTF-8 byte budget, applied only at whole frame boundaries. */
+  maxDecodedBytes?: number
 }
 
 /** 一次 walk 的结果：end 只在 truncated 为 false 时可信。 */
@@ -160,9 +166,9 @@ function findMagic(buf: Buffer, from: number, limit: number): number {
  * 所以“能解压且末字节是换行”才把候选升级为可信起点。空帧正常写入端不会产生，同样
  * 按不可信处理。
  */
-function decodesToSessionLines(frame: Buffer): boolean {
+function decodesToSessionLines(frame: Buffer, maxOutputLength: number): boolean {
   try {
-    const decoded = zstdDecompressSync(frame)
+    const decoded = zstdDecompressSync(frame, { maxOutputLength })
     return decoded.length > 0 && decoded[decoded.length - 1] === 0x0a
   } catch {
     return false
@@ -197,7 +203,7 @@ function walkChain(window: Buffer, start: number, limit: number): Chain | null {
 }
 
 /** 在窗口里正向找第一个“结构合法且解压结果像会话日志”的帧，再从它顺序走到底。 */
-function findChain(window: Buffer): Chain | null {
+function findChain(window: Buffer, budget: number): Chain | null {
   const limit = window.length
   let scan = 0
   while (scan + 4 <= limit) {
@@ -207,7 +213,7 @@ function findChain(window: Buffer): Chain | null {
     if (
       first !== null
       && !first.truncated
-      && decodesToSessionLines(window.subarray(candidate, first.end))
+      && decodesToSessionLines(window.subarray(candidate, first.end), budget)
     ) {
       const chain = walkChain(window, candidate, limit)
       if (chain !== null) return chain
@@ -228,6 +234,30 @@ async function readWindow(handle: FileHandle, start: number, length: number): Pr
     filled += bytesRead
   }
   return buffer
+}
+
+/** One extra byte on the left distinguishes a whole first line from a UTF-8 fragment. */
+function plainTail(window: Buffer, offset: number, size: number, maxFrames: number, lookBehind: boolean): TailReadResult | undefined {
+  const first = lookBehind ? window.indexOf(0x0a) + 1 : 0
+  if (lookBehind && !first) return undefined
+  let end = window.length
+  const lastLF = window.lastIndexOf(0x0a)
+  if (lastLF < end - 1) {
+    // A final newline is optional. Never promote a partially appended event.
+    try { JSON.parse(window.toString('utf8', lastLF + 1)) } catch { end = lastLF + 1 }
+  }
+  if (first >= end) return undefined
+  let start = end
+  let frames = 0
+  while (start > first && frames < maxFrames) {
+    const before = start - (window[start - 1] === 0x0a ? 2 : 1)
+    start = before < first ? first : Math.max(first, window.lastIndexOf(0x0a, before) + 1)
+    frames++
+  }
+  return {
+    text: window.toString('utf8', start, end), frames, size,
+    from: offset + start, to: offset + end, tornTail: end < window.length,
+  }
 }
 
 /**
@@ -254,39 +284,49 @@ export async function readSessionLogTail(
       ? Math.floor(maxFramesOption)
       : DEFAULT_MAX_FRAMES
 
+    const plain = path.endsWith('.jsonl')
+    const requested = Math.floor(options.maxDecodedBytes ?? MAX_DECODED_BYTES)
+    const budget = requested > 0 ? Math.min(requested, MAX_DECODED_BYTES) : MAX_DECODED_BYTES
+    const scanLimit = plain ? Math.min(size, budget) : Math.min(size, MAX_SCAN_BYTES)
     for (;;) {
-      const windowSize = Math.min(windowBytes, size)
+      const windowSize = Math.min(windowBytes, scanLimit)
       const windowStart = size - windowSize
+      if (plain) {
+        const lookBehind = windowStart > 0
+        const offset = lookBehind ? windowStart - 1 : 0
+        const bytes = await readWindow(handle, offset, size - offset)
+        const tail = plainTail(bytes, offset, size, maxFrames, lookBehind)
+        if (tail) return tail
+        if (windowSize === scanLimit) throw new Error(`no complete JSONL line in session tail budget: ${path}`)
+        windowBytes *= 2
+        continue
+      }
       const window = await readWindow(handle, windowStart, windowSize)
-      const chain = findChain(window)
+      const chain = findChain(window, budget)
 
       if (chain !== null) {
         // 只解最后 maxFrames 帧：先按帧边界切片，再逐帧解压。帧边界一定是行边界，
         // 所以逐帧 toString('utf8') 不会把多字节字符切断。
         const firstKept = Math.max(0, chain.starts.length - maxFrames)
-        const keptStarts = chain.starts.slice(firstKept)
-        const keptEnds = chain.ends.slice(firstKept)
-        const firstRel = keptStarts[0]
-        const lastRel = keptEnds[keptEnds.length - 1]
-        if (firstRel === undefined || lastRel === undefined) {
-          throw new Error(`session log has no readable frame: ${path}`)
-        }
-
+        let remaining = budget
         const parts: string[] = []
-        for (let index = 0; index < keptStarts.length; index += 1) {
-          const frameStart = keptStarts[index]
-          const frameEnd = keptEnds[index]
-          if (frameStart === undefined || frameEnd === undefined) {
-            throw new Error(`session log frame boundary is inconsistent: ${path}`)
+        // Newest first. An oversized latest frame must fall back to host
+        // history, never make stale data look like the current tail.
+        for (let i = chain.starts.length - 1; i >= firstKept && remaining > 0; i--) {
+          try {
+            const decoded = zstdDecompressSync(window.subarray(chain.starts[i], chain.ends[i]), { maxOutputLength: remaining })
+            remaining -= decoded.length
+            parts.push(decoded.toString('utf8'))
+          } catch (error) {
+            if (parts.length && (error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') break
+            throw error
           }
-          parts.push(zstdDecompressSync(window.subarray(frameStart, frameEnd)).toString('utf8'))
         }
-
         return {
-          text: parts.join(''),
-          frames: keptStarts.length,
-          from: windowStart + firstRel,
-          to: windowStart + lastRel,
+          text: parts.reverse().join(''),
+          frames: parts.length,
+          from: windowStart + chain.starts[chain.starts.length - parts.length]!,
+          to: windowStart + chain.ends.at(-1)!,
           size,
           tornTail: chain.tornTail,
         }
@@ -294,8 +334,8 @@ export async function readSessionLogTail(
 
       // 窗口里连一个可信帧起点都没有：窗口起点落在超长帧内部，或窗口比一帧还小。
       // 翻倍重试；整文件都试过仍无解才算失败，绝不返回空结果。
-      if (windowStart === 0) throw new Error(`no complete zstd frame found in session log: ${path}`)
-      windowBytes = Math.min(size, windowBytes * 2)
+      if (windowSize === scanLimit) throw new Error(`no complete zstd frame in session tail budget: ${path}`)
+      windowBytes *= 2
     }
   } finally {
     await handle.close()

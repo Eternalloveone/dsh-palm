@@ -27,7 +27,7 @@ export async function agentPresetList(ctx: RosterHandlerContext): Promise<unknow
     return wrap(rpcId, cached.response)
   }
   const response = await apiProxy.agentPresets.list(request as never)
-  processState.agentPresetTtlCache = { at: Date.now(), proxy: apiProxy, response }
+  if (response.result?.ok === true) processState.agentPresetTtlCache = { at: Date.now(), proxy: apiProxy, response }
   return wrap(rpcId, response)
 }
 

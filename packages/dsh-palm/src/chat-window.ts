@@ -46,10 +46,11 @@
  *   desktop client applies).
  */
 
-import type { ApiProxy } from './api-proxy-types'
+import type { ApiProxy, HistoryCut } from './api-proxy-types'
 import type { RpcRequest } from './api-proxy-types'
 import { RpcId } from './api-proxy-types'
-import { EventFolder, coalesceTurnMessages, foldTodoEvent, foldTodoSnapshot, lastOpenTurnStartTime } from './mobile/render/messages.ts'
+import { HistoryToolResults } from './history-tool-results.ts'
+import { EventFolder, coalesceTurnMessages, foldTodoEvent, foldTodoSnapshot, isInvisibleUserRow, lastOpenTurnStartTime } from './mobile/render/messages.ts'
 
 /** 一页事件里最新的一条的时间；没有带时间的就返回 undefined（不知道，不当成"结束了"）。 */
 function newestEventTime(events: readonly WireEvent[]): number | undefined {
@@ -86,14 +87,14 @@ export const WINDOW_REVALIDATE_MS = 2000
 export const TURN_ANCHOR_PEEK_MESSAGES = 16
 
 /** One host history page as the window service sees it (post-envelope mapping). */
-export interface ChatHistoryPage {
+export interface ChatHistoryPage extends HistoryCut {
   readonly events: ReadonlyArray<{ readonly event: WireEvent; readonly view?: unknown }>
   readonly hasMore: boolean
   readonly projections?: SessionProjectionsBlock
 }
 
 /** One folded page served to the phone. */
-export interface ChatPage {
+export interface ChatPage extends HistoryCut {
   /** Folded message rows (never coalesced — the surface coalesces at render time). */
   rows: RenderMessage[]
   /** Event-seq watermark of the page's source window (replay floor). */
@@ -144,11 +145,17 @@ export type ChatHistoryFetcher = (
   maxMessages: number,
   /** Bypass the adapter's cursor TTL: the read must end at the current log. */
   fresh?: boolean,
+  throughSeq?: number,
 ) => Promise<ChatHistoryPage>
 
 /** One window: the live fold plus its metadata. */
-interface Window {
+interface Window extends HistoryCut {
+  /** Largest tail request folded at this cut. Short complete responses must stay cacheable. */
+  requestedRows: number
+  gapUntil?: number
+  turnBoundary?: ChatPage['turnBoundary']
   folder: EventFolder
+  firstSeq: number
   maxSeq: number
   hasMore: boolean
   /** Projection-equivalent todo state (host turn-boundary rules folded in;
@@ -163,6 +170,14 @@ interface Window {
   lastAccessedAt: number
   /** Last time this window was verified against the log (revalidation clock). */
   verifiedAt: number
+  revalidating?: { rows: number; read: Promise<void> }
+}
+
+interface Opening {
+  read: Promise<Window>
+  events: WireEvent[]
+  projections: Map<string, { seq: number; value: unknown }>
+  overflow?: boolean
 }
 
 /**
@@ -170,26 +185,22 @@ interface Window {
  * tail/earlier pages (exactly the pagination the desktop uses).
  */
 export function defaultChatHistoryFetcher(apiProxy: ApiProxy): ChatHistoryFetcher {
-  return async (sessionId, beforeSeq, maxMessages, fresh) => {
-    const request: RpcRequest<{ sessionId: string; beforeSeq?: number; maxMessages: number; fresh?: boolean }> = {
+  return async (sessionId, beforeSeq, maxMessages, fresh, throughSeq) => {
+    const request: RpcRequest<{ sessionId: string; beforeSeq?: number; maxMessages: number; fresh?: boolean; throughSeq?: number }> = {
       rpcId: RpcId('mobile-chat-window'),
       payload: {
         sessionId,
         maxMessages,
         ...(beforeSeq === undefined ? {} : { beforeSeq }),
         ...(fresh === true ? { fresh: true } : {}),
+        ...(throughSeq === undefined ? {} : { throughSeq }),
       },
     }
-    const response = await apiProxy.sessions.history(request as never)
+    const response = await apiProxy.sessions.history(request)
     if (!response.result.ok) {
       throw new Error(response.result.error.message)
     }
-    const value = response.result.value
-    return {
-      events: value.events,
-      hasMore: value.hasMore,
-      ...(value.projections === undefined ? {} : { projections: value.projections }),
-    }
+    return response.result.value
   }
 }
 
@@ -218,9 +229,10 @@ export function withLogTurnBoundaries(
     { lines: ReadonlyArray<{ event: Record<string, unknown> & { seq?: number } }> } | undefined
   >,
 ): ChatHistoryFetcher {
-  return async (sessionId, beforeSeq, maxMessages, fresh) => {
-    const page = await inner(sessionId, beforeSeq, maxMessages, fresh)
-    if (beforeSeq !== undefined) return page
+  return async (sessionId, beforeSeq, maxMessages, fresh, throughSeq) => {
+    const page = await inner(sessionId, beforeSeq, maxMessages, fresh, throughSeq)
+    // events includes every durable boundary at the selected cut. A later disk read could close a future turn.
+    if (beforeSeq !== undefined || page.source === 'events') return page
     try {
       const tail = await readTail(sessionId, { maxFrames: BOUNDARY_TAIL_FRAMES })
       const present = new Set(page.events.map(entry => entry.event.seq))
@@ -230,7 +242,7 @@ export function withLogTurnBoundaries(
         if (type !== 'turn/start' && type !== 'turn/end') continue
         const seq = line.event.seq
         if (typeof seq !== 'number') continue
-        if (present.has(seq)) continue
+        if (present.has(seq) || (page.throughSeq !== undefined && seq > page.throughSeq)) continue
         present.add(seq)
         extra.push({ event: line.event as unknown as WireEvent })
       }
@@ -254,7 +266,7 @@ export function withLogTurnBoundaries(
 }
 
 /** Wrap a raw history event entry in the mobile WireEvent envelope (view rides beside). */
-function toWireEvent(entry: { event: WireEvent; view?: unknown }): WireEvent {
+export function toWireEvent(entry: { event: WireEvent; view?: unknown }): WireEvent {
   return entry.view === undefined ? entry.event : { ...entry.event, view: entry.view }
 }
 
@@ -266,7 +278,12 @@ function toWireEvent(entry: { event: WireEvent; view?: unknown }): WireEvent {
  * 就会指到一段屏幕上不存在的文字。翻页要按回合边界切。
  */
 function isTurnBoundaryEvent(event: WireEvent): boolean {
-  return event.type === 'turn/start' || event.type === 'user/message'
+  if (event.type !== 'user/message') return event.type === 'turn/start'
+  // A context injection between steps is transparent to the renderer. The
+  // same distinction must hold when aligning an older page or search cut.
+  const data = event.data as { source?: { kind?: unknown } } | null
+  const sourceKind = data?.source?.kind
+  return typeof sourceKind !== 'string' || !isInvisibleUserRow({ kind: 'user', sourceKind })
 }
 
 /** 往前补读的次数上限：对不齐也要在一次翻页里收手，别把 loadOlder 拖成 N 次读。 */
@@ -280,13 +297,62 @@ function turnNumberOf(event: WireEvent): number | undefined {
   return typeof turn === 'number' && Number.isFinite(turn) ? turn : undefined
 }
 
-/**
- * Bounded, mux-fed chat-window cache. All methods are synchronous-except-the-
- * log-read: a window hit serves from memory; only a cold window (or an
- * older-page read) touches the injected history fetcher.
- */
+/** The same turn boundaries and history cut drive both the screen and the index.
+ * A screen can display its intact suffix while the index must retry an incomplete read. */
+export async function fetchAlignedHistory(
+  fetchPage: ChatHistoryFetcher, sessionId: string, beforeSeq: number | undefined, maxRows: number,
+  fresh?: boolean, throughSeq?: number, mode: 'view' | 'index' = 'view',
+): Promise<ChatHistoryPage> {
+  let page = await fetchPage(sessionId, beforeSeq, maxRows, fresh, throughSeq)
+  const strict = mode === 'index'
+  if (strict && (page.stale || !Array.isArray(page.events)
+    || (throughSeq !== undefined && page.throughSeq !== throughSeq))) throw new Error('invalid search history')
+  for (let attempt = 0; attempt < TURN_ALIGN_MAX_READS; attempt++) {
+    const first = page.events[0]?.event
+    if (!first || isTurnBoundaryEvent(first) || typeof first.seq !== 'number') break
+    if ((page.source === 'events' || strict) && !page.hasMore) break
+    const seq = first.seq
+    // Small opens can land hundreds of events into a tool-heavy turn. Widen
+    // subsequent peeks, keeping the same cut, request count and per-read cap.
+    const count = page.source === 'events' && attempt > 0
+      ? Math.min(READ_CHAT_MAX_ROWS, Math.max(maxRows, TURN_ANCHOR_PEEK_MESSAGES) * 2 ** attempt)
+      : maxRows
+    const request = fetchPage(sessionId, seq, count, fresh, page.throughSeq)
+    const older = strict ? await request : await request.catch(() => undefined)
+    if (!older || older.stale || !older.events.length
+      || (page.throughSeq !== undefined && older.throughSeq !== page.throughSeq)
+      || (page.source === 'events' && (older.source !== 'events' || older.events.at(-1)?.event.seq !== seq - 1))) {
+      if (strict) throw new Error('incomplete search history alignment')
+      break
+    }
+    const earlier = older.events.every(item => Number.isSafeInteger(item.event.seq) && item.event.seq < seq)
+    if (!earlier) {
+      if (strict) throw new Error('non-decreasing search history cursor')
+      break
+    }
+    // An SDK page need not start at the turn boundary. Keep the entire
+    // requested page plus just its missing prefix. Earlier turns remain
+    // reachable using the first retained seq as the exclusive cursor.
+    if (page.source === 'events' && older.hasMore) {
+      const start = older.events.findLastIndex(entry => entry.event.type === 'turn/start')
+      if (start >= 0) return { ...page, events: [...older.events.slice(start), ...page.events], hasMore: true }
+    }
+    const events = [...older.events, ...page.events].sort((a, b) => a.event.seq - b.event.seq)
+    page = { ...page, events, hasMore: older.hasMore }
+  }
+  return page
+}
+
+function boundaryOf(events: readonly WireEvent[]): ChatPage['turnBoundary'] {
+  const last = events.findLast(event => event.type === 'turn/start' || event.type === 'turn/end')
+  if (!last || (last.type !== 'turn/start' && last.type !== 'turn/end')) return undefined
+  return { type: last.type, seq: last.seq, ...(typeof last.time === 'number' ? { time: last.time } : {}) }
+}
+
 export class ChatWindowService {
+  private readonly toolResults = new HistoryToolResults()
   private readonly windows = new Map<string, Window>()
+  private readonly openings = new Map<string, Opening>()
 
   constructor(private readonly fetchHistoryPage: ChatHistoryFetcher) {}
 
@@ -295,54 +361,17 @@ export class ChatWindowService {
     return this.windows.size
   }
 
-  /**
-   * 取一页历史，并把页首对齐到回合开头。
-   *
-   * 宿主历史页按「条数」切，切点可能落在一轮（turn）中间：这一页折出来的第一行
-   * 就是「半截回合」——只有后半段步骤。窗口按页预折叠、搜索索引按页建文档，两边
-   * 都会把这个半截行当真，于是同一轮在索引里和在屏幕上长得不一样（真机：一条命中
-   * 的正文只存在于索引里，落地的卡上一个高亮都没有）。往前补读到 turn/start 或
-   * 用户消息为止，切点就固定在回合边界上，索引与渲染共用同一份折叠。
-   */
-  private async fetchAlignedPage(
-    sessionId: string,
-    beforeSeq: number | undefined,
-    maxRows: number,
-    fresh?: boolean,
-  ): Promise<ChatHistoryPage> {
-    let page = await this.fetchHistoryPage(sessionId, beforeSeq, maxRows, fresh)
-    for (let attempt = 0; attempt < TURN_ALIGN_MAX_READS; attempt += 1) {
-      const oldest = page.events[0]
-      if (oldest === undefined) break
-      const first = toWireEvent(oldest)
-      if (isTurnBoundaryEvent(first)) break
-      const seq = first.seq
-      if (typeof seq !== 'number') break
-      const older = await this.fetchHistoryPage(sessionId, seq, maxRows, fresh).catch(() => undefined)
-      if (older === undefined || older.events.length === 0) break
-      // 补读必须真的更早：游标若被当成「含端点」，同一段会被重复读三遍。
-      const olderMax = older.events.reduce((max, item) => {
-        const at = item.event.seq
-        return typeof at === 'number' && at > max ? at : max
-      }, -1)
-      if (olderMax < 0 || olderMax >= seq) break
-      const merged = [...older.events, ...page.events].sort((left, right) => {
-        const a = typeof left.event.seq === 'number' ? left.event.seq : Number.MAX_SAFE_INTEGER
-        const b = typeof right.event.seq === 'number' ? right.event.seq : Number.MAX_SAFE_INTEGER
-        return a - b
-      })
-      page = {
-        events: merged,
-        hasMore: older.hasMore,
-        ...(page.projections === undefined ? {} : { projections: page.projections }),
-      }
-    }
-    return page
-  }
-
   /** Drop every window (tests; the service is otherwise process-lifetime). */
   clear(): void {
     this.windows.clear()
+    this.openings.clear()
+    this.toolResults.clear()
+  }
+
+  private pageEvents(sessionId: string, page: ChatHistoryPage): WireEvent[] {
+    const events = page.events.map(toWireEvent)
+    return page.source === 'events' && page.throughSeq !== undefined && !page.stale
+      ? this.toolResults.project(sessionId, events, page.throughSeq) : events
   }
 
   /**
@@ -353,17 +382,59 @@ export class ChatWindowService {
    * tail reads serve memory, revalidating against the log at most once per
    * {@link WINDOW_REVALIDATE_MS}.
    */
-  async tail(sessionId: string, maxRows: number): Promise<ChatPage> {
+  async tail(sessionId: string, maxRows: number, force = false): Promise<ChatPage> {
     const existing = this.windows.get(sessionId)
     if (existing !== undefined) {
       existing.lastAccessedAt = Date.now()
-      if (Date.now() - existing.verifiedAt >= WINDOW_REVALIDATE_MS) {
-        await this.revalidate(sessionId, existing, maxRows)
-      }
-      return pageOf(existing, maxRows)
+      return this.serve(sessionId, existing, maxRows, force)
     }
-    const page = await this.fetchAlignedPage(sessionId, undefined, maxRows, true)
-    return await this.installWindow(sessionId, page, maxRows)
+    let opening = this.openings.get(sessionId)
+    if (!opening) {
+      opening = {
+        events: [], projections: new Map(),
+        read: fetchAlignedHistory(this.fetchHistoryPage, sessionId, undefined, maxRows, true)
+          .then(page => this.buildWindow(sessionId, page, maxRows)),
+      }
+      this.openings.set(sessionId, opening)
+    }
+    try {
+      const window = await opening.read
+      if (this.openings.get(sessionId) === opening) {
+        this.windows.set(sessionId, window)
+        if (this.windows.size > WINDOW_LIMIT) this.evictLeastRecent()
+        for (const event of opening.events.sort((a, b) => a.seq - b.seq)) this.applyEvent(sessionId, window, event)
+        for (const [key, frame] of [...opening.projections].sort((a, b) => a[1].seq - b[1].seq)) {
+          this.handleProjection(sessionId, key, frame.value, frame.seq)
+        }
+        if (opening.overflow || window.gapUntil !== undefined) {
+          window.stale = true
+          await this.revalidate(sessionId, window, maxRows)
+        }
+        this.trimRows(window)
+      }
+      return this.serve(sessionId, window, maxRows, false)
+    } finally {
+      if (this.openings.get(sessionId) === opening) this.openings.delete(sessionId)
+    }
+  }
+
+  private async serve(sessionId: string, window: Window, maxRows: number, force: boolean): Promise<ChatPage> {
+    const needsMore = () => window.hasMore && window.requestedRows < maxRows
+      && window.folder.snapshot().length < maxRows
+    // A small concurrent read can share its opening but cannot cap a larger caller.
+    while (window.revalidating) {
+      const pending = window.revalidating
+      await pending.read
+      if (pending.rows >= maxRows || !needsMore()) return pageOf(window, maxRows)
+    }
+    const expand = needsMore()
+    if (expand || force || Date.now() - window.verifiedAt >= WINDOW_REVALIDATE_MS) {
+      const read = this.revalidate(sessionId, window, maxRows, expand)
+        .finally(() => { delete window.revalidating })
+      window.revalidating = { rows: maxRows, read }
+      await read
+    }
+    return pageOf(window, maxRows)
   }
 
   /**
@@ -384,15 +455,34 @@ export class ChatWindowService {
    * A failed read must not damage a good window: it only defers to the next
    * revalidation.
    */
-  private async revalidate(sessionId: string, window: Window, maxRows: number): Promise<void> {
+  private async revalidate(sessionId: string, window: Window, maxRows: number, expand = false): Promise<void> {
     let page: ChatHistoryPage
     try {
-      page = await this.fetchHistoryPage(sessionId, undefined, maxRows, true)
+      page = expand
+        ? await fetchAlignedHistory(this.fetchHistoryPage, sessionId, undefined, maxRows, true)
+        : await this.fetchHistoryPage(sessionId, undefined, maxRows, true)
+      if (expand && !page.stale) {
+        const wider = await this.buildWindow(sessionId, page, maxRows)
+        // Recheck after every asynchronous read. Live events, projections and a
+        // concurrent prepend may have advanced the resident window in the meantime.
+        if (wider.maxSeq >= window.maxSeq && wider.firstSeq <= window.firstSeq
+          && wider.folder.snapshot().length >= window.folder.snapshot().length
+          && (window.gapUntil === undefined || wider.maxSeq >= window.gapUntil)) {
+          const live = window.projections
+          if (live && (!wider.projections || live.asOfSeq > wider.projections.asOfSeq)) wider.projections = live
+          Object.assign(window, wider)
+          window.stale = false
+          delete window.gapUntil
+          this.trimRows(window)
+          return
+        }
+      }
     } catch {
+      window.stale = true
       window.verifiedAt = Date.now()
       return
     }
-    const events = page.events.map(toWireEvent)
+    const events = this.pageEvents(sessionId, page)
     const fresh = new EventFolder()
     fresh.fold(events)
     if (fresh.lastSeq > window.maxSeq) {
@@ -404,17 +494,26 @@ export class ChatWindowService {
         // new window loses its elapsed time (turn/end carries no duration).
         fresh.adoptAnchors(window.folder)
         window.folder = fresh
+        window.requestedRows = maxRows
+        window.firstSeq = oldest
         window.todo = foldTodoSnapshot(events)
         window.turnStartAt = lastOpenTurnStartTime(events)
         window.lastEventAt = newestEventTime(events)
+        window.turnBoundary = boundaryOf(events)
       } else {
-        for (const event of events) this.applyEvent(window, event)
+        for (const event of events) this.applyEvent(sessionId, window, event)
       }
       window.maxSeq = window.folder.lastSeq
       window.hasMore = page.hasMore
+      window.source = page.source
+      window.throughSeq = page.throughSeq
       this.trimRows(window)
     }
-    if (page.projections !== undefined) window.projections = page.projections
+    if (page.projections && (!window.projections || page.projections.asOfSeq >= window.projections.asOfSeq)) {
+      window.projections = page.projections
+    }
+    if (window.gapUntil !== undefined && window.maxSeq >= window.gapUntil) delete window.gapUntil
+    window.stale = window.gapUntil !== undefined
     window.verifiedAt = Date.now()
   }
 
@@ -424,23 +523,34 @@ export class ChatWindowService {
    * session converge without re-reading the older page).
    */
   async before(sessionId: string, beforeSeq: number, maxRows: number): Promise<ChatPage> {
-    const page = await this.fetchAlignedPage(sessionId, beforeSeq, maxRows)
-    const events = page.events.map(toWireEvent)
-    const folder = new EventFolder()
-    folder.fold(events)
-    const rows = coalesceTurnMessages(folder.snapshot())
     const window = this.windows.get(sessionId)
-    if (window !== undefined) {
-      // Prepend keeps the live window continuous under the newer rows: the
-      // seam is exact (host pages never cut a message), so no re-fold of the
-      // window's own tail is needed.
-      window.folder.prepend(rows)
+    const cut = window && beforeSeq <= window.maxSeq + 1 ? window.throughSeq : undefined
+    const page = await fetchAlignedHistory(this.fetchHistoryPage, sessionId, beforeSeq, maxRows, false, cut)
+    const events = this.pageEvents(sessionId, page)
+    const folder = new EventFolder()
+    // Recover just the clock. A distant turn start must never move the
+    // history cursor past the steps between it and this page.
+    folder.fold(page.source === 'events' && page.hasMore && !page.stale
+      ? await this.withTurnAnchors(sessionId, events, page.throughSeq, true)
+      : events)
+    const rows = coalesceTurnMessages(folder.snapshot())
+    // Search may read an arbitrary part of the log. Only a page touching the
+    // current start can advance its cursor. A detached cut would hide the gap.
+    const first = window?.folder.snapshot()[0]
+    if (window && this.windows.get(sessionId) === window && first && rows.length > 0
+      && (page.source !== 'events' || events.at(-1)?.seq === beforeSeq - 1)
+      && beforeSeq >= window.firstSeq && beforeSeq <= first.seq) {
+      // Resident tail requests count individual rows. Only the older-page
+      // response may group steps into turns.
+      window.folder.prepend(folder.snapshot())
+      window.firstSeq = Math.min(window.firstSeq, events[0]?.seq ?? window.firstSeq)
       window.hasMore = page.hasMore
       window.lastAccessedAt = Date.now()
       this.trimRows(window)
     }
     return {
       rows,
+      ...(page.source ? { source: page.source, throughSeq: page.throughSeq } : {}),
       maxSeq: folder.lastSeq,
       // 空页永远没有"更早"：宿主对刚建出来的空会话也可能答 hasMore=true（窗口前面还有
       // session/start 之类的系统事件，却一行正文都没有），照抄出去就是手机上那个
@@ -458,8 +568,14 @@ export class ChatWindowService {
    */
   handleEvent(sessionId: string, event: WireEvent): void {
     const window = this.windows.get(sessionId)
-    if (window === undefined) return
-    this.applyEvent(window, event)
+    if (!window) {
+      const opening = this.openings.get(sessionId)
+      if (!opening) return
+      if (opening.events.length >= WINDOW_ROW_LIMIT * 2) opening.overflow = true
+      else opening.events.push(event)
+      return
+    }
+    this.applyEvent(sessionId, window, event)
     this.trimRows(window)
   }
 
@@ -468,14 +584,25 @@ export class ChatWindowService {
    * the window carries (watermark, open-turn anchor, projection-equivalent todo).
    * Idempotent by seq, so the live feed and a revalidation page may overlap.
    */
-  private applyEvent(window: Window, event: WireEvent): void {
+  private applyEvent(sessionId: string, window: Window, event: WireEvent): void {
+    if (!Number.isFinite(event.seq) || event.seq <= window.maxSeq) return
+    // Only events guarantees contiguous raw records. A missing seq must be read before advancing the fold.
+    if (window.source === 'events' && event.seq > window.maxSeq + 1) {
+      window.gapUntil = Math.max(event.seq, window.gapUntil ?? -1)
+      window.stale = true
+      window.verifiedAt = -Infinity
+      return
+    }
+    if (window.source === 'events' && event.surfaceOp) this.toolResults.remember(sessionId, event)
     window.folder.fold([event])
     window.maxSeq = window.folder.lastSeq
+    if (window.throughSeq !== undefined && Number.isSafeInteger(window.maxSeq)) window.throughSeq = window.maxSeq
     if (typeof event.time === 'number' && Number.isFinite(event.time)) {
       window.lastEventAt = window.lastEventAt === undefined ? event.time : Math.max(window.lastEventAt, event.time)
     }
     // Keep the open-turn anchor current for the turn clock (desktop parity):
     // a live boundary corrects it long before the phone opens the session.
+    if (event.type === 'turn/start' || event.type === 'turn/end') window.turnBoundary = boundaryOf([event])
     if (event.type === 'turn/start') {
       window.turnStartAt = typeof event.time === 'number' ? event.time : undefined
     } else if (event.type === 'turn/end') {
@@ -495,7 +622,11 @@ export class ChatWindowService {
    */
   handleProjection(sessionId: string, key: string, value: unknown, seq: number): void {
     const window = this.windows.get(sessionId)
-    if (window === undefined) return
+    if (!window) {
+      const pending = this.openings.get(sessionId)?.projections
+      if (pending && (pending.get(key)?.seq ?? -Infinity) <= seq) pending.set(key, { value, seq })
+      return
+    }
     const block = window.projections
     if (block !== undefined && block.asOfSeq > seq) return
     window.projections = {
@@ -545,28 +676,36 @@ export class ChatWindowService {
    * when the end finally arrives the anchor is already out of reach — the turn
    * that just finished forever reports no elapsed time.
    */
-  private async withTurnAnchors(sessionId: string, events: readonly WireEvent[]): Promise<WireEvent[]> {
+  private async withTurnAnchors(
+    sessionId: string, events: readonly WireEvent[], throughSeq?: number, fromEvents = false,
+  ): Promise<WireEvent[]> {
     let firstTurn: number | undefined
+    let peekMessages = TURN_ANCHOR_PEEK_MESSAGES
     const anchored = new Set<number>()
     for (const event of events) {
       const turn = turnNumberOf(event)
       if (turn === undefined) continue
       if (event.type === 'turn/start') anchored.add(turn)
       const isMessage = event.type === 'assistant/message' || event.type === 'assistant/chunk'
-      if (isMessage && firstTurn === undefined) firstTurn = turn
+      if (isMessage && firstTurn === undefined) {
+        firstTurn = turn
+        // In a long tool loop each step can include a reply and a result.
+        // Widen this one read without increasing the number of round trips.
+        const step = (event.data as { step?: unknown }).step
+        if (fromEvents && typeof step === 'number' && Number.isSafeInteger(step) && step > 1) {
+          peekMessages = Math.min(READ_CHAT_MAX_ROWS, Math.max(peekMessages, step * 2))
+        }
+      }
     }
     const oldest = events[0]?.seq
     if (firstTurn === undefined || anchored.has(firstTurn) || oldest === undefined) return [...events]
     try {
-      // A turn can own a long run of messages before its first assistant row,
-      // so the peek has to be wide enough to reach the boundary in one read:
-      // four messages stopped short of a real session's anchor, sixteen reached
-      // it. One read is the budget — a turn whose start sits further back keeps
-      // its blank clock rather than costing the open another round trip.
-      const older = await this.fetchHistoryPage(sessionId, oldest, TURN_ANCHOR_PEEK_MESSAGES)
+      const older = await this.fetchHistoryPage(sessionId, oldest, peekMessages, undefined, throughSeq)
+      if (older.stale || (fromEvents && (older.source !== 'events' || older.throughSeq !== throughSeq
+        || older.events.at(-1)?.event.seq !== oldest - 1))) return [...events]
       const anchors = older.events
         .map(toWireEvent)
-        .filter(event => event.type === 'turn/start' && turnNumberOf(event) === firstTurn)
+        .filter(event => event.type === 'turn/start' && event.seq < oldest && turnNumberOf(event) === firstTurn)
       return anchors.length === 0 ? [...events] : [...anchors, ...events]
     } catch {
       // A failed peek costs the elapsed time, never the window.
@@ -574,12 +713,17 @@ export class ChatWindowService {
     }
   }
 
-  private async installWindow(sessionId: string, page: ChatHistoryPage, maxRows: number): Promise<ChatPage> {
-    const events = await this.withTurnAnchors(sessionId, page.events.map(toWireEvent))
+  private async buildWindow(sessionId: string, page: ChatHistoryPage, requestedRows: number): Promise<Window> {
+    const events = await this.withTurnAnchors(sessionId, this.pageEvents(sessionId, page), page.throughSeq, page.source === 'events')
     const folder = new EventFolder()
     folder.fold(events)
     const window: Window = {
+      requestedRows,
       folder,
+      source: page.source,
+      throughSeq: page.throughSeq,
+      turnBoundary: boundaryOf(events),
+      firstSeq: page.events[0]?.event.seq ?? -1,
       maxSeq: folder.lastSeq,
       hasMore: page.hasMore,
       todo: foldTodoSnapshot(events),
@@ -589,10 +733,7 @@ export class ChatWindowService {
       lastAccessedAt: Date.now(),
       verifiedAt: Date.now(),
     }
-    this.windows.set(sessionId, window)
-    if (this.windows.size > WINDOW_LIMIT) this.evictLeastRecent()
-    this.trimRows(window)
-    return pageOf(window, maxRows)
+    return window
   }
 
   /** Head-trim a window past the row cap (oldest rows; the live feed survives). */
@@ -601,7 +742,10 @@ export class ChatWindowService {
     if (rows.length <= WINDOW_ROW_LIMIT) return
     // seed() rebuilds every index from the kept rows — no orphaned indexes
     // survive the trim, and the watermark stays (event feed, not rows).
-    window.folder.seed(rows.slice(-WINDOW_ROW_LIMIT))
+    const kept = rows.slice(-WINDOW_ROW_LIMIT)
+    window.firstSeq = kept[0]!.startSeq ?? kept[0]!.seq
+    window.folder.seed(kept, window.maxSeq)
+    window.hasMore = true
   }
 
   private evictLeastRecent(): void {
@@ -609,7 +753,10 @@ export class ChatWindowService {
     for (const [id, window] of this.windows) {
       if (oldest === undefined || window.lastAccessedAt < oldest.at) oldest = { id, at: window.lastAccessedAt }
     }
-    if (oldest !== undefined) this.windows.delete(oldest.id)
+    if (oldest !== undefined) {
+      this.windows.delete(oldest.id)
+      this.toolResults.clear(oldest.id)
+    }
   }
 }
 
@@ -620,9 +767,12 @@ function pageOf(window: Window, maxRows: number): ChatPage {
   return {
     rows: page,
     maxSeq: window.maxSeq,
+    ...(window.source ? { source: window.source, throughSeq: window.throughSeq } : {}),
+    ...(window.stale ? { stale: true } : {}),
+    ...(window.turnBoundary ? { turnBoundary: window.turnBoundary } : {}),
     // 契约：**空页不答「还有更早」**。零行的页上那个「加载更早」按钮点下去永远没东西，
     // 客户端只能靠这个字段判断（真机 2026-11-14：新建会话里顶着一个死按钮）。
-    hasMore: page.length > 0 && window.hasMore,
+    hasMore: page.length > 0 && (window.hasMore || rows.length > page.length),
     ...(window.todo === undefined ? {} : { todo: window.todo }),
     ...(window.projections === undefined ? {} : { projections: window.projections }),
     ...(window.turnStartAt !== undefined ? { turnStartAt: window.turnStartAt } : {}),

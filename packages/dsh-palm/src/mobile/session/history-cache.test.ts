@@ -5,6 +5,9 @@
  * covering exactly the operations the module performs.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { enqueuePrompt, flushOutbox, listOutbox, resetOutboxForTest } from '../platform/offline.ts'
+import { readCachedTail } from './cached-tail.ts'
+import { dropChatCache, saveChatCache } from './chat-cache.ts'
 import { CACHE_PAGE_VERSION, clearHistoryCache, isCurrentCacheEntry, isUsableCachedPage, loadCachedHistory, mergeCachedPage, saveCachedHistory } from './history-cache.ts'
 
 interface FakeRequest {
@@ -17,6 +20,20 @@ interface FakeRequest {
 class FakeObjectStore {
   data = new Map<string, unknown>()
   constructor(public keyPath: string) {}
+  indexNames = { contains: () => true }
+  index(): { getAllKeys: () => FakeRequest } {
+    return {
+      getAllKeys: () => {
+        const req: FakeRequest = {}
+        queueMicrotask(() => {
+          req.result = [...this.data.keys()].sort((a, b) =>
+            (this.data.get(a) as { savedAt: number }).savedAt - (this.data.get(b) as { savedAt: number }).savedAt)
+          req.onsuccess?.()
+        })
+        return req
+      },
+    }
+  }
   get(key: string): FakeRequest {
     const req: FakeRequest = {}
     queueMicrotask(() => { req.result = this.data.get(key); req.onsuccess?.() })
@@ -49,8 +66,12 @@ class FakeTransaction {
   onerror?: () => void
   onabort?: () => void
   constructor(private db: FakeDB, private storeName: string, public mode: string) {
-    // All store ops are synchronous in the fake; complete on a microtask.
-    queueMicrotask(() => this.oncomplete?.())
+    // Drain requests made by get/put success handlers before committing.
+    const drain = (n: number): void => queueMicrotask(() => {
+      if (n > 0) drain(n - 1)
+      else this.oncomplete?.()
+    })
+    drain(5)
   }
   objectStore(_name: string): FakeObjectStore {
     return this.db.stores.get(this.storeName)!
@@ -85,7 +106,7 @@ function installFakeIndexedDB(): FakeDB {
     const req = new FakeOpenRequest()
     queueMicrotask(() => {
       req.result = db
-      req.onupgradeneeded?.()
+      if (!db.stores.size) req.onupgradeneeded?.()
       req.onsuccess?.()
     })
     return req
@@ -104,11 +125,91 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  resetOutboxForTest()
   vi.useRealTimers()
   uninstallFakeIndexedDB()
 })
 
 describe('history-cache', () => {
+  it('uses newer local rows after an interrupted IDB write and keeps the overlapping older prefix', async () => {
+    installFakeIndexedDB()
+    const row = (seq: number) => ({ kind: 'user', id: 'm' + seq, seq, time: seq * 1000, text: String(seq) })
+    try {
+      await saveCachedHistory('interrupted', { rows: [row(1), row(2)], maxSeq: 2, hasMore: false })
+      saveChatCache('interrupted', [row(2), row(3)])
+      expect(await readCachedTail('interrupted')).toEqual({ rows: [row(1), row(2), row(3)], maxSeq: 3, hasMore: false })
+      saveChatCache('interrupted', [row(50)])
+      expect(await readCachedTail('interrupted')).toEqual({ rows: [row(50)], maxSeq: 50, hasMore: true })
+      saveChatCache('interrupted', [row(1)])
+      expect((await readCachedTail('interrupted'))?.maxSeq).toBe(2)
+    } finally {
+      dropChatCache('interrupted')
+    }
+  })
+  it('deletes the archive for one session and ignores a delayed save after deletion', async () => {
+    const { purgeArchivedSession } = await import('../platform/teardown.ts')
+    const { resetArchivedSessionIdsForTest } = await import('./list-persist.ts')
+    installFakeIndexedDB()
+    try {
+      await saveCachedHistory('one', { id: 1 })
+      await saveCachedHistory('two', { id: 2 })
+      await purgeArchivedSession('one')
+      await saveCachedHistory('one', { id: 'late' })
+      resetArchivedSessionIdsForTest()
+      expect(await loadCachedHistory('one')).toBeUndefined()
+      expect(await loadCachedHistory('two')).toEqual({ id: 2 })
+    } finally {
+      resetArchivedSessionIdsForTest()
+    }
+  })
+
+  it('returns in-memory drafts on the first successful outbox read, including persisted drafts', async () => {
+    const draft = { id: 'pending', text: 'during outage', sessionId: 's', queuedAt: 2 }
+    await enqueuePrompt(draft)
+    installFakeIndexedDB()
+    expect(await listOutbox()).toEqual([draft])
+    resetOutboxForTest()
+    expect(await listOutbox()).toEqual([draft])
+  })
+
+  it('rechecks the persisted claim when another tab starts sending the next item', async () => {
+    const db = installFakeIndexedDB()
+    for (const n of [1, 2]) await enqueuePrompt({ id: String(n), text: 'queued', sessionId: 's', queuedAt: n })
+    const sent: string[] = []
+    await flushOutbox(async e => {
+      sent.push(e.id)
+      const store = db.stores.get('outbox')!
+      const entry = store.data.get('2') as { sending?: boolean }
+      store.data.set('2', { ...entry, sending: true })
+    })
+    expect(sent).toEqual(['1'])
+    expect(await listOutbox()).toMatchObject([{ id: '2', sending: true }])
+  })
+
+  it('does not send corrupted or newly archived outbox records, even if the list was read earlier', async () => {
+    const { applyArchivedSessionIds, resetArchivedSessionIdsForTest } = await import('./list-persist.ts')
+    const db = installFakeIndexedDB()
+    const draft = { id: 'valid', sessionId: 's', text: 'ok', queuedAt: 1 }
+    await enqueuePrompt(draft)
+    await enqueuePrompt({ ...draft, id: 'later', sessionId: 'other', queuedAt: 2 })
+    const store = db.stores.get('outbox')!
+    store.data.set('bad-id', { ...draft, id: 'bad-id', sessionId: '' })
+    store.data.set('bad-text', { ...draft, id: 'bad-text', text: { payload: 'untrusted' } })
+    store.data.set('bad-confirm', { ...draft, id: 'bad-confirm', sending: 0 })
+    try {
+      expect((await listOutbox()).map(item => item.id)).toEqual(['valid', 'later'])
+      const sent: string[] = []
+      await flushOutbox(async item => {
+        sent.push(item.id)
+        applyArchivedSessionIds(['other'])
+      })
+      expect(sent).toEqual(['valid'])
+      await expect(enqueuePrompt({ ...draft, sessionId: 'other' })).rejects.toThrow()
+    } finally {
+      resetArchivedSessionIdsForTest()
+    }
+  })
+
   it('round-trips a tail page per session', async () => {
     installFakeIndexedDB()
     const page = { rows: [{ id: 'm-1' }], maxSeq: 5, hasMore: false }
@@ -134,6 +235,35 @@ describe('history-cache', () => {
     expect(await loadCachedHistory('s-54')).toEqual({ rows: [], maxSeq: 54, hasMore: false })
   })
 
+  it('does not deserialize other conversations on an ordinary tail write', async () => {
+    const db = installFakeIndexedDB()
+    await saveCachedHistory('a', { rows: [], maxSeq: 0 })
+    const all = vi.spyOn(db.stores.get('history')!, 'getAll')
+    await saveCachedHistory('b', { rows: [], maxSeq: 1 })
+    expect(all).not.toHaveBeenCalled()
+  })
+
+  it('merges inside a single readwrite transaction and never revives expired or incompatible pages', async () => {
+    const db = installFakeIndexedDB()
+    const page = (seq: number) => ({ rows: [{ seq }], maxSeq: seq })
+    await saveCachedHistory('s', page(1))
+    vi.advanceTimersByTime(25 * 60 * 60 * 1000)
+    await saveCachedHistory('s', page(2))
+    expect(await loadCachedHistory('s')).toEqual(page(2))
+    const store = db.stores.get('history')!
+    store.data.set('s', { key: 's', v: 1, savedAt: Date.now(), page: page(5) })
+    const tx = vi.spyOn(db, 'transaction')
+    await saveCachedHistory('s', page(3))
+    expect(tx.mock.calls).toEqual([['history', 'readwrite']])
+    expect(await loadCachedHistory('s')).toEqual(page(3))
+  })
+
+  it('does not restore the previous request clock sample or transient entry state', async () => {
+    installFakeIndexedDB()
+    await saveCachedHistory('s', { rows: [{ seq: 1 }], maxSeq: 2, serverNow: 100, entrySnapshot: { status: 'running' } })
+    expect(await loadCachedHistory('s')).toEqual({ rows: [{ seq: 1 }], maxSeq: 2 })
+  })
+
   it('clearHistoryCache drops every entry', async () => {
     installFakeIndexedDB()
     await saveCachedHistory('s-1', { rows: [], maxSeq: 0, hasMore: false })
@@ -153,7 +283,7 @@ describe('缓存合并只许变多（I3 单调）', () => {
   // 直接测纯函数：IndexedDB 那层是 best-effort 的通道（回环用例已在上面），
   // 这里要锁的是**合并规则本身**——它是"缓存被小页覆盖"的唯一防线。
   const page = (seqs: number[]) => ({
-    rows: seqs.map(seq => ({ seq, kind: 'assistant', id: `r-${seq}`, text: '' })),
+    rows: seqs.map(seq => ({ seq, kind: 'assistant', id: `r-${seq}`, text: '', time: seq })),
     maxSeq: Math.max(...seqs),
     hasMore: seqs[0] === 1,
   })
@@ -198,8 +328,8 @@ describe('缓存合并只许变多（I3 单调）', () => {
   it('同一行不同 seq 只留一份（保留 seq 大的那份）', () => {
     const cached = {
       rows: [
-        { seq: 118, turn: 3, step: 2, id: 'm-turn3-step2', kind: 'assistant' },
-        { seq: 119, turn: 3, step: 3, id: 'm-turn3-step3', kind: 'assistant' },
+        { seq: 118, turn: 3, step: 2, id: 'm-turn3-step2', kind: 'assistant', time: 1, text: 'a' },
+        { seq: 119, turn: 3, step: 3, id: 'm-turn3-step3', kind: 'assistant', time: 2, text: 'b' },
       ],
       maxSeq: 119,
       hasMore: false,
@@ -207,8 +337,8 @@ describe('缓存合并只许变多（I3 单调）', () => {
     const incoming = {
       rows: [
         // 同一行，宿主给了更大的 seq（流式早期写进缓存的是临时 seq）
-        { seq: 130, turn: 3, step: 2, id: 'm-turn3-step2', kind: 'assistant' },
-        { seq: 131, turn: 4, step: 1, id: 'm-turn4-step1', kind: 'assistant' },
+        { seq: 130, turn: 3, step: 2, id: 'm-turn3-step2', kind: 'assistant', time: 3, text: 'a+' },
+        { seq: 131, turn: 4, step: 1, id: 'm-turn4-step1', kind: 'assistant', time: 4, text: 'c' },
       ],
       maxSeq: 131,
       hasMore: false,
@@ -223,17 +353,41 @@ describe('缓存合并只许变多（I3 单调）', () => {
 
   it('交付卡与正文共享 seq 时不互相吞掉（按轮身份分家）', () => {
     const cached = {
-      rows: [{ seq: 199, kind: 'turn', turn: 5, id: 'card-5' }],
+      rows: [{ seq: 200, kind: 'turn', turn: 5, id: 'card-5', time: 2, text: '' }],
       maxSeq: 200,
       hasMore: false,
     }
     const incoming = {
-      rows: [{ seq: 200, kind: 'assistant', turn: 5, step: 4, id: 'body-5-4' }],
+      rows: [{ seq: 200, kind: 'assistant', turn: 5, step: 4, id: 'body-5-4', time: 2, text: 'body' }],
       maxSeq: 200,
       hasMore: false,
     }
     const merged = mergeCachedPage(cached, incoming)
     expect(merged.rows.map(row => (row as { id?: string }).id)).toEqual(['card-5', 'body-5-4'])
+  })
+
+  it('keeps paging available after truncation, even when the network reported a complete page', () => {
+    const large = { ...page(Array.from({ length: 150 }, (_, i) => i + 1)), hasMore: false }
+    expect(mergeCachedPage(undefined, large).hasMore).toBe(true)
+    expect(mergeCachedPage(page([1]), large).hasMore).toBe(true)
+  })
+
+  it('does not regress the latest body or paging flag when a slower, older read finishes', () => {
+    const latest = { ...page([7, 8]), hasMore: true }
+    latest.rows[0]!.text = 'final'
+    const merged = mergeCachedPage(latest, page([6, 7]))
+    expect(merged.rows.map(row => row.seq)).toEqual([6, 7, 8])
+    expect(merged.rows[1]!.text).toBe('final')
+    expect(merged.hasMore).toBe(true)
+  })
+
+  it('does not stitch disconnected slices together or let an old locate result replace the tail', () => {
+    const first = { ...page([1, 2, 3]), hasMore: false }
+    const tail = { ...page([499, 500, 501]), hasMore: true }
+    expect(mergeCachedPage(first, tail)).toEqual(tail)
+    expect(mergeCachedPage(tail, first)).toEqual(tail)
+    expect(mergeCachedPage(first, page([4, 5])).rows.map(row => row.seq)).toEqual([1, 2, 3, 4, 5])
+    expect(mergeCachedPage({ ...first, maxSeq: 498 }, tail).rows).toHaveLength(6)
   })
 })
 
@@ -244,7 +398,7 @@ describe('缓存合并只许变多（I3 单调）', () => {
  */
 describe('isUsableCachedPage：读端的第一道闸', () => {
   it('正常页放行', () => {
-    expect(isUsableCachedPage({ rows: [{ seq: 1 }], maxSeq: 1, hasMore: false })).toBe(true)
+    expect(isUsableCachedPage({ rows: [{ id: 'u1', kind: 'user', text: 'ok', time: 1, seq: 1 }], maxSeq: 1, hasMore: false })).toBe(true)
     expect(isUsableCachedPage({ rows: [], maxSeq: 0 })).toBe(true)
   })
 
@@ -257,10 +411,27 @@ describe('isUsableCachedPage：读端的第一道闸', () => {
     expect(isUsableCachedPage({ rows: [], maxSeq: Number.NaN })).toBe(false)
     expect(isUsableCachedPage({ rows: [1, 2], maxSeq: 2 })).toBe(false)
     expect(isUsableCachedPage({ rows: [null], maxSeq: 2 })).toBe(false)
+    expect(isUsableCachedPage({ rows: [{}], maxSeq: 2 })).toBe(false)
+    expect(isUsableCachedPage({ rows: [{ seq: 'bad' }], maxSeq: 2 })).toBe(false)
+    expect(isUsableCachedPage({ rows: [{ seq: 1, tools: {} }], maxSeq: 2 })).toBe(false)
+    expect(isUsableCachedPage({ rows: [{ seq: 1, text: 42 }], maxSeq: 2 })).toBe(false)
+    expect(isUsableCachedPage({ rows: [], maxSeq: 2, hasMore: 'yes' })).toBe(false)
   })
 
   it('空页可用（不算坏形状：可能只是上次什么都没存）', () => {
     expect(isUsableCachedPage({ rows: [], maxSeq: 0, hasMore: true })).toBe(true)
+  })
+
+  it('never feeds malformed rows and nested arrays into the renderer or merges them back', () => {
+    const row = { id: 'a2', kind: 'assistant', text: 'ok', time: 2, seq: 2 }
+    const good = { rows: [row], maxSeq: 2 }
+    for (const patch of [{ id: undefined }, { text: undefined }, { kind: 'other' }, { images: [null] },
+      { flow: [{ kind: 'text' }] }, { tools: [{}] }, { deliverables: [{}] }, { reasoning: 8 },
+      { stepTexts: [null] }, { files: [null] }, { stepSeqs: 'not an array' }, { produced: [12] }]) {
+      const bad = { rows: [{ ...row, id: 'old', seq: 1, ...patch }], maxSeq: 1 }
+      expect(isUsableCachedPage(bad), JSON.stringify(patch)).toBe(false)
+      expect(mergeCachedPage<unknown>(bad, good)).toEqual(good)
+    }
   })
 })
 

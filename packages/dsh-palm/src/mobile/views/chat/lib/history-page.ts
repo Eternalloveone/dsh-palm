@@ -1,20 +1,4 @@
-/**
- * Page assembly for older history.
- *
- * Two things happen to a fetched page before it reaches the row model:
- *
- * - {@link prepareOlderPage}: render it and recover the report cards whose
- *   `turn/end` landed on the next page (read once, so the card never "grows"
- *   after the page is already on screen);
- * - {@link adoptOlderPage}: prepend it to the fold, or reseed the window when a
- *   locate page does not touch the current window (two disjoint windows spliced
- *   together would leave a permanent hole).
- *
- * Both were inline closures in ChatView; extracting them is S3c-2 and leaves
- * ChatView with wiring only.
- *
- * @module dsh-palm/mobile/views/chat/history-page
- */
+/** Prepare and fold history pages, including jumps to non-adjacent search hits. */
 
 import type { ChatPageResult } from '../../../data/chat-page.ts'
 import {
@@ -34,7 +18,8 @@ export interface PrepareOlderOptions {
   /** Per-session card-recovery bookkeeping (confirmed turns). */
   cardRecovery: { confirmed: Set<number> }
   /** Read report rows for turns whose card is missing from the page. */
-  loadCards(sessionId: string, turns: readonly number[]): Promise<RenderMessage[]>
+  signal?: AbortSignal
+  loadCards(sessionId: string, turns: readonly number[], signal?: AbortSignal, throughSeq?: number): Promise<RenderMessage[]>
   /** Remember recovered cards for the next open. */
   rememberCards(sessionId: string, cards: RenderMessage[]): void
 }
@@ -52,18 +37,19 @@ export async function prepareOlderPage(page: ChatPageResult, options: PrepareOld
   const lackingTurns = missingTurnReports(older).slice(-3)
   if (lackingTurns.length > 0) {
     try {
-      const cards = await options.loadCards(options.sessionId, lackingTurns)
+      const recovered = await options.loadCards(options.sessionId, lackingTurns, options.signal, page.throughSeq)
+      if (options.signal?.aborted) return []
+      const cards = recovered.filter(card => !card.guessed && card.turn !== undefined && lackingTurns.includes(card.turn))
       if (cards.length > 0) {
-        // Remember it: next open, the card lands with the body in one commit.
         options.rememberCards(options.sessionId, cards)
         older = renderRows(mergeTurnReports(older, cards), false)
-        for (const turn of lackingTurns) options.cardRecovery.confirmed.add(turn)
+        for (const card of cards) if (card.turn !== undefined) options.cardRecovery.confirmed.add(card.turn)
       }
     } catch {
       // A failed card read must not block history paging.
     }
   }
-  options.rememberRawPage(page.rows)
+  if (!options.signal?.aborted) options.rememberRawPage(page.rows)
   return older
 }
 
@@ -77,20 +63,10 @@ export interface AdoptOlderOptions {
   applyRows(rows: RenderMessage[]): void
 }
 
-/**
- * Fold one older page into the view.
- *
- * A locate page (`maxRows`) can be disjoint from the current window: prepending
- * it would splice two non-adjacent stretches and leave a permanent hole, so in
- * that case the window is reseeded around the page instead.
- *
- * @param older - prepared rows.
- * @param context - `maxRows` and the first row the fetch started from.
- * @param options - fold, commit point, adopt callback.
- */
+/** Preserve earlier searches when inserting a missing page between two loaded ranges. */
 export function adoptOlderPage(
   older: readonly RenderMessage[],
-  context: { maxRows?: number; first: RenderMessage },
+  context: { maxRows?: number; first: RenderMessage; beforeSeq?: number },
   options: AdoptOlderOptions,
 ): void {
   const { folder } = options
@@ -98,12 +74,22 @@ export function adoptOlderPage(
   const windowMinSeq = context.first.startSeq ?? context.first.seq
   const reseed = folder !== undefined && context.maxRows !== undefined && older.length > 0 && pageMinSeq >= windowMinSeq
 
-  if (folder === undefined) {
+  if (older.length && context.beforeSeq !== undefined && context.beforeSeq > windowMinSeq) {
+    const merge = (rows: readonly RenderMessage[]) => {
+      const incoming = new Set(older.map(row => row.id))
+      return [...rows.filter(row => !incoming.has(row.id)), ...older].sort((a, b) => a.seq - b.seq)
+    }
+    if (!folder) options.commitRows(merge, { allowGuessedTails: false })
+    else {
+      folder.seed(merge(folder.snapshot()), folder.lastSeq)
+      options.applyRows(folder.snapshot())
+    }
+  } else if (folder === undefined) {
     options.commitRows(previous => [...older, ...previous], { allowGuessedTails: false })
   } else if (reseed) {
     const pageMaxSeq = older.reduce((max, row) => Math.max(max, row.seq), Number.NEGATIVE_INFINITY)
     const keep = folder.snapshot().filter(row => (row.startSeq ?? row.seq) > pageMaxSeq)
-    folder.seed([...older, ...keep])
+    folder.seed([...older, ...keep], folder.lastSeq)
     options.applyRows(folder.snapshot())
   } else {
     folder.prepend(older)

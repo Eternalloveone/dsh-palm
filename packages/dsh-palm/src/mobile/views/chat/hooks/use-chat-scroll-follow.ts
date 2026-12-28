@@ -5,9 +5,9 @@
  *
  * | 来源 | 判定 | 界面该怎么反应 |
  * |---|---|---|
- * | 用户手势 | 手指按着，或刚松手 800ms 内（惯性滑行） | 顺延静默窗口、释放定位锁、记阅读书签 |
+ * | 用户滚动 | 触摸、滚轮，或未被组件写入认领的离底/回底移动 | 暂停跟随或重新贴底 |
  * | 程序化写入的回声 | 值对得上 + 250ms 内 | **什么都不能当手势**（否则跟随锁被关掉） |
- * | 浏览器滚动锚定 | 以上都不是 | 一律当回声处理 |
+ * | 仅有布局变化 | 高度变了但位置不动，或浏览器在底部钳位 | 只更新距离 |
  *
  * 几条血的教训写在注释里：
  * - **先取旧位置再覆盖**：以前先写 `scrollTopRef` 再比较，`up` 永远是 false，
@@ -18,7 +18,7 @@
  * @module dsh-palm/mobile/views/chat/use-chat-scroll-follow
  */
 import { useCallback, useEffect, useRef, type MutableRefObject } from 'react'
-import type { ScrollEvent } from '../../../stream/scroll-machine.ts'
+import type { ScrollEvent, ScrollState } from '../../../stream/scroll-machine.ts'
 import { isClaimedEcho } from '../../../stream/scroll-claim.ts'
 
 /** 离底多少算"贴底"（自动跟随用）。 */
@@ -65,7 +65,7 @@ export interface ScrollFollowDeps {
   /** 区间认领截止时刻（平滑滚动期间）。见 `stream/scroll-claim.ts`。 */
   programmaticUntilRef: MutableRefObject<number>
   lastTouchAtRef: MutableRefObject<number>
-  scrollStateRef: MutableRefObject<{ touching: boolean }>
+  scrollStateRef: MutableRefObject<ScrollState>
   pendingRef: MutableRefObject<boolean>
   loadOlderRef: MutableRefObject<(auto: boolean) => void>
   scrollEvent: (event: ScrollEvent) => void
@@ -110,9 +110,17 @@ export function useScrollFollow(deps: ScrollFollowDeps): { handleScroll: () => v
     const programmatic = claimed
     // 位置永远按量到的写（回声里 scrollTop 已经变了，那就是读者的真实位置）。
     scrollEvent({ type: 'measure', gap })
-    const touchedRecently = Date.now() - lastTouchAtRef.current < TOUCH_GRACE_MS
-    if (!programmatic && (touchedRecently || scrollStateRef.current.touching)) {
-      scrollEvent({ type: 'gesture', at: Date.now(), gap, up: movingUp })
+    const now = Date.now()
+    const state = scrollStateRef.current
+    const touchedRecently = now - lastTouchAtRef.current < TOUCH_GRACE_MS
+    // Keyboard, scrollbar and accessibility scrolling can move the viewport
+    // without a touch or wheel. A height change alone must never turn follow off.
+    const movedIndependently = state.followed && now >= state.locateUntil && now >= state.suppressUntil
+      && ((movingUp && gap > JUMP_HIDE_PX)
+        || (el.scrollTop > previousTop + MOVE_UP_THRESHOLD_PX && gap <= JUMP_HIDE_PX && !state.stick))
+    if (!programmatic && (touchedRecently || state.touching || movedIndependently)) {
+      if (movedIndependently && !touchedRecently) lastTouchAtRef.current = now
+      scrollEvent({ type: 'gesture', at: now, gap, up: movingUp })
       scrollEvent({ type: 'locate-end' })
     }
     // 迟滞：已经显示的，回到 <60px 才收；没显示的，离底 >160px 才出。

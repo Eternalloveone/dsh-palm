@@ -20,6 +20,8 @@ import type { SearchIndex, SearchIndexRow } from './search-index.ts'
 export interface SyncSessionMeta {
   sessionId: string
   updatedAt: number
+  /** Latest event seen by the host, including rows that do not produce a document. */
+  asOfSeq?: number
   title?: string
   workspaceId?: string
 }
@@ -36,6 +38,10 @@ export interface SyncPage {
    * (measured: 59/317 sessions stuck mid-walk, every pass re-reading the same page).
    */
   nextBeforeSeq?: number
+  throughSeq?: number
+  /** Host snapshot shared by all pages of this read. */
+  cut?: number
+  title?: string
 }
 
 export type SyncMode = 'full' | 'newer' | 'skip'
@@ -49,20 +55,21 @@ export interface SyncPlan {
 /** Decide whether a session needs indexing, without reading any history. */
 export function planSync(
   meta: SyncSessionMeta,
-  state: { updatedAt: number; complete: boolean; indexedThroughSeq: number; oldestSeq?: number } | undefined,
+  state: { updatedAt: number; title?: string; complete: boolean; indexedThroughSeq: number; oldestSeq?: number } | undefined,
 ): SyncPlan {
   if (state === undefined) return { mode: 'full', reason: 'not-indexed' }
   if (!state.complete) return { mode: 'full', reason: 'resume' }
-  if (meta.updatedAt > state.updatedAt) return { mode: 'newer', reason: 'updated' }
+  if (meta.updatedAt > state.updatedAt || (meta.title !== undefined && meta.title !== state.title)
+    || (meta.asOfSeq ?? -1) > state.indexedThroughSeq) return { mode: 'newer', reason: 'updated' }
   return { mode: 'skip', reason: 'fresh' }
 }
 
 export interface SearchIndexerDeps {
   index: SearchIndex
   /** Ordinary (non-subagent) sessions only — the roster the phone may show. */
-  listSessions(): Promise<readonly SyncSessionMeta[]>
+  listSessions(): Promise<readonly SyncSessionMeta[] | { sessions: readonly SyncSessionMeta[]; partial: boolean }>
   /** Read one history page, folded and seq-mapped. `beforeSeq` walks backwards. */
-  readRows(sessionId: string, beforeSeq: number | undefined, maxMessages: number): Promise<SyncPage>
+  readRows(sessionId: string, beforeSeq: number | undefined, maxMessages: number, cut?: number): Promise<SyncPage>
   now?(): number
   log?(message: string): void
   /** History messages requested per page (the host default elsewhere is 25). */
@@ -90,7 +97,7 @@ export interface SyncRunResult {
 
 export interface SearchIndexerStatus {
   running: boolean
-  /** True once a pass needed no work at all (every roster session is current). */
+  /** The last pass completed without read errors or pagination caps. */
   ready: boolean
   sessionsTotal: number
   sessionsIndexed: number
@@ -124,7 +131,9 @@ export class SearchIndexer {
   private readonly throttleMs: number
   private readonly concurrency: number
   private timer: ReturnType<typeof setTimeout> | undefined
-  private running = false
+  private active?: Promise<SyncRunResult>
+  private rerun = false
+  private observed = new Map<string, number>()
   private stopped = false
   private lastRun: SyncRunResult | undefined
   private sessionsTotal = 0
@@ -140,31 +149,47 @@ export class SearchIndexer {
   }
 
   /**
-   * 手机端按需催一轮（搜索发现索引没覆盖全时）。
-   *
-   * 不重入：一轮没跑完就不再排新一轮（否则每 2 秒一次搜索会堆出几十个并发 pass）。
-   * 每轮仍然受 `maxPages` 预算约束，所以"扫完一个长会话"是分多轮推进的 —— 客户端
-   * 在 `indexComplete=false` 期间轮询，推进到最后 `+` 会自己消失。
+   * 宿主的 updatedAt 可能只反映最后一次提问。用真正读到的日志尾或 turn/end 补齐。
+   * 只在本次观察比索引更新时唤醒后台，不为翻阅旧消息反复扫描名册。
    */
-  private kicking = false
-
-  kick(): void {
-    if (this.kicking) return
-    this.kicking = true
-    void this.runOnce()
-      .catch(() => undefined)
-      .finally(() => { this.kicking = false })
+  observeTail(sessionId: string, seq: number): boolean {
+    if (this.stopped || !Number.isSafeInteger(seq) || seq < 0 || seq <= (this.observed.get(sessionId) ?? -1)) return false
+    this.observed.delete(sessionId)
+    this.observed.set(sessionId, seq)
+    if (this.observed.size > 512) this.observed.delete(this.observed.keys().next().value!)
+    return seq > (this.deps.index.sessionState(sessionId)?.indexedThroughSeq ?? -1)
   }
 
-  /** One full pass over the roster: prune, then sync every session that needs it. */
-  async runOnce(): Promise<SyncRunResult> {    const started = this.now()
-    const roster = await this.deps.listSessions()
+  /** 同步中到来的多次变更合并成一轮后续检查。 */
+  kick(): void {
+    if (this.stopped) return
+    if (this.active) { this.rerun = true; return }
+    void this.runOnce().catch(() => undefined)
+  }
+
+  /** All triggers share one writer. A mutation during a pass queues one more pass. */
+  runOnce(): Promise<SyncRunResult> {
+    if (this.active) return this.active
+    const active = this.syncRoster().finally(() => {
+      this.active = undefined
+      if (this.rerun) { this.rerun = false; this.kick() }
+    })
+    return this.active = active
+  }
+
+  private async syncRoster(): Promise<SyncRunResult> {
+    const started = this.now()
+    const listing = await this.deps.listSessions()
+    if (this.stopped) throw new Error('search index stopped')
+    const roster = 'sessions' in listing ? listing.sessions : listing
+    const partial = 'sessions' in listing && listing.partial
     this.sessionsTotal = roster.length
     const rosterIds = new Set(roster.map(item => item.sessionId))
     let dropped = 0
-    for (const sessionId of this.deps.index.indexedSessionIds()) {
+    for (const sessionId of partial ? [] : this.deps.index.indexedSessionIds()) {
       if (rosterIds.has(sessionId)) continue
       this.deps.index.dropSession(sessionId)
+      this.observed.delete(sessionId)
       dropped += 1
     }
 
@@ -172,13 +197,14 @@ export class SearchIndexer {
     const totals: SyncRunResult = { sessions: roster.length, indexed: 0, docs: 0, pages: 0, skipped: 0, dropped, tookMs: 0, errors: 0, truncated: 0 }
     let next = 0
     const worker = async (): Promise<void> => {
-      while (next < queue.length) {
+      while (!this.stopped && next < queue.length) {
         const position = next
         next += 1
         const meta = queue[position]
         if (meta === undefined) continue
         const state = this.deps.index.sessionState(meta.sessionId)
-        const plan = planSync(meta, state)
+        const asOfSeq = Math.max(meta.asOfSeq ?? -1, this.observed.get(meta.sessionId) ?? -1)
+        const plan = planSync({ ...meta, asOfSeq }, state)
         if (plan.mode === 'skip') {
           totals.skipped += 1
           continue
@@ -203,7 +229,7 @@ export class SearchIndexer {
 
   private async syncSession(
     meta: SyncSessionMeta,
-    state: { updatedAt: number; complete: boolean; indexedThroughSeq: number; oldestSeq: number } | undefined,
+    state: { updatedAt: number; title?: string; complete: boolean; indexedThroughSeq: number; oldestSeq: number } | undefined,
     plan: SyncPlan,
     totals: SyncRunResult,
   ): Promise<number> {
@@ -212,58 +238,49 @@ export class SearchIndexer {
     const full = plan.mode === 'full'
     // A resumed full walk continues from the oldest seq already indexed.
     let beforeSeq: number | undefined = full && state !== undefined && state.oldestSeq >= 0 ? state.oldestSeq : undefined
-    let complete = state?.complete === true
-    let pages = 0
-    let maxSeq = state?.indexedThroughSeq ?? -1
-    let oldestSeq = state?.oldestSeq ?? -1
-    for (; pages < this.maxPages; pages++) {
-      const page = await this.deps.readRows(meta.sessionId, beforeSeq, this.pageSize)
+    const resuming = beforeSeq !== undefined
+    let title = meta.title ?? state?.title
+    let cut: number | undefined
+    let complete = false
+    let maxSeq = watermark
+    // An incremental read can run out of budget before reaching the old tail.
+    // Keep the new segment's frontier in that case so the next pass fills the gap.
+    let oldestSeq = resuming ? beforeSeq! : -1
+    for (let pageNo = 0; pageNo < this.maxPages; pageNo++) {
+      if (this.stopped) throw new Error('search index stopped')
+      const page = await this.deps.readRows(meta.sessionId, beforeSeq, this.pageSize, cut)
+      cut ??= page.cut
+      // Missing roster hints are normal. A resumed walk must not overwrite the opening title.
+      if (!resuming && pageNo === 0 && meta.title === undefined && page.title !== undefined) title = page.title
+      if (this.stopped) throw new Error('search index stopped')
       totals.pages += 1
-      if (page.rows.length === 0) {
-        // 整页都是不进索引的事件（工具、推理、系统帧）。必须按页游标继续往更早走，
-        // 否则每一趟都停在同一页：会话永远 complete 不了，后台每 5 分钟白读一遍。
-        if (!page.hasMore) {
-          complete = true
-          break
-        }
-        const next = page.nextBeforeSeq
-        if (next === undefined || (beforeSeq !== undefined && next >= beforeSeq)) break
-        // 连续空页**不是**到头：一场长会话中间可以有几十页只有工具调用/推理的事件。
-        // 之前这里连续 8 页就置 complete，水位跳到末尾、中间正文永远不会再进索引
-        // （实测 1838 个事件的会话只入了 11 条文档，搜「版本」只找到 2 条）。
-        // 现在只受页预算和 hasMore 约束：空页继续往前推，complete 只由"真正到头"置真。
-        beforeSeq = next
-        await sleep(this.throttleMs)
-        continue
-      }
-      let minSeq = Number.POSITIVE_INFINITY
+      if (page.throughSeq !== undefined && Number.isFinite(page.throughSeq)) maxSeq = Math.max(maxSeq, page.throughSeq)
+      let next = page.nextBeforeSeq ?? Infinity
       for (const row of page.rows) {
         collected.push(row)
-        if (row.seq > maxSeq) maxSeq = row.seq
-        if (row.seq < minSeq) minSeq = row.seq
+        maxSeq = Math.max(maxSeq, row.seq)
+        next = Math.min(next, row.seq)
       }
-      if (oldestSeq < 0 || minSeq < oldestSeq) oldestSeq = minSeq
-      if (!page.hasMore) {
+      if (Number.isFinite(next) && (oldestSeq < 0 || next < oldestSeq)) oldestSeq = next
+      if (!page.hasMore || (!full && watermark >= 0 && next <= watermark)) {
         complete = true
         break
       }
-      // A "newer" walk is done as soon as this page reaches what we already had:
-      // everything older is indexed and unchanged.
-      if (!full && watermark >= 0 && minSeq <= watermark) break
-      if (beforeSeq !== undefined && Number.isFinite(minSeq) && minSeq >= beforeSeq) break
-      beforeSeq = Number.isFinite(minSeq) ? minSeq : undefined
-      if (beforeSeq === undefined) break
-      await sleep(this.throttleMs)
+      if (!Number.isFinite(next) || (beforeSeq !== undefined && next >= beforeSeq)) {
+        throw new Error('history pagination stalled')
+      }
+      beforeSeq = next
+      if (pageNo + 1 < this.maxPages) await sleep(this.throttleMs)
     }
-    // 页预算用尽还没走到头：如实记 truncated，complete 保持 false，
-    // 下一趟从 oldestSeq 继续往更早补（而不是把"没读完"当成"读完了"）。
-    if (pages >= this.maxPages && !complete) totals.truncated += 1
+    if (!complete) totals.truncated += 1
+    if (complete && state && state.oldestSeq >= 0 && (oldestSeq < 0 || state.oldestSeq < oldestSeq)) oldestSeq = state.oldestSeq
     return this.deps.index.upsertSession(
       {
         sessionId: meta.sessionId,
-        ...(meta.title !== undefined ? { title: meta.title } : {}),
+        ...(title === undefined ? {} : { title }),
         ...(meta.workspaceId !== undefined ? { workspaceId: meta.workspaceId } : {}),
-        updatedAt: meta.updatedAt,
+        // A resume read never saw the current tail, so it cannot certify a later update.
+        updatedAt: resuming && state ? state.updatedAt : meta.updatedAt,
         complete,
         indexedThroughSeq: maxSeq,
         oldestSeq,
@@ -280,13 +297,10 @@ export class SearchIndexer {
     const resync = options.resyncMs ?? DEFAULT_RESYNC_MS
     const tick = async (): Promise<void> => {
       if (this.stopped) return
-      this.running = true
       try {
         await this.runOnce()
       } catch (error) {
         this.log(`pass threw: ${error instanceof Error ? error.message : String(error)}`)
-      } finally {
-        this.running = false
       }
       if (this.stopped) return
       this.timer = setTimeout(() => { void tick() }, resync)
@@ -307,8 +321,8 @@ export class SearchIndexer {
   status(): SearchIndexerStatus {
     const stats = this.deps.index.stats()
     return {
-      running: this.running,
-      ready: this.lastRun !== undefined && this.lastRun.indexed === 0,
+      running: this.active !== undefined,
+      ready: this.lastRun !== undefined && this.lastRun.truncated === 0 && this.lastRun.errors === 0,
       sessionsTotal: this.sessionsTotal,
       sessionsIndexed: this.sessionsIndexed,
       docs: stats.docs,

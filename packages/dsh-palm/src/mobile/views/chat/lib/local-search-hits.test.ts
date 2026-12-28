@@ -26,6 +26,13 @@ function row(overrides: Partial<RenderMessage> & { id: string }): RenderMessage 
 }
 
 describe('localSearchHits', () => {
+  it('history query requires all tokens on the same message and keeps a literal phrase together', () => {
+    const rows = ['检查第 1 组的会话记录', '检查第 140 组的会话记录', '1 组'].map((text, i) =>
+      row({ id: String(i), kind: 'user', text, seq: i }))
+    expect(localSearchHits(rows, '检查第 99999 组')).toEqual([])
+    expect(localSearchHits(rows, '检查第 1 组的会话记录').map(hit => hit.rowId)).toEqual(['0'])
+    expect(localSearchHits(rows, '检查第 140 组').map(hit => hit.rowId)).toEqual(['1'])
+  })
   it('一段里出现 4 次就数 4 处（宿主只回 1 条消息，屏幕上是 4 个高亮）', () => {
     const report = row({ id: 'a-10', seq: 10, text: '版本号写在标题里\n\n仓库与版本\n\n| 版本 | 状态 |\n\n最终版本：2.0.0' })
     const hits = localSearchHits([report], '版本')

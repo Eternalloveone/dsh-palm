@@ -15,7 +15,8 @@ import { toast } from './toast.tsx'
 import { latestBatchOf } from '../session/question-batches.ts'
 import { Sheet } from '../ui/sheet.tsx'
 import type { TurnEntry } from '../session/turn-outline.ts'
-import { Button } from '../ui/primitives.tsx'
+import { Button, Field } from '../ui/primitives.tsx'
+import { CommandPicker } from '../commands/command-picker.tsx'
 import { useOverflowFade } from '../ui/overflow-fade.ts'
 import { MicIcon, ShieldIcon } from './icons.tsx'
 
@@ -273,41 +274,17 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
 }
 
-/**
- * The slash-command picker, one tap from the composer. Commands used to live
- * only inside the "+" sheet next to image/camera, which put the thing people
- * reach for most behind the least-frequent menu. A phone has no Tab key and
- * no command palette, so this is the whole discoverability of the feature.
- */
-export function CommandSheet({ commands, onPickCommand, onClose }: {
+export function CommandSheet({ commands, onPickCommand, onClose, retry }: {
+  retry?: (() => void) | undefined
   commands: CommandDescriptor[] | undefined
   onPickCommand(line: string): void
   onClose(): void
 }) {
+  const [query, setQuery] = useState('')
   return (
     <Sheet title="斜杠命令" onClose={onClose}>
-      <div role="menu" aria-label="斜杠命令">
-        {commands === undefined ? (
-          <p className="sheet-note">命令加载中…</p>
-        ) : commands.length === 0 ? (
-          <p className="sheet-note">这个会话没有可用命令</p>
-        ) : (
-          commands.map(command => (
-            <Button
-              key={command.name}
-              type="button"
-              role="menuitem"
-              className="sheet-option"
-              onClick={() => { onPickCommand(`/${command.name}`) }}
-            >
-              <span className="sheet-option-copy">
-                <span className="sheet-option-title">/{command.name}</span>
-                <span className="sheet-option-desc">{command.description}</span>
-              </span>
-            </Button>
-          ))
-        )}
-      </div>
+      <Field label="搜索" className="ws-search-input" placeholder="命令、技能或中文关键词" type="search" value={query} onChange={event => { setQuery(event.target.value) }} />
+      <CommandPicker commands={commands} query={query} retry={retry} pick={name => { onPickCommand('/' + name) }} />
     </Sheet>
   )
 }

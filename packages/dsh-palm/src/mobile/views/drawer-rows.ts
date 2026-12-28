@@ -6,8 +6,7 @@
  *   表落后时会漏发甚至发全量；抽屉又把新页整表覆盖，于是空页直接清空列表。
  * - 第二次「打开侧边栏只剩当前会话」：按 `sessionIds` 过滤把绝大多数行滤掉了。
  *
- * 修法：把 `cwd` 路径当成归属的**事实**（每条会话都有、每个工作区都有），
- * `sessionIds` 只作兜底；抽屉的行只增不减（并集）。
+ * 成员表优先，尚未登记的旧会话才按唯一最长目录回退。
  *
  * 2026-11-11：行右侧「什么时候」的 `drawerWhenLabel` 搬去了 `ui/drawer-when.ts`
  * —— 它是纯展示格式化却被 ui 的抽屉直接调用，留在 views 会让 ui 反向依赖 views。
@@ -15,39 +14,39 @@
  * @module dsh-palm/mobile/views/drawer-rows
  */
 import type { SessionView } from '../shared/session-view.ts'
-import { cwdInWorkspace, pathKey } from '../session/workspace-directory.ts'
+import { cwdInWorkspace, pathKey, workspaceOwners, type WorkspaceEntry } from '../session/workspace-directory.ts'
 
 export { pathKey }
 
 /**
- * 按工作区归属过滤一页会话行。
- *
- * 判据顺序：
- * 1. `cwd` 路径（事实）—— 相等或在本工作区目录之下；
- * 2. `sessionIds`（索引，可能落后）；
- * 3. 都没有命中就整页信宿主的（宿主已经过滤过）。
- *
- * @param items - 宿主返回的会话行（带 `cwd`）
- * @param workspace - 当前工作区（带 `path` 与 `sessionIds`）
- * @returns 过滤后的会话行（不改变顺序）
+ * 全局补查必须有目录或显式归属。已按工作区请求的旧版页面只有在整页缺少
+ * 归属信息、无法独立核验时才信任宿主。嵌套目录由最长匹配路径认领。
  */
 export function scopedToWorkspace<T extends { sessionId: string; cwd?: string }>(
   items: readonly T[],
-  workspace: { sessionIds?: readonly string[]; path?: string },
+  workspace: WorkspaceEntry & { sessionIds?: readonly string[]; directory?: readonly WorkspaceEntry[] },
+  source: 'workspace' | 'global' = 'workspace',
 ): T[] {
-  if (pathKey(workspace.path) !== '') {
-    const byPath = items.filter(item => cwdInWorkspace(item.cwd, workspace.path) === true)
-    if (byPath.length > 0) return byPath
-  }
-  const owned = workspace.sessionIds ?? []
-  if (owned.length > 0) {
-    const ids = new Set(owned.map(String))
-    const scoped = items.filter(item => ids.has(String(item.sessionId)))
-    if (scoped.length > 0) return scoped
-  }
-  return [...items]
+  const ids = new Set(workspace.sessionIds ?? [])
+  const owners = workspaceOwners(workspace.directory ?? [])
+  let classified = false
+  const scoped = items.filter(item => {
+    const known = owners.owner(item)
+    if (owners.ids.has(item.sessionId)) {
+      classified = true
+      return known === workspace.workspaceId
+    }
+    if (ids.has(item.sessionId)) return true
+    if (known !== undefined && workspace.workspaceId) {
+      classified = true
+      return known === workspace.workspaceId
+    }
+    const match = cwdInWorkspace(item.cwd, workspace.path)
+    if (match !== undefined) classified = true
+    return match === true
+  })
+  return scoped.length || classified || source === 'global' ? scoped : [...items]
 }
-
 /**
  * 合并「宿主刚拉的一页」与「抽屉里已经在显示的行」。
  *

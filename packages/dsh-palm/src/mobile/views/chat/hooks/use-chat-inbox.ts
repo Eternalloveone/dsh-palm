@@ -1,21 +1,8 @@
-/**
- * **队列快照的对账**（W3：从 \`ChatView.tsx\` 组件体内抽出的第三个 hook）。
- *
- * 手机端有个反直觉的事实：**宿主的待发投影帧到不了手机**。所以"排队里有几条"不能靠等帧，
- * 只能主动问 —— 这就是 \`refreshInbox\`。它做三件事：
- *
- * 1. 优先问 \`mobile.sessionState\`（原子快照：行/队列/回合/目标/待办一起对齐）；
- * 2. 老宿主没有这个能力时退回 \`inboxOf\`（队列旧一点，总比整条队列消失好）；
- * 3. 失败重试一次 —— 一次隧道抖动就丢快照，界面上会留一张既不走也删不掉的旧卡片。
- *
- * 队列数据**只有一个权威来源**（状态仓）：乐观项与权威值都在仓里排队，谁也不会覆盖谁。
- *
- * @module dsh-palm/mobile/views/chat/use-chat-inbox
- */
-import { useCallback, type MutableRefObject } from 'react'
+/** Reconcile the host queue with its turn, goal and todo from the same read. */
+import { useCallback, useEffect, useRef, type MutableRefObject } from 'react'
 
 import { inboxOf, queueItemViewOf, sessionState } from '../../../data/session.ts'
-import { applyQueueItems, applySnapshot } from '../../../stream/session-store.ts'
+import { applyQueueItems, applySnapshot, beginQueueRead, cachedSnapshot } from '../../../stream/session-store.ts'
 
 /** hook 依赖。 */
 export interface ChatInboxDeps {
@@ -38,7 +25,12 @@ export function useChatInbox(deps: ChatInboxDeps): {
     sessionId, mountedRef, applyTurnVerdict, markSnapshotAlive,
     applyGoalRef, adoptTodoRef, refreshInboxRef,
   } = deps
-
+  const active = useRef(sessionId)
+  const freshRead = useRef<(() => boolean) | undefined>(undefined)
+  useEffect(() => {
+    active.current = sessionId
+    return () => { active.current = '' }
+  }, [sessionId])
   /**
    * 宿主的待发投影（\`inbox.next-turn\`）就是"排队等下一轮"的那些消息 —— 桌面端 QueueDock
    * 读的也是它。把它当成一次**队列快照**进仓，界面仍然只有一个来源。
@@ -63,21 +55,35 @@ export function useChatInbox(deps: ChatInboxDeps): {
    * 否则每条排队消息都会拖着一次整日志读。
    */
   const refreshInbox = useCallback((options: { fresh?: boolean } = {}): void => {
+    // The running-state change arms the normal poll in the same tick as a fresh turn/start read.
+    if (active.current !== sessionId || (!options.fresh && freshRead.current?.())) return
+    const latest = beginQueueRead(sessionId)
+    const current = () => mountedRef.current && active.current === sessionId && latest()
+    if (options.fresh) freshRead.current = current
+    const finish = () => { if (freshRead.current === current) freshRead.current = undefined }
     const fallback = (retry: boolean): void => {
+      if (!current()) return
       // 老宿主没有 `mobile.sessionState`：退回 inbox 投影。旧一点总比整条队列消失好。
       void inboxOf(sessionId, options).then(
-        (value) => { if (mountedRef.current) applyInbox(value.inbox, value.queueVersion) },
-        () => { if (retry && mountedRef.current) window.setTimeout(() => { ask(false) }, 400) },
+        (value) => { finish(); if (current()) applyInbox(value.inbox, value.queueVersion) },
+        () => {
+          if (retry && current()) window.setTimeout(() => { ask(false) }, 400)
+          else finish()
+        },
       )
     }
     const ask = (retry: boolean): void => {
+      if (!current()) return
       if (typeof sessionState !== 'function') { fallback(retry); return }
       // 这里只读队列 / 回合 / 目标：**不要行**。整页行是这份快照最贵的一段，
       // 而冷启动时这个轮询会与首屏并发，各让宿主解一遍日志（实测 5 次并发 → 首屏等 2 秒）。
       void sessionState(sessionId, { ...options, rows: false }).then(
         (snapshot) => {
-          if (!mountedRef.current) return
+          finish()
+          if (!current() || snapshot.sessionId !== sessionId || snapshot.stale) return
+          const prior = cachedSnapshot(sessionId)
           applySnapshot(snapshot)
+          if (prior && snapshot.asOf < prior.asOf) return
           // 原子快照里的回合结论就是权威：走唯一裁决入口，不再让尾页另判一份。
           const snapshotTurn = (snapshot as { turn?: { running?: boolean; turnStartAt?: number } }).turn
           if (snapshotTurn !== undefined && typeof snapshotTurn.running === 'boolean') {

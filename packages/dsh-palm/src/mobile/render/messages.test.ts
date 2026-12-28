@@ -1144,6 +1144,12 @@ describe('coalesceTurnMessages', () => {
     expect(merged[0]?.pending).toBe(true)
   })
 
+  it('keeps step sequences and texts when both pages already contain coalesced segments', () => {
+    const rows = [step('a', 7, 'one', 2), step('b', 7, 'two', 7), step('c', 7, 'three', 9), step('d', 7, 'four', 12)]
+    const joined = coalesceTurnMessages([...coalesceTurnMessages(rows.slice(0, 2)), ...coalesceTurnMessages(rows.slice(2))])
+    expect(joined).toEqual(coalesceTurnMessages(rows))
+  })
+
   it('does not merge across a user message boundary', () => {
     const merged = coalesceTurnMessages([
       step('a-1', 7, '回复', 1),

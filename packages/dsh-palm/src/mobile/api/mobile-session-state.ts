@@ -10,26 +10,30 @@
  * @module dsh-palm/mobile/api/mobile-session-state
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { RpcId } from '../../api-proxy-types.ts'
+import { RpcId, type ApiProxy } from '../../api-proxy-types.ts'
+import { READ_CHAT_DEFAULT_ROWS, type ChatWindowService } from '../../chat-window.ts'
 import { goalActivationOf, goalSnapshotOf, preferLiveGoal } from '../../host/commands-goals.ts'
-import { liveInboxOf, queueItemsOf, queueRevisionOf, queueTokenOf, queueVersionOf } from '../../host/queue-inbox.ts'
+import { liveInboxOf, queueItemsOf, queueRevisionOf, queueTokenOf, queueVersionForRead, queueVersionOf } from '../../host/queue-inbox.ts'
 import { computeTurnState } from '../../host/running-evidence.ts'
 import { liveProjections } from '../../host/live-projections.ts'
 import { writeJson } from '../../http.ts'
-import { readChatTailPage } from '../../mobile-log-source.ts'
+import { preferBoundedLog, readChatTailPage } from '../../mobile-log-source.ts'
+import { dshHome } from '../../dsh-home.ts'
 import { readInboxProjection } from './inbox-fresh.ts'
 import { processState } from './process-state.ts'
 
 /** 读目标投影：活的优先，其次枚举快照；`wantsFresh` 时再向宿主现读一次。 */
 export async function readGoalProjection(
   proxy: { sessions: { history: (request: never) => Promise<unknown> } },
-  deps: unknown,
+  deps: Parameters<typeof goalSnapshotOf>[0],
   sessionId: string,
   wantsFresh: boolean,
+  fromPage?: unknown,
 ): Promise<{ goal: unknown; activation?: 'armed' | 'disarmed' }> {
-  const live = goalSnapshotOf(deps as never, sessionId)
-  let goal: unknown = preferLiveGoal(live, processState.sessionProjectionSnapshots.get(sessionId)?.block.values?.['goal'])
-  if (wantsFresh && live === undefined) {
+  const live = goalSnapshotOf(deps, sessionId)
+  const cached = processState.sessionProjectionSnapshots.get(sessionId)?.block.values?.['goal']
+  let goal: unknown = preferLiveGoal(live, fromPage === undefined ? cached : fromPage)
+  if (wantsFresh && live === undefined && fromPage === undefined) {
     try {
       const page = await proxy.sessions.history({
         rpcId: RpcId('dsh-palm-mobile-goal'),
@@ -43,7 +47,7 @@ export async function readGoalProjection(
       // 读不到就用快照：目标条显示旧相位，比整条消失好。
     }
   }
-  const activation = goalActivationOf(deps as never, sessionId)
+  const activation = goalActivationOf(deps, sessionId)
   return { goal: goal === undefined ? null : goal, ...(activation === undefined ? {} : { activation }) }
 }
 
@@ -72,9 +76,7 @@ function entryProjections(
   sessionId: string,
   fromPage: { asOfSeq?: number; values?: Record<string, unknown> } | undefined,
 ): { asOfSeq?: number; values?: Record<string, unknown> } | undefined {
-  if (fromPage !== undefined) return fromPage
-  // 摘要里没有 contextPressure（宿主把它标成 summary:false）：回落到宿主投影服务按 key 读。
-  const block = liveProjections(sessionId, ENTRY_PROJECTION_KEYS)
+  const block = fromPage ?? liveProjections(sessionId, ENTRY_PROJECTION_KEYS)
     ?? processState.sessionProjectionSnapshots.get(sessionId)?.block
   if (block === undefined) return undefined
   const values: Record<string, unknown> = {}
@@ -114,13 +116,7 @@ export function entryReadOptions(
   }
 }
 
-/**
- * 尾页窗口缓存：同一会话 + 同一参数在 800ms 内复用同一份折叠结果。
- *
- * 为什么需要：冷启动时 `mobile.sessionState` 会被调好几次（队列轮询、回合对账、首屏），
- * 每次都要读文件 + 解 zstd + 折叠。宿主是单线程，实测五次并发互相排队，首屏那次 120 行
- * 要等两秒 —— 手机上就是"先几张卡、正文后到"。800ms 是"同一帧用户动作"的量级。
- */
+/** Cache bounded disk tails only. SDK windows own their own cut and live updates. */
 const ENTRY_TAIL_TTL_MS = 800
 interface EntryTailCacheEntry {
   at: number
@@ -130,16 +126,6 @@ interface EntryTailCacheEntry {
 }
 const entryTailCache = new Map<string, EntryTailCacheEntry>()
 
-/**
- * 同一会话正在读的那一次（in-flight 合并）。
- *
- * 2026-11-15 真机时间线：进一个没缓存过的会话，客户端会**同时**打
- * `sessionState(maxRows:40)` 和 `sessionState(rows:false)`（后者要队列/回合/目标）。
- * 两个键不同，800ms 缓存各自失效 —— 宿主单线程把**同一段日志读了两遍**：
- * `rows:false` 那条自己就花了 658ms，首屏那条排到 1342ms 才返回，用户看到 2.2 秒。
- *
- * 现在后到的那条直接等前面的结果：`rows:false` 本来就不要行，任何一次读都够用。
- */
 const entryTailInFlight = new Map<string, {
   maxRows: number | undefined
   windowBytes: number | undefined
@@ -151,48 +137,31 @@ async function readEntryTail(
   sessionId: string,
   maxRows: number | undefined,
   windowBytes: number | undefined,
+  metadataOnly: boolean,
+  fresh: boolean,
 ): Promise<Awaited<ReturnType<typeof readChatTailPage>>> {
   const now = Date.now()
-  const hit = entryTailCache.get(sessionId)
-  if (hit !== undefined && now - hit.at < ENTRY_TAIL_TTL_MS
-    && hit.maxRows === maxRows && hit.windowBytes === windowBytes) {
-    return hit.page
-  }
-  /**
-   * 只要回合边界/队列的调用（`rows: false`，不带 maxRows/windowBytes）不必重读：
-   *
-   * 真机 2026-11-14 实测：进一次会话，首屏那次带 `maxRows:40` 要 827ms，同时另有一条
-   * `rows:false` 的同会话请求因为键不同**重读一遍整段日志**（901ms）—— 宿主单线程，
-   * 后面所有请求排在它们后面。反正这条不要行，任何一次 800ms 内的尾页读都够用。
-   * 反向不行：首屏要行时仍按自己的参数单独读，避免拿到只装了 25 行的那一份。
-   */
-  if (hit !== undefined && now - hit.at < ENTRY_TAIL_TTL_MS
-    && maxRows === undefined && windowBytes === undefined) {
-    return hit.page
-  }
-  /*
-   * 同一个会话已经在读了：别再读第二遍。
-   * - `rows: false`（只要队列/回合/目标）→ 任何一次读都够，直接等前面的；
-   * - 参数完全相同 → 本来就是同一件事，等它。
-   * 反向（要 40 行却只有一份 25 行的）不复用，否则首屏会缺行。
-   */
-  const pending = entryTailInFlight.get(sessionId)
-  if (pending !== undefined) {
-    const wantsMetaOnly = maxRows === undefined && windowBytes === undefined
-    const sameRead = pending.maxRows === maxRows && pending.windowBytes === windowBytes
-    if (wantsMetaOnly || sameRead) return pending.promise
-  }
+  const key = dshHome() + '\0' + sessionId
+  // 元数据请求可共享任意窗口。指定行数或字节时要严格匹配，避免小窗口截短首屏。
+  const matches = (entry: Pick<EntryTailCacheEntry, 'maxRows' | 'windowBytes'>) =>
+    metadataOnly || (entry.maxRows === maxRows && entry.windowBytes === windowBytes)
+  const pending = fresh ? undefined : entryTailInFlight.get(key)
+  if (pending !== undefined && matches(pending)) return pending.promise
+  const hit = fresh ? undefined : entryTailCache.get(key)
+  if (hit !== undefined && now >= hit.at && now - hit.at < ENTRY_TAIL_TTL_MS && matches(hit)) return hit.page
   const promise = readChatTailPage(sessionId, maxRows, windowBytes)
-  entryTailInFlight.set(sessionId, { maxRows, windowBytes, promise })
+  entryTailInFlight.set(key, { maxRows, windowBytes, promise })
   try {
     const page = await promise
-    if (entryTailCache.size >= 8) entryTailCache.clear()
-    entryTailCache.set(sessionId, { at: now, page, maxRows, windowBytes })
+    if (page === undefined || page.stale || entryTailInFlight.get(key)?.promise !== promise) return page
+    entryTailCache.delete(key)
+    if (entryTailCache.size >= 8) entryTailCache.delete(entryTailCache.keys().next().value!)
+    entryTailCache.set(key, { at: now, page, maxRows, windowBytes })
     return page
   } finally {
     // 只清掉「还是自己那一份」的登记：后面的请求可能已经覆盖成更新的一次。
-    const current = entryTailInFlight.get(sessionId)
-    if (current !== undefined && current.promise === promise) entryTailInFlight.delete(sessionId)
+    const current = entryTailInFlight.get(key)
+    if (current !== undefined && current.promise === promise) entryTailInFlight.delete(key)
   }
 }
 
@@ -202,7 +171,7 @@ export interface SessionStateContext {
   req?: IncomingMessage
   parsed: { payload?: unknown }
   rpcId: string
-  deps: unknown
+  deps: Parameters<typeof goalSnapshotOf>[0] & { chatWindows?: Pick<ChatWindowService, 'tail'> }
   apiProxy: unknown
 }
 
@@ -210,6 +179,8 @@ export interface SessionStateContext {
 export async function mobileSessionState(ctx: SessionStateContext): Promise<void> {
   const { res, parsed, rpcId, deps } = ctx
   const proxy = ctx.apiProxy as {
+    capabilities?: ApiProxy['capabilities']
+    readState?: ApiProxy['readState']
     sessions: { history: (request: never) => Promise<unknown> }
   }
   const body = parsed.payload as {
@@ -237,7 +208,15 @@ export async function mobileSessionState(ctx: SessionStateContext): Promise<void
   // 再读一遍同一个尾页（真机一次 sessionState 两次日志读），这里把边界直接传下去。
   // 夹在与 mobile.logTail 同一区间里：客户端传离谱的值不该把宿主内存读爆。
   const { maxRows, windowBytes } = entryReadOptions(body)
-  const page = await readEntryTail(sessionId, maxRows, windowBytes)
+  // The SDK owns the cut. A bounded disk read remains the fast path for large known logs and old hosts.
+  const capabilities = proxy.capabilities?.()
+  const bounded = capabilities?.history === 'events' && await preferBoundedLog(sessionId)
+  const sdkFirst = !!deps.chatWindows && capabilities?.history === 'events' && !bounded
+  const host = () => deps.chatWindows?.tail(sessionId, maxRows ?? READ_CHAT_DEFAULT_ROWS, wantsFreshQueue).catch(() => undefined)
+  const disk = () => readEntryTail(sessionId, maxRows, windowBytes, !wantsRows, wantsFreshQueue).catch(() => undefined)
+  const primary = await (sdkFirst ? host() : disk())
+  const page = primary ?? await (sdkFirst ? disk() : host())
+  const stale = page?.stale === true || (sdkFirst && !primary)
   if (page === undefined) {
     writeJson(res, 200, {
       type: 'server-response',
@@ -246,32 +225,45 @@ export async function mobileSessionState(ctx: SessionStateContext): Promise<void
     })
     return
   }
+  const cut = page.throughSeq ?? Math.floor(page.maxSeq)
+  if (!stale && processState.activeSearchIndexer?.observeTail(sessionId, cut)) processState.activeSearchIndexer.kick()
   const boundary = page.turnBoundary === undefined
     ? undefined
     : {
         ...page.turnBoundary,
         ...(page.lastEventAt === undefined ? {} : { lastEventAt: page.lastEventAt }),
       }
-  type TurnView = { running: boolean; turnStartAt?: number; lastEventAt?: number; asOf: number }
+  type TurnView = { running: boolean; turnStartAt?: number; lastEventAt?: number; asOf: number; seq?: number }
+  const values = !stale ? page.projections?.values : undefined
+  const live = liveInboxOf(deps.agents, sessionId)
+  // state() can decode the whole log for an inactive session. Do not pay that cost twice.
+  const sample = capabilities?.state && (live || (!bounded && !deps.agents))
+    ? await proxy.readState?.(sessionId).catch(() => undefined) : undefined
+  const state = sample && sample.cursor >= cut ? sample : undefined
+  const passiveQueue = state?.queue ? { 'next-turn': state.queue } : undefined
   const [inbox, turn, goalView] = await Promise.all([
-    (async () => liveInboxOf(deps as never, sessionId)
-      ?? await readInboxProjection(proxy, sessionId, wantsFreshQueue).catch(() => undefined))(),
+    (async () => live ?? passiveQueue ?? (state || bounded ? undefined : values?.['inbox']
+      ?? await readInboxProjection(proxy, sessionId, wantsFreshQueue).catch(() => undefined)))(),
     (async (): Promise<TurnView> => {
       try {
-        return await computeTurnState(sessionId, boundary)
+        return await computeTurnState(sessionId, boundary ?? (page.source === 'events' ? null : undefined))
       } catch {
         return { running: false, asOf: Date.now() }
       }
     })(),
     // 目标与待办也在这张切面上：客户端不用再单独轮询 mobile.goal，
     // 目标条与回合状态也就不会出现「一个说进行中、一个说已结束」。
-    readGoalProjection(proxy, deps, sessionId, wantsFreshQueue)
+    readGoalProjection(proxy, deps, sessionId, wantsFreshQueue && !bounded, values?.['goal'])
       .catch((): { goal: unknown; activation?: 'armed' | 'disarmed' } => ({ goal: null })),
   ])
-  const queueItems = queueItemsOf(inbox as never)
+  // A write or a turn/start can overtake the other reads. Give the final live read its actual version.
+  const liveQueue = liveInboxOf(deps.agents, sessionId)
+  const queueItems = queueItemsOf(liveQueue ?? inbox)
+  const running = state && (turn.seq ?? -1) <= state.cursor ? state.running : turn.running === true
   // 传 req：这份快照是首屏最大的一笔（实测 120 行 ≈ 560 KB 原文），
   // 以前只有走代理通道的方法才压缩，这条本地通道一直裸发 —— 手机上一次进会话
   // 就要多等 ~1 秒。gzip 后 ~50 KB 以内。
+  const projections = entryProjections(sessionId, page.projections)
   writeJson(res, 200, {
     type: 'server-response',
     rpcId,
@@ -282,20 +274,23 @@ export async function mobileSessionState(ctx: SessionStateContext): Promise<void
         serverNow: Date.now(),
         ...(wantsRows ? { rows: page.rows } : {}),
         maxSeq: page.maxSeq,
+        ...(page.source ? { source: page.source, throughSeq: page.throughSeq } : {}),
+        ...(stale ? { stale: true } : {}),
+        ...(state ? { stateSeq: state.cursor, pendingInput: state.pendingInput } : {}),
+        ...(capabilities?.resumeQueue ? { canResumeQueue: true } : {}),
+        ...(liveQueue === undefined && inbox === undefined ? { queueKnown: false } : {}),
         hasMore: page.hasMore,
-        ...(entryProjections(sessionId, page.projections) === undefined
-          ? {}
-          : { projections: entryProjections(sessionId, page.projections) }),
+        ...(projections === undefined ? {} : { projections }),
         queue: queueItems,
         queueRevision: queueRevisionOf(sessionId),
         queueToken: queueTokenOf(queueItems),
-        queueVersion: queueVersionOf(sessionId),
+        queueVersion: (liveQueue || passiveQueue) ? queueVersionForRead(sessionId, queueItems) : queueVersionOf(sessionId),
         ...(page.todo === undefined ? {} : { todo: page.todo }),
         goal: goalView.goal,
         ...(goalView.activation === undefined ? {} : { goalActivation: goalView.activation }),
         turn: {
-          running: turn.running === true,
-          ...(turn.turnStartAt === undefined ? {} : { turnStartAt: turn.turnStartAt }),
+          running,
+          ...(!running || turn.turnStartAt === undefined ? {} : { turnStartAt: turn.turnStartAt }),
           ...(turn.lastEventAt === undefined ? {} : { lastEventAt: turn.lastEventAt }),
         },
         asOf: turn.asOf ?? Date.now(),

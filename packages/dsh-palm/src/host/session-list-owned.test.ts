@@ -10,23 +10,35 @@ import { normalizeWorkspacePath, ownedByWorkspaces } from './session-list.ts'
 
 describe('normalizeWorkspacePath', () => {
   it('反斜杠/大小写/尾斜杠归一', () => {
-    expect(normalizeWorkspacePath('D:\\work\\Alpha\\')).toBe('d:/work/alpha')
+    expect(normalizeWorkspacePath('D:\\proj\\Alpha\\')).toBe('d:/proj/alpha')
     expect(normalizeWorkspacePath(undefined)).toBe('')
   })
 })
 
 describe('ownedByWorkspaces', () => {
+  it('uses declared membership before paths and never assigns an unowned shared root by accident', () => {
+    const a = { workspaceId: 'a', path: 'D:/repo', sessionIds: ['owned'] }
+    const b = { workspaceId: 'b', path: 'D:/repo' }
+    const c = { workspaceId: 'c', path: 'D:/other' }
+    const result = ownedByWorkspaces([a, b, c], [
+      { sessionId: 'unknown', cwd: 'D:/repo' }, { sessionId: 'owned', cwd: 'D:/other' },
+    ])
+    expect([...result.get('a')!]).toEqual(['owned'])
+    expect(result.get('b')?.size).toBe(0)
+    expect(result.get('c')?.size).toBe(0)
+  })
+
   const workspaces = [
-    { workspaceId: 'ws-parent', path: 'D:\\work\\Alpha', sessionIds: ['p0'] },
-    { workspaceId: 'ws-child', path: 'D:\\work\\Alpha\\1.Code\\07.FEP', sessionIds: [] },
-    { workspaceId: 'ws-other', path: 'D:\\work\\dsh-palm' },
+    { workspaceId: 'ws-parent', path: 'D:\\proj\\Alpha', sessionIds: ['p0'] },
+    { workspaceId: 'ws-child', path: 'D:\\proj\\Alpha\\1.Code\\07.FEP', sessionIds: [] },
+    { workspaceId: 'ws-other', path: 'D:\\proj\\dsh-palm' },
   ]
   const rows = [
-    { sessionId: 'p0', cwd: 'D:\\work\\Alpha' },
-    { sessionId: 'p1', cwd: 'D:\\work\\Alpha\\notes' },
-    { sessionId: 'c1', cwd: 'D:\\work\\Alpha\\1.Code\\07.FEP' },
-    { sessionId: 'c2', cwd: 'D:\\work\\Alpha\\1.Code\\07.FEP\\sub' },
-    { sessionId: 'o1', cwd: 'D:/WORK/dsh-palm' },
+    { sessionId: 'p0', cwd: 'D:\\proj\\Alpha' },
+    { sessionId: 'p1', cwd: 'D:\\proj\\Alpha\\notes' },
+    { sessionId: 'c1', cwd: 'D:\\proj\\Alpha\\1.Code\\07.FEP' },
+    { sessionId: 'c2', cwd: 'D:\\proj\\Alpha\\1.Code\\07.FEP\\sub' },
+    { sessionId: 'o1', cwd: 'D:/PROJ/dsh-palm' },
     { sessionId: 'none', cwd: 'D:\\elsewhere' },
   ]
 

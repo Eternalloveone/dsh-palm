@@ -24,6 +24,18 @@ beforeEach(() => { resetTurnAnchors() })
 afterEach(() => { cleanup() })
 
 describe('过程条头行：没有 authority 只画「—」', () => {
+  it('离线只读回答不挂等回话或空白过程条，真实步骤可以展开', () => {
+    const message = assistant({ text: '历史答案', durationMs: 19_000, turnStartAt: 1_000 })
+    const props = { showToolCalls: true, showSystemMessages: false, hydrated: false, cachedOnly: true }
+    const { container, rerender } = render(<MessageRow message={message} {...props} />)
+    expect(container.textContent).toContain('历史答案')
+    expect(container.textContent).not.toContain('等回话')
+    expect(container.querySelector('.chat-proc-head')).toBeNull()
+    rerender(<MessageRow message={{ ...message, flow: [{ kind: 'tool', callId: 'c1' }], tools: [writeTool] }} {...props} />)
+    expect(container.querySelector('.chat-proc-head')?.textContent).toContain('1 次工具调用')
+    expect(container.textContent).not.toContain('等回话')
+  })
+
   it('已收工的行在水合前只有「—」：没有已完成、没有深度求索中、没有用时', () => {
     const message = assistant({ text: '答案', durationMs: 384_000, turnStartAt: 1_000 })
     const { container } = render(

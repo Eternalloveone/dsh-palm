@@ -6,7 +6,7 @@
  * 写操作是我们经手的，返回前读一次活 agent 的内存 inbox，客户端就能定论。
  */
 import { describe, expect, it, vi } from 'vitest'
-import { sessionPrompt, sessionUpdateQueue } from './session-handlers.ts'
+import { sessionDeliveryCheck, sessionPrompt, sessionResumeQueue, sessionUpdateQueue } from './session-handlers.ts'
 import { requestIdOfMessage, resetQueueVersionsForTest } from '../../host/queue-inbox.ts'
 
 const items = [
@@ -37,6 +37,27 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
 function valueOf(response: unknown): Record<string, unknown> {
   return (response as { result: { value: Record<string, unknown> } }).result.value
 }
+
+it('恢复队列必须确认队首身份、空闲和无待处理输入，完成后回读最新队列', async () => {
+  const resumeQueue = vi.fn(async () => hostReply())
+  const readState = vi.fn().mockResolvedValueOnce({ running: true })
+    .mockResolvedValueOnce({ running: false, pendingInput: ['approval'] })
+    .mockResolvedValue({ running: false, pendingInput: [] })
+  let queue = items
+  const ctx = makeCtx({
+    apiProxy: { sessions: { resumeQueue }, readState },
+    readQueue: () => ({ items: queue, version: 3 }),
+    payload: { sessionId: 's1', headId: 'q1' },
+  })
+  for (let i = 0; i < 2; i++) expect(await sessionResumeQueue(ctx)).toMatchObject({ result: { ok: false } })
+  queue = []
+  expect(await sessionResumeQueue(ctx)).toMatchObject({ result: { ok: false } })
+  expect(resumeQueue).not.toHaveBeenCalled()
+  queue = items
+  resumeQueue.mockImplementationOnce(async () => { queue = []; return hostReply() })
+  expect(valueOf(await sessionResumeQueue(ctx))).toEqual({ accepted: true, queue: [], queueVersion: 3 })
+  expect(resumeQueue).toHaveBeenCalledTimes(1)
+})
 
 describe('写操作带回权威队列', () => {
   it('session.prompt：应答 value 里带 queue + queueVersion', async () => {
@@ -73,6 +94,52 @@ describe('写操作带回权威队列', () => {
 })
 
 describe('投递身份桥（2026-11-11：发送失败误报的根因）', () => {
+  it('同会话和请求号的并发与回执丢失重试只投递一次，每次应答使用自己的 rpcId', async () => {
+    const ctx = makeCtx({ payload: { sessionId: 's-duplicate', requestId: 'stable' } })
+    const first = sessionPrompt(ctx)
+    const second = sessionPrompt({ ...ctx, rpcId: 'r2' })
+    expect(await first).toMatchObject({ rpcId: 'r1', result: hostReply().result })
+    expect(await second).toMatchObject({ rpcId: 'r2', result: hostReply().result })
+    expect(await sessionPrompt({ ...ctx, rpcId: 'r3' })).toMatchObject({ rpcId: 'r3', result: hostReply().result })
+    expect(ctx.apiProxy.sessions.prompt).toHaveBeenCalledTimes(1)
+    await sessionPrompt({ ...ctx, payload: { sessionId: 's-elsewhere', requestId: 'stable' } })
+    await sessionPrompt({ ...ctx, payload: { sessionId: 's-duplicate', requestId: 'another' } })
+    expect(ctx.apiProxy.sessions.prompt).toHaveBeenCalledTimes(3)
+  })
+
+  it('同时多出两行时不能都盖上同一个请求号', async () => {
+    let count = 0
+    const ctx = makeCtx({
+      payload: { sessionId: 's-concurrent', requestId: 'me' },
+      readQueue: () => ({ items: count++ === 0 ? [] : [{ id: 'both-1' }, { id: 'both-2' }], version: count }),
+    })
+    await sessionPrompt(ctx)
+    expect(requestIdOfMessage('both-1')).toBeUndefined()
+    expect(requestIdOfMessage('both-2')).toBeUndefined()
+  })
+
+  it('另一个客户端的新行已有明确归属，不能用当前请求号覆盖', async () => {
+    let count = 0
+    const ctx = makeCtx({
+      payload: { sessionId: 's-explicit', requestId: 'mine' },
+      readQueue: () => ({ items: count++ === 0 ? [] : [{ id: 'foreign-1', requestId: 'theirs' }], version: count }),
+    })
+    await sessionPrompt(ctx)
+    expect(requestIdOfMessage('foreign-1')).toBeUndefined()
+  })
+
+  it('只登记宿主明确受理的请求，拒绝后重试使用同一请求号仍能核实', async () => {
+    const ctx = makeCtx({ payload: { sessionId: 's-retry', requestId: 'req-retry' } })
+    const denied = { ok: false, error: { code: 'unavailable', message: 'unavailable' } }
+    vi.mocked(ctx.apiProxy.sessions.prompt).mockResolvedValueOnce({ result: denied } as never)
+    expect(await sessionPrompt(ctx)).toMatchObject({ result: denied })
+    expect(await sessionDeliveryCheck(ctx)).toEqual({
+      type: 'server-response', rpcId: 'r1', result: { ok: true, value: { accepted: false } },
+    })
+    await sessionPrompt(ctx)
+    expect(await sessionDeliveryCheck(ctx)).toMatchObject({ result: { ok: true, value: { accepted: true } } })
+  })
+
   /**
    * `rememberRequestBody` 早就写好了却从没被调用 —— 队列行永远带不上客户端 requestId，
    * 而送达核实只认身份，于是"其实排上了"被判成"没送到"（真机：发送失败、内容退回输入框）。

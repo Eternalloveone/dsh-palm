@@ -352,6 +352,24 @@
     opacity var(--palm-offline-dur) ease;
 }
 
+.chat-offline-banner[data-state='review'] {
+  display: block;
+  block-size: auto;
+  white-space: normal;
+  padding-block: var(--palm-s2);
+}
+.chat-offline-banner[data-state='review'] p {
+  max-block-size: 15dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.chat-offline-banner[data-state='review'] > button {
+  padding: var(--palm-s2) var(--palm-s3);
+  color: inherit;
+  text-decoration: underline;
+}
+
 .chat-offline-banner[data-state='gone'] {
   block-size: 0;
   opacity: 0;
@@ -496,14 +514,6 @@
   justify-content: flex-end;
   background: var(--backdrop);
   animation: sheet-fade 0.18s ease;
-}
-
-/* 面板底部两个动作：取消在左、完成在右，取消是明确的可退出路径（以前只能点背景）。
-   注释里不用反引号和模板占位符，样式文件里那些字符会破坏模板字符串。 */
-.voice-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
 }
 
 /* 录音面板的两颗键：几何（高度/圆角/字号）全部走令牌，颜色走皮肤令牌。
@@ -827,6 +837,12 @@ button.settings-row:active {
  * 静止时 DOM 里只有一份文本、没有 canvas（组件按环境判断），所以读屏与快照不受影响。
  * 字号 11 → 14px 是为了让 1px 粒子之间有可见空隙，理由见 000-tokens.css 同条注释。
  */
+/* 仅轮播词需要越过词槽边缘。固定词与 mini 仍按原规则截断。 */
+.palm-strip[data-size='main'] [data-part='label'][data-wind] {
+  overflow: visible;
+  flex: none;
+}
+
 .palm-word-slot {
   --palm-star-pad-x: 12em;
   --palm-star-pad-y: 5em;

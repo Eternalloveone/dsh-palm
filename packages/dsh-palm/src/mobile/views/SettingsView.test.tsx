@@ -2,7 +2,8 @@
 // @vitest-environment jsdom
 /** SettingsView: desktop-parity card list, phone-local switches, form nav. */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import pkg from '../../../package.json'
 import { SettingsView } from './SettingsView.tsx'
 
 vi.mock('../api.ts', () => ({
@@ -30,7 +31,7 @@ vi.mock('../api.ts', () => ({
   testNotifyChannels: vi.fn(),
   readDiagnostics: vi.fn(async () => ({
     checks: [],
-    palmVersion: '0.0.0-test',
+    palmVersion: pkg.version,
     wire: 1,
     frames: ['session/event'],
     methods: ['session.prompt'],
@@ -175,9 +176,7 @@ describe('SettingsView card list', () => {
     expect((await screen.findAllByText(/版本 \d+\.\d+\.\d+/)).length).toBeGreaterThan(0)
   })
 
-  it('shows the host health block in the About sheet (protocol / push / broken contracts)', async () => {
-    // 「为什么手机没响」「升级后哪条契约断了」要能在这块一眼看到：
-    // 协议与帧数说明两端还在同一代，契约失败项说明到底哪条断了。
+  it('keeps version warnings and release notes without exposing diagnostics in About', async () => {
     vi.mocked(readDiagnostics).mockResolvedValueOnce({
       checks: [{ name: 'session/event', kind: 'event', ok: false, reason: 'renamed', frames: 0 }],
       palmVersion: '1.7.1',
@@ -189,10 +188,9 @@ describe('SettingsView card list', () => {
     })
     render(<SettingsView onBack={() => {}} />)
     fireEvent.click(await screen.findByText('关于'))
-    expect(await screen.findByText(/协议 wire 1/)).toBeTruthy()
-    expect(screen.getByText(/推送订阅 2/)).toBeTruthy()
-    expect(screen.getByText(/1 条不可用/)).toBeTruthy()
-    expect(screen.getByText(/session\/event/)).toBeTruthy()
+    expect(await screen.findByText(/宿主版本 1\.7\.1/)).toBeTruthy()
+    expect(screen.getByRole('region', { name: '本版更新' })).toBeTruthy()
+    expect(screen.queryAllByText(/协议 wire|推送订阅|已投递|服务工作线程|宿主契约|session\/event/)).toHaveLength(0)
   })
   it('links straight to the repository from the About sheet', async () => {
     // 「关于」就是版本更新界面：检查更新旁边那颗 GitHub 图标直接开仓库主页
@@ -209,7 +207,7 @@ describe('SettingsView card list', () => {
   it('no longer carries the host dependency self-check in the About sheet', async () => {
     // 这一段原本是「依赖自检」：宿主的四个 session 方法是否在位 + 各总线事件的
     // 运行期帧计数。属排查用的东西，普通用户看不懂「0 帧属正常」那套话，已整块
-    // 移除；「关于」现在只留版本、检查更新、仓库入口、清除缓存。
+    // 移除；本版更新仍在「关于」中显示。
     render(<SettingsView onBack={() => {}} />)
     fireEvent.click(await screen.findByText('关于'))
     // 版本那句在行描述和面板里各出现一次，(await findAllByText) 单数会因多个命中而抛错。
@@ -331,7 +329,7 @@ describe('SettingsView notification page (L3 channels)', () => {
       channels: { serverchan: { configured: false }, bark: { configured: false }, telegram: { configured: false }, wxpusher: { configured: false }, pushplus: { configured: false } },
     })
     notifyEventsMock.mockResolvedValue({ items: [] })
-    latestVersionMock.mockResolvedValue({ latest: '0.7.3', isNewer: false })
+    latestVersionMock.mockResolvedValue({ latest: pkg.version, isNewer: false })
   })
 
   it('renders the WxPusher SPT field with the recommend badge and the 2-step helper', async () => {
@@ -383,6 +381,28 @@ describe('SettingsView notification page (L3 channels)', () => {
         },
       })
     })
+  })
+
+  it('搜索只保留匹配行并能找到本版更新', async () => {
+    render(<SettingsView onBack={() => {}} />)
+    const input = await screen.findByPlaceholderText('搜索设置…')
+    fireEvent.change(input, { target: { value: '皮肤商店' } })
+    expect(screen.getByText('皮肤商店')).toBeTruthy()
+    expect(screen.queryByText(/没有匹配|主机配置|背景图/)).toBeNull()
+    fireEvent.change(input, { target: { value: '本版更新' } })
+    expect(screen.queryByText('皮肤商店')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /关于/ }))
+    expect(await screen.findByRole('region', { name: '本版更新' })).toBeTruthy()
+  })
+
+  it('加载失败显示重试，成功后才显示空收件箱', async () => {
+    notifyEventsMock.mockRejectedValueOnce(new Error('503'))
+    render(<SettingsView onBack={() => {}} />)
+    fireEvent.click(await screen.findByRole('button', { name: /通知/ }))
+    expect(await screen.findByText(/通知读取失败/)).toBeTruthy()
+    expect(screen.queryByText(/暂无通知/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    expect(await screen.findByText(/暂无通知/)).toBeTruthy()
   })
 
   it('shows the inbox empty state when the host has no recent decisions', async () => {
@@ -460,19 +480,55 @@ describe('SettingsView notification page (L3 channels)', () => {
     expect(privacy.getAttribute('aria-checked')).toBe('true')
   })
 
-  it('flags a newer published version from the About sheet', async () => {
-    latestVersionMock.mockResolvedValue({ latest: '0.7.4', isNewer: true })
+  it('shows bundled release highlights even when diagnostics fail, without querying npm', async () => {
+    vi.mocked(readDiagnostics).mockRejectedValueOnce(new Error('offline'))
     render(<SettingsView onBack={() => {}} />)
     fireEvent.click(await screen.findByText('关于'))
-    fireEvent.click(screen.getByRole('button', { name: '检查更新' }))
-    expect(await screen.findByText(/发现新版本 0\.7\.4/)).toBeTruthy()
+    const notes = screen.getByRole('region', { name: '本版更新' })
+    expect(within(notes).getAllByRole('listitem')).toHaveLength(5)
+    for (const label of ['离线消息待核实', '核实送达', '在 DSH 置顶', '多目录', '搜索', '阅读位置', '继续执行', '斜杠命令', '加载中间消息']) {
+      expect(notes.textContent).toContain(label)
+    }
+    expect(latestVersionMock).not.toHaveBeenCalled()
   })
 
-  it('confirms the latest version from the About sheet', async () => {
+  it.each([
+    ['99.0.0', true, '可在桌面端'],
+    [pkg.version, false, '与本机版本一致'],
+    ['2.1.0', false, '本机版本较新'],
+  ] as const)('distinguishes the installed version from npm %s', async (latest, isNewer, verdict) => {
+    latestVersionMock.mockResolvedValueOnce({ latest, isNewer })
     render(<SettingsView onBack={() => {}} />)
     fireEvent.click(await screen.findByText('关于'))
     fireEvent.click(screen.getByRole('button', { name: '检查更新' }))
-    expect(await screen.findByText(/已是最新版本/)).toBeTruthy()
+    const result = await screen.findByText(/npm 最新版/)
+    expect(result.textContent).toContain(latest)
+    expect(result.textContent).toContain(verdict)
+    expect(screen.getByText(/本机版本 \d/).textContent).toContain(pkg.version)
+  })
+
+  it('keeps notes available after a failed check and allows retry', async () => {
+    latestVersionMock.mockRejectedValueOnce(new Error('offline'))
+    render(<SettingsView onBack={() => {}} />)
+    fireEvent.click(await screen.findByText('关于'))
+    const check = screen.getByRole('button', { name: '检查更新' })
+    fireEvent.click(check)
+    expect(await screen.findByText(/暂时无法查询 npm/)).toBeTruthy()
+    expect(screen.getByRole('region', { name: '本版更新' })).toBeTruthy()
+    fireEvent.click(check)
+    expect(await screen.findByText(/与本机版本一致/)).toBeTruthy()
+    expect(screen.queryByText(/暂时无法查询 npm/)).toBeNull()
+  })
+
+  it('identifies a stale cached page when the host has a different plugin version', async () => {
+    vi.mocked(readDiagnostics).mockResolvedValueOnce({ checks: [], palmVersion: '1.7.1', now: 1 })
+    render(<SettingsView onBack={() => {}} />)
+    fireEvent.click(await screen.findByText('关于'))
+    const warning = await screen.findByText(/宿主版本 1\.7\.1/)
+    expect(warning.textContent).toContain('刷新')
+    expect(warning.textContent).toContain('暂存')
+    fireEvent.click(screen.getByRole('button', { name: '检查更新' }))
+    expect((await screen.findByText(/npm 最新版/)).textContent).toBe(`npm 最新版 ${pkg.version}`)
   })
 
   it('shows the notification content gates with the quiet defaults', async () => {

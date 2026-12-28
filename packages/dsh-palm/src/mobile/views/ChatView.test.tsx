@@ -546,6 +546,16 @@ beforeAll(() => { tailAutoExpand.observe(document.body, { childList: true, subtr
 afterAll(() => { tailAutoExpand.disconnect() })
 
 describe('ChatView message folds', () => {
+  it('过期的尾页不能当成最终结果或污染新正文，立即绕开缓存补读一次', async () => {
+    loadChatPageMock.mockResolvedValueOnce(rowPage([
+      makeEntry('user/message', { id: 'stale', role: 'user', content: [{ type: 'text', text: '不连续的旧尾页' }] }, 123),
+    ], { source: 'log', stale: true })).mockResolvedValue(rowPage(settledTurnEvents()))
+    render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    expect(await screen.findByText('已完成修改')).toBeTruthy()
+    expect(screen.queryByText('不连续的旧尾页')).toBeNull()
+    expect(loadChatPageMock.mock.calls[1]?.[6]?.bypassEntryCache).toBe(true)
+  })
+
   it('keeps reasoning inside the collapsed process group and reveals it after two taps', async () => {
     loadChatPageMock.mockResolvedValue(rowPage(settledTurnEvents()))
     render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
@@ -1639,15 +1649,29 @@ describe('ChatView composer', () => {
     expect(promptMock).not.toHaveBeenCalled()
   })
 
-  it('long-press opens the delivery sheet and 插话 sends with mode=steer (F3)', async () => {
-    loadChatPageMock.mockResolvedValue(rowPage(turnEvents()))
-    render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
-    await screen.findByText('已完成修改')
-
-    const input = inputBox()
-    fireEvent.change(input, { target: { value: '插一句' } })
+  it('空闲时长按不提供插话，运行时才可选发送方式', async () => {
+    loadChatPageMock.mockResolvedValue(rowPage([]))
+    const mux = new FakeMux()
+    render(<ChatView session={session} mux={mux as never} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    await screen.findByRole('button', { name: '发送' })
+    fireEvent.change(inputBox(), { target: { value: '插一句' } })
     vi.useFakeTimers()
-    const sendButton = screen.getByRole('button', { name: '发送' })
+    const idle = screen.getByRole('button', { name: '发送' })
+    fireEvent.pointerDown(idle)
+    act(() => { vi.advanceTimersByTime(600) })
+    fireEvent.pointerUp(idle)
+    vi.useRealTimers()
+    expect(screen.queryByRole('menuitem', { name: /插话/ })).toBeNull()
+    emitSessionEvent(mux, 'turn/start', 1)
+    const sendButton = await screen.findByRole('button', { name: '排队发送' })
+    const delivery = screen.getByRole('button', { name: /发送方式.*默认排队/ })
+    expect(delivery.closest('.chat-meta-right')).not.toBeNull()
+    expect(delivery.textContent).toBe('发送方式')
+    fireEvent.click(delivery)
+    expect(await screen.findByRole('menuitem', { name: /插话/ })).toBeTruthy()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => { expect(screen.queryByRole('menuitem', { name: /插话/ })).toBeNull() })
+    vi.useFakeTimers()
     fireEvent.pointerDown(sendButton)
     act(() => { vi.advanceTimersByTime(600) })
     fireEvent.pointerUp(sendButton)
@@ -1766,6 +1790,34 @@ describe('ChatView scrolling', () => {
     expect(scrollWrites.at(-1)).toBe(800)
   })
 
+  it.each(['live-first', 'history-first'])('paints the valid tail before slow history and keeps both it and live arrivals exactly once (%s)', async order => {
+    const more = Promise.withResolvers<ChatPageResult>()
+    const question = (id: string, text: string, seq: number) => makeEntry('user/message', {
+      id, role: 'user', content: [{ type: 'text', text }],
+    }, seq)
+    loadChatPageMock.mockResolvedValueOnce(rowPage([question('u15', '当页可见', 15)], { hasMore: true }))
+    loadChatPageMock.mockReturnValueOnce(more.promise)
+    const mux = new FakeMux()
+    render(<ChatView session={session} mux={mux as never} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    await waitFor(() => expect(loadChatPageMock).toHaveBeenCalledTimes(2))
+    expect(screen.queryAllByText('当页可见')).toHaveLength(1)
+    // Live events normally land on the next animation frame. A suspended
+    // tab may only run the timer fallback, after the older page commits.
+    const held = order === 'history-first' ? vi.spyOn(globalThis, 'requestAnimationFrame').mockReturnValue(999) : undefined
+    try {
+      await act(async () => {
+        mux.emit({ type: 'session/event', sessionId: 's-1', event: question('u16', '实时到达', 16).event })
+      })
+      if (order === 'live-first') await screen.findByText('实时到达')
+      await act(async () => { more.resolve(rowPage([question('u2', '较早记录', 2)])) })
+      await screen.findByText('较早记录')
+      await screen.findByText('实时到达')
+      for (const text of ['较早记录', '当页可见', '实时到达']) expect(screen.getAllByText(text)).toHaveLength(1)
+    } finally {
+      held?.mockRestore()
+    }
+  })
+
   it('auto-extends the opening tail with one silent older page when more history exists', async () => {
     loadChatPageMock.mockResolvedValueOnce(rowPage(turnEvents(), { hasMore: true }))
     loadChatPageMock.mockResolvedValueOnce(rowPage(turnEvents(), { hasMore: false }))
@@ -1778,6 +1830,64 @@ describe('ChatView scrolling', () => {
     expect(secondCall?.[1]).toBeDefined()
     // The second page has no more history, so the manual button stays hidden.
     expect(screen.queryByRole('button', { name: /加载更早的消息/ })).toBeNull()
+  })
+
+  it('shows even a single cached user row when the network load fails', async () => {
+    vi.mocked(loadCachedHistory).mockResolvedValueOnce(rowPage(turnEvents().slice(0, 1)))
+    loadChatPageMock.mockRejectedValue(new Error('offline'))
+    render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    expect(await screen.findByText('改一下代码')).toBeTruthy()
+  })
+
+  it('preserves history and folds the buffered stream once when the network fails before the cache resolves', async () => {
+    const mux = new FakeMux()
+    const cache = Promise.withResolvers<ChatPageResult>()
+    const network = Promise.withResolvers<ChatPageResult>()
+    vi.mocked(loadCachedHistory).mockReturnValueOnce(cache.promise)
+    loadChatPageMock.mockReturnValueOnce(network.promise)
+    render(<ChatView session={session} mux={mux as never} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    emitSessionFrame(mux, 'user/message', 1, 1000, { id: 'after', role: 'user', content: [{ type: 'text', text: '刚到的消息' }] })
+    await act(async () => { network.reject(new Error('offline')) })
+    await act(async () => { cache.resolve(rowPage(turnEvents().slice(0, 1))) })
+    expect(await screen.findByText('刚到的消息')).toBeTruthy()
+    expect(screen.getAllByText('改一下代码')).toHaveLength(1)
+    expect(screen.getAllByText('刚到的消息')).toHaveLength(1)
+  })
+
+  it('continues receiving live frames in B and then A without a new ChatView instance', async () => {
+    const mux = new FakeMux()
+    const chat = (id: string) => <ChatView session={{ ...session, sessionId: id }} mux={mux as never} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />
+    loadChatPageMock.mockImplementation(async id => rowPage([makeEntry('user/message', {
+      id: 'earlier-' + id, role: 'user', content: [{ type: 'text', text: '历史 ' + id }],
+    }, 1)]))
+    const mounted = render(chat('s-1'))
+    await screen.findByText('历史 s-1')
+    for (const id of ['s-2', 's-1']) {
+      mounted.rerender(chat(id))
+      await screen.findByText('历史 ' + id)
+      act(() => mux.emit({ type: 'session/event', sessionId: id, event: makeEntry('user/message', {
+        id: 'later-' + id, role: 'user', content: [{ type: 'text', text: '实时 ' + id }],
+      }, 2).event }))
+      expect(await screen.findByText('实时 ' + id)).toBeTruthy()
+      expect(screen.getAllByText(/^实时 /)).toHaveLength(1)
+    }
+  })
+
+  it('replaces a distant cached prefix when the server returns a new tail so pagination can fill the gap', async () => {
+    const row = (seq: number) => ({ id: 'portion-' + seq, kind: 'user' as const, seq, text: '记录 ' + seq, time: 1000 + seq })
+    const network = Promise.withResolvers<ChatPageResult>()
+    vi.mocked(loadCachedHistory).mockResolvedValueOnce({
+      rows: Array.from({ length: 16 }, (_, index) => row(index + 1)), maxSeq: 16, hasMore: false,
+    })
+    loadChatPageMock.mockReturnValueOnce(network.promise).mockResolvedValueOnce({
+      rows: [row(499)], maxSeq: 499, hasMore: false,
+    })
+    render(<ChatView session={session} onBack={() => {}} showToolCalls showSystemMessages={false} />)
+    expect(await screen.findByText('记录 16')).toBeTruthy()
+    await act(async () => { network.resolve({ rows: [row(500), row(501)], maxSeq: 501, hasMore: true }) })
+    expect(await screen.findByText('记录 501')).toBeTruthy()
+    expect(screen.queryByText('记录 16')).toBeNull()
+    expect(screen.getByText('记录 499')).toBeTruthy()
   })
 
   it('re-pins to the new bottom when the page lands after the cache seed', async () => {
@@ -1867,14 +1977,8 @@ describe('ChatView scrolling', () => {
     let release!: (page: ChatPageResult) => void
     loadChatPageMock.mockReturnValueOnce(new Promise<ChatPageResult>(resolve => { release = resolve }))
     render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
-    // 首屏一次成型后，铺开链的页与尾页合成同一次提交：先放行挂起的那一页再断言落点。
-    scrollHeightMock = 2000
-    await act(async () => { release?.(rowPage(turnEvents(), { hasMore: false })) })
     await screen.findByText('已完成修改')
-    await waitFor(() => { expect(scrollWrites.at(-1)).toBe(2000) })
-    // The older page resolves as one commit that grows the real height far
-    // beyond the stale tail (12 heavy rows → 2000px). The re-follow must
-    // observe the committed height, never the pre-commit one.
+    await waitFor(() => expect(loadChatPageMock).toHaveBeenCalledTimes(2))
     scrollHeightMock = 2000
     await act(async () => { release?.(rowPage(turnEvents(), { hasMore: false })) })
     await waitFor(() => { expect(scrollWrites.at(-1)).toBe(2000) })
@@ -2535,10 +2639,10 @@ describe('ChatView display toggles and context usage', () => {
     expect(container.querySelector('.chat-proc')!.contains(answer)).toBe(false)
   })
 
-  it('renders the context percent in the pure-display status group', async () => {
+  it('uses projected occupancy after compaction and falls back to reported pressure', async () => {
     loadChatPageMock.mockResolvedValue(rowPage(turnEvents(), {
       projections: {
-        values: { contextPressure: { contextWindow: 100_000, pressureTokens: 30_000, projectedTokens: 30_000 } },
+        values: { contextPressure: { contextWindow: 100_000, pressureTokens: 84_000, projectedTokens: 30_000 } },
       },
     }))
     const { container } = render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
@@ -2552,7 +2656,7 @@ describe('ChatView display toggles and context usage', () => {
     // 2026-11-12 用户：圆环点开要能看到进度条，还要有个压缩上下文的小按钮。
     loadChatPageMock.mockResolvedValue(rowPage(turnEvents(), {
       projections: {
-        values: { contextPressure: { contextWindow: 100_000, pressureTokens: 30_000, projectedTokens: 30_000 } },
+        values: { contextPressure: { contextWindow: 100_000, pressureTokens: 30_000 } },
       },
     }))
     render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
@@ -2765,6 +2869,8 @@ describe('ChatView stop button (#1041)', () => {
     expect(stopButton.disabled).toBe(false)
 
     fireEvent.click(stopButton)
+    expect(cancelSessionMock).not.toHaveBeenCalled()
+    fireEvent.click(await screen.findByRole('button', { name: '确认停止' }))
     await waitFor(() => expect(cancelSessionMock).toHaveBeenCalledWith('s-1'))
 
     // Turn ends: the primary flips back to send.
@@ -2785,6 +2891,8 @@ describe('ChatView stop button (#1041)', () => {
     emitSessionEvent(mux, 'turn/start', 1)
     const stopButton = (await screen.findByRole('button', { name: '停止' })) as HTMLButtonElement
     fireEvent.click(stopButton)
+    expect(cancelSessionMock).not.toHaveBeenCalled()
+    fireEvent.click(await screen.findByRole('button', { name: '确认停止' }))
 
     // In flight: disabled and re-labeled; a second tap cannot double-submit.
     const inflight = (await screen.findByRole('button', { name: '停止中' })) as HTMLButtonElement
@@ -2806,6 +2914,7 @@ describe('ChatView stop button (#1041)', () => {
 
     emitSessionEvent(mux, 'turn/start', 1)
     fireEvent.click(await screen.findByRole('button', { name: '停止' }))
+    fireEvent.click(await screen.findByRole('button', { name: '确认停止' }))
     expect(await screen.findByText(/cancel exploded/)).toBeTruthy()
   })
 
@@ -3740,6 +3849,49 @@ describe('ChatView text selection vs custom menu', () => {
     expect(top).toBeGreaterThan(0)
   })
 
+  async function openRevision() {
+    await renderOneTurn()
+    promptMock.mockClear()
+    fireEvent.contextMenu(await screen.findByText('改一下代码'))
+    fireEvent.click(await screen.findByRole('menuitem', { name: '编辑并重新发送' }))
+    const dialog = await screen.findByRole('dialog', { name: '编辑并重新发送' })
+    const input = within(dialog).getByRole('textbox') as HTMLTextAreaElement
+    const submit = within(dialog).getByRole('button', { name: '发送' })
+    return { dialog, input, submit }
+  }
+
+  it('revision keeps line breaks and ignores Enter during composition', async () => {
+    const { input, submit } = await openRevision()
+    const text = '  line A\n    line B'
+    fireEvent.change(input, { target: { value: text } })
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true, keyCode: 229 })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(promptMock).not.toHaveBeenCalled()
+    expect(input.tagName).toBe('TEXTAREA')
+    fireEvent.click(submit)
+    await waitFor(() => expect(promptMock).toHaveBeenCalledTimes(1))
+    expect(promptMock.mock.calls[0]?.[1]).toEqual([{ type: 'text', text: expect.stringContaining(text) }])
+  })
+
+  it('revision survives a missing receipt and only closes on confirmed retry', async () => {
+    const { dialog, input, submit } = await openRevision()
+    const text = 'updated answer'
+    fireEvent.change(input, { target: { value: text } })
+    let fail!: (reason: Error) => void
+    promptMock.mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+    fireEvent.click(submit)
+    fireEvent.click(submit)
+    expect(promptMock).toHaveBeenCalledTimes(1)
+    await act(async () => { fail(new Error('timeout')) })
+    expect(dialog.isConnected).toBe(true)
+    expect(input.value).toBe(text)
+    fireEvent.click(submit)
+    await waitFor(() => expect(dialog.isConnected).toBe(false))
+    expect(promptMock).toHaveBeenCalledTimes(2)
+    expect(promptMock.mock.calls[0]?.[2]).toBeTruthy()
+    expect(promptMock.mock.calls[1]?.[2]).toEqual(promptMock.mock.calls[0]?.[2])
+  })
+
   it('edits and resends a user message through the context menu', async () => {
     await renderOneTurn()
     promptMock.mockClear()
@@ -3889,16 +4041,89 @@ describe('ChatView voice cleanup', () => {
   })
 })
 
+describe('ChatView delivery boundaries', () => {
+  it('A1 keeps the queued copy of another session even when this transcript has identical text', async () => {
+    rememberQueuedEcho({ sessionId: 's-2', text: '改一下代码', at: Date.now() })
+    loadChatPageMock.mockResolvedValue(rowPage(settledTurnEvents()))
+    render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    await screen.findByText('已完成修改')
+    expect(readQueuedEchoes().map(item => item.sessionId)).toContain('s-2')
+  })
+
+  it('reconciles the actual host request even when the same text is already present', async () => {
+    localStorage.setItem('dsh.palm.queuedEcho', JSON.stringify(['a', 'b'].map(requestId => ({
+      sessionId: 's-1', text: '改一下代码', at: Date.now(), requestId, afterSeq: 5,
+    }))))
+    loadChatPageMock.mockResolvedValue(rowPage([...settledTurnEvents(),
+      makeEntry('user/message', { id: 'user-2', role: 'user', source: { kind: 'user', rpcId: 'b' },
+        content: [{ type: 'text', text: '改一下代码' }] }, 7),
+    ]))
+    render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    await screen.findByText('已完成修改')
+    expect(readQueuedEchoes()).toMatchObject([{ requestId: 'a' }])
+  })
+
+  it('expires a ghost after the original deadline even after the ack and keeps the waiting status', async () => {
+    loadChatPageMock.mockResolvedValue(rowPage([]))
+    render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    const input = await findComposer()
+    vi.useFakeTimers()
+    try {
+      fireEvent.change(input, { target: { value: 'no echo' } })
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+      await flushPageLoad()
+      expect(document.querySelector('[data-outgoing-id]')).toBeTruthy()
+      await act(async () => { await vi.advanceTimersByTimeAsync(8100) })
+      expect(document.querySelector('[data-outgoing-id]')).toBeNull()
+      expect(document.body.textContent).toContain('等待模型')
+    } finally { vi.useRealTimers() }
+  })
+
+  it.each(['改一下代码', '继续处理'])('A2 shows a new outgoing %s despite a previous answer', async text => {
+    loadChatPageMock.mockResolvedValue(rowPage(settledTurnEvents()))
+    let accept!: () => void
+    promptMock.mockImplementationOnce(() => new Promise(resolve => { accept = () => resolve(undefined) }))
+    const mux = new FakeMux()
+    render(<ChatView session={session} mux={mux as never} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    await screen.findByText('已完成修改')
+    const input = await findComposer()
+    fireEvent.change(input, { target: { value: text } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => expect(accept).toBeTypeOf('function'))
+    const ghost = document.querySelector('[data-outgoing-id] .chat-msg-text')?.textContent
+    await act(async () => { accept() })
+    expect(ghost).toBe(text)
+    act(() => {
+      emitSessionFrame(mux, 'user/message', 7, Date.now(), { id: 'u-2', role: 'user', content: [{ type: 'text', text }] })
+    })
+    await waitFor(() => expect(document.querySelector('[data-outgoing-id]')).toBeNull())
+  })
+})
+
 describe('ChatView queued echo', () => {
-  it('hands a queued message back to the composer when a host restart swallowed it', async () => {
-    // 队列只活在宿主内存里：重启后这条既不在 inbox、也没进对话，必须还给用户，
-    // 不能让「已排队」变成字消失了。
+  it('keeps a legacy echo with the same text as an old turn until the user dismisses it', async () => {
+    rememberQueuedEcho({ sessionId: 's-1', text: '改一下代码', at: Date.now() - 60_000 })
+    loadChatPageMock.mockResolvedValue(rowPage(settledTurnEvents()))
+    render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    await screen.findByText('已完成修改')
+    expect(readQueuedEchoes()).toHaveLength(1)
+    const offer = await screen.findByRole('group', { name: '核实排队消息' })
+    fireEvent.click(within(offer).getByRole('button', { name: '忽略' }))
+    await waitFor(() => expect(readQueuedEchoes()).toHaveLength(0))
+    expect(promptMock).not.toHaveBeenCalled()
+  })
+
+  it('offers manual recovery when a legacy queue entry cannot be verified', async () => {
+    // Older drafts lack exact request IDs. Recovery requires the user's choice.
     localStorage.setItem('dsh.palm.queuedEcho', JSON.stringify([
       { sessionId: 's-1', text: '重启前排队的那句话', at: Date.now() - 60_000 },
     ]))
     loadChatPageMock.mockResolvedValue(rowPage(turnEvents()))
     render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
     const input = await findComposer() as HTMLTextAreaElement
+    const recover = await screen.findByRole('button', { name: '恢复到输入框' })
+    expect(input.value).toBe('')
+    fireEvent.click(recover)
     await waitFor(() => {
       expect(input.value).toBe('重启前排队的那句话')
     })
@@ -4011,6 +4236,15 @@ describe('ChatView 语音输入：就地录音（2026-11-12 从 + 面板搬到�
 })
 
 describe('ChatView send failure', () => {
+  it('IME confirmation with keyCode 229 cannot send the main draft', async () => {
+    loadChatPageMock.mockResolvedValue(rowPage(turnEvents()))
+    render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    const input = await findComposer()
+    fireEvent.change(input, { target: { value: '选词中' } })
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter', keyCode: 229, isComposing: false }) })
+    expect(promptMock).not.toHaveBeenCalled()
+  })
+
   it('keeps the draft on a failed send and surfaces the error line', async () => {
     loadChatPageMock.mockResolvedValue(rowPage(turnEvents()))
     render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
@@ -4029,6 +4263,23 @@ describe('ChatView send failure', () => {
 })
 
 describe('ChatView offline banner', () => {
+  it('shows only the current session’s uncertain delivery and can recheck without resubmitting', async () => {
+    const pending = { id: 'x', sessionId: 's-1', text: '待核对的草稿', queuedAt: 1, sending: true }
+    const other = { ...pending, id: 'y', sessionId: 's-2', text: '别的会话的未知消息' }
+    vi.mocked(listOutbox).mockResolvedValue([other, pending])
+    try {
+      loadChatPageMock.mockResolvedValue(rowPage([]))
+      render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+      await findComposer()
+      await waitFor(() => expect(screen.queryByText(pending.text)).toBeTruthy())
+      expect(screen.queryByText(other.text)).toBeNull()
+      vi.mocked(listOutbox).mockResolvedValue([other])
+      fireEvent.click(screen.getByRole('button', { name: '核实送达' }))
+      await waitFor(() => expect(screen.queryByText(pending.text)).toBeNull())
+      expect(promptMock).not.toHaveBeenCalled()
+    } finally { vi.mocked(listOutbox).mockResolvedValue([]) }
+  })
+
   it('ignores a lying navigator.onLine: the banner only follows real requests', async () => {
     // 真机故障：安卓上 navigator.onLine 会一直停在 false，横幅就永远挂着、
     // 消息永远进离线队列，而网络其实早就好了。所以启动时不采信它。
@@ -4122,19 +4373,19 @@ describe('ChatView pending-message queue dock', () => {
       })
     })
     expect(await screen.findByText('排队消息')).toBeTruthy()
-    // 删除必须同时清掉本地底稿：留下的底稿会在 20 秒后被对账当成「没送达」放回输入框，
-    // 用户会看到自己刚删掉的排队消息自己复活。
-    rememberQueuedEcho({ sessionId: 's-1', text: '排队消息', at: Date.now() })
-    expect(readQueuedEchoes().some(echo => echo.text === '排队消息')).toBe(true)
+    // 同文的旧底稿无法确认归属。删除只清理 q1。
+    const legacy = { sessionId: 's-1', text: '排队消息', at: Date.now() }
+    rememberQueuedEcho(legacy)
+    rememberQueuedEcho({ ...legacy, itemId: 'q1', requestId: 'submit-1' })
+    expect(readQueuedEchoes()).toHaveLength(2)
     // Remove calls updateQueue.
     fireEvent.click(screen.getByRole('button', { name: '删除排队消息' }))
     await waitFor(() => { expect(updateQueueMock).toHaveBeenCalledWith('s-1', 'q1', { kind: 'remove' }) })
-    await waitFor(() => { expect(readQueuedEchoes().some(echo => echo.text === '排队消息')).toBe(false) })
+    await waitFor(() => { expect(readQueuedEchoes()).toMatchObject([legacy]) })
+    expect(readQueuedEchoes()[0]?.itemId).toBeUndefined()
   })
 
-  it('follows an edit: the echo carries the new text, not the old one', async () => {
-    // 编辑后底稿还留着旧文本，认领时对账会把旧文本当「没送达」放回输入框 —— 用户看到
-    // 自己改过的排队消息又变回原样，还会重复发送。
+  it('edits the matching queued echo while preserving an unrelated legacy copy', async () => {
     loadChatPageMock.mockResolvedValue(rowPage([]))
     const mux = new FakeMux()
     render(<ChatView session={session} mux={mux as never} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
@@ -4147,7 +4398,9 @@ describe('ChatView pending-message queue dock', () => {
       })
     })
     expect(await screen.findByText('排队原文')).toBeTruthy()
-    rememberQueuedEcho({ sessionId: 's-1', text: '排队原文', at: Date.now() })
+    const legacy = { sessionId: 's-1', text: '排队原文', at: Date.now() }
+    rememberQueuedEcho(legacy)
+    rememberQueuedEcho({ ...legacy, itemId: 'q2', requestId: 'submit-2', afterSeq: 8 })
     fireEvent.click(screen.getByRole('button', { name: '排队消息：排队原文' }))
     fireEvent.click(screen.getByRole('menuitem', { name: '编辑' }))
     const editor = document.querySelector('.queue-dockInput') as HTMLInputElement
@@ -4157,9 +4410,8 @@ describe('ChatView pending-message queue dock', () => {
       expect(updateQueueMock).toHaveBeenCalledWith('s-1', 'q2', { kind: 'edit', content: [{ type: 'text', text: '改后文本' }] })
     })
     await waitFor(() => {
-      const texts = readQueuedEchoes().map(echo => echo.text)
-      expect(texts).toContain('改后文本')
-      expect(texts).not.toContain('排队原文')
+      expect(readQueuedEchoes()).toMatchObject([legacy, { itemId: 'q2', text: '改后文本', requestId: 'submit-2', afterSeq: 8 }])
+      expect(readQueuedEchoes()[0]?.itemId).toBeUndefined()
     })
   })
 
@@ -4263,9 +4515,9 @@ describe('ChatView pending-message queue dock', () => {
     expect(dock).not.toBeNull()
     expect(inputbar).not.toBeNull()
     expect(meta).not.toBeNull()
-    // 计数与「当前任务结束后执行」在卡的头行，不再另起一条横条。
+    // 计数与「等待宿主调度」在卡的头行，不再另起一条横条。
     expect(dock?.textContent).toContain('1 条排队')
-    expect(dock?.textContent).toContain('当前任务结束后执行')
+    expect(dock?.textContent).toContain('等待宿主调度')
     expect(container.querySelector('.chat-queue')).toBeNull()
     expect(dock !== null && inputbar !== null && (dock.compareDocumentPosition(inputbar) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
     expect(inputbar !== null && meta !== null && (inputbar.compareDocumentPosition(meta) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
@@ -4607,6 +4859,23 @@ describe('ChatView pending-message queue dock', () => {
     await screen.findByRole('button', { name: '暂停目标' })
   })
 
+  it.each([new RpcCallError({ code: 'goal-action-failed', message: 'conflict' }), new Error('timeout')])(
+    'goal action failure does not replay a write through commands (%s)', async reason => {
+      loadChatPageMock.mockResolvedValue(rowPage([]))
+      const mux = new FakeMux()
+      const api = await import('../api.ts')
+      vi.mocked(api.goalAction).mockRejectedValueOnce(reason)
+      render(<ChatView session={session} mux={mux as never} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+      await screen.findByRole('button', { name: '发送' })
+      act(() => {
+        mux.emit({ type: 'session/projection', sessionId: 's-1', key: 'goal', value: { current: { id: 'g-1', objective: 'test', phase: 'active', revision: 1 } } })
+      })
+      await act(async () => { fireEvent.click(await screen.findByRole('button', { name: '暂停目标' })) })
+      expect(api.goalAction).toHaveBeenCalledTimes(1)
+      expect(sendCommandMock).not.toHaveBeenCalled()
+    },
+  )
+
   it('falls back to the /goal command when the host has no goal service', async () => {
     // 老宿主没有 mobile.goalAction：动作仍要生效，只是语义精度退化到命令行那条路。
     loadChatPageMock.mockResolvedValue(rowPage([]))
@@ -4662,6 +4931,37 @@ describe('ChatView pending-message queue dock', () => {
     await waitFor(() => {
       expect(vi.mocked(sendCommandMock)).toHaveBeenCalledWith('s-1', '/goal 把手机端命令模块对齐桌面')
     })
+  })
+
+  it('keeps an unknown slash draft and never forwards it to prompt', async () => {
+    loadChatPageMock.mockResolvedValue(rowPage([]))
+    sendCommandMock.mockResolvedValueOnce({ matched: false })
+    render(<><ChatView session={session} mux={new FakeMux() as never} onBack={() => {}} showToolCalls={true} showSystemMessages={false} /><ToastHost /></>)
+    const input = await screen.findByRole('textbox') as HTMLTextAreaElement
+    fireEvent.change(input, { target: { value: '/missing private' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByText(/当前会话没有这个命令/)).toBeTruthy()
+    expect(input.value).toBe('/missing private')
+    expect(promptMock).not.toHaveBeenCalled()
+  })
+
+  it('finds a Chinese alias inline and runs a claimed command without arguments', async () => {
+    loadChatPageMock.mockResolvedValue(rowPage([]))
+    render(<ChatView session={session} mux={new FakeMux() as never} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    fireEvent.change(await screen.findByRole('textbox'), { target: { value: '/目' } })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /goal/ }))
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => { expect(sendCommandMock).toHaveBeenCalledWith('s-1', '/goal') })
+    expect(promptMock).not.toHaveBeenCalled()
+  })
+
+  it('forwards only a host-confirmed skill as a skill prompt', async () => {
+    loadChatPageMock.mockResolvedValue(rowPage([]))
+    sendCommandMock.mockResolvedValueOnce({ matched: true, skill: true })
+    render(<ChatView session={session} mux={new FakeMux() as never} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    fireEvent.change(await screen.findByRole('textbox'), { target: { value: '/check sample' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => { expectCalledWithPrefix(promptMock, 's-1', [{ type: 'text', text: '/check sample' }]) })
   })
 
   it('claims a command the user typed by hand once the directory arrives', async () => {
@@ -4756,7 +5056,7 @@ describe('ChatView pending-message queue dock', () => {
     // converges via the next session/queue frame or the session/subscribed
     // re-baseline, never by a local clear on failure.
     await waitFor(() => {
-      expect((screen.getByRole('button', { name: '立即插入当前回合' }) as HTMLButtonElement).disabled).toBe(true)
+      expect(screen.queryByRole('button', { name: '立即插入当前回合' })).toBeNull()
     })
     expect(screen.queryByText('插话消息')).not.toBeNull()
   })
@@ -6798,6 +7098,39 @@ describe('ChatView 会话内搜索（期 3）', () => {
     expect(document.querySelectorAll('.chat-search-mark')).toHaveLength(2)
     fireEvent.click(screen.getByRole('button', { name: '下一个' }))
     await waitFor(() => { expect(document.querySelector('.chat-search-count')?.textContent ?? '').toMatch(/^\d+\/\d+\+?$/) })
+  })
+
+  it('索引未就绪时，跨窗口逐个定位已加载的命中，重复搜同一行仍能回到该行', async () => {
+    const events = Array.from({ length: 160 }, (_, index) => makeEntry('user/message', {
+      id: 'u' + index, role: 'user',
+      content: [{ type: 'text', text: 'sample' + index + (index === 2 ? ' 早期 唯一 命中 命中' : index === 157 ? ' 命中' : '') }],
+    }, index + 1))
+    loadChatPageMock.mockResolvedValueOnce(rowPage(events, { hasMore: false }))
+    historyMock.mockResolvedValue(historyPage([]))
+    searchSessionsMock.mockResolvedValue({ items: [], total: 0, hasMore: false, tookMs: 1, fallback: true })
+    render(<ChatView session={session} onBack={() => {}} showToolCalls={true} showSystemMessages={false} />)
+    await screen.findByText(/sample159/)
+    expect(document.querySelector('[data-message-id="u2"]')).toBeNull()
+    openSessionSearch()
+    const input = screen.getByPlaceholderText('搜索本会话…')
+    const enter = (value: string) => fireEvent.change(input, { target: { value } })
+    const count = (index: number, total: number) => waitFor(() => {
+      expect(document.querySelector('.chat-search-count')?.textContent?.replace('+', '')).toBe(index + '/' + total)
+    })
+    enter('唯一')
+    await count(1, 1)
+    await waitFor(() => expect(document.querySelector('[data-message-id="u2"] .chat-search-mark')).not.toBeNull())
+    enter('命中')
+    await count(1, 3)
+    fireEvent.click(screen.getByRole('button', { name: '下一个' }))
+    await count(2, 3)
+    fireEvent.click(screen.getByRole('button', { name: '下一个' }))
+    await count(3, 3)
+    await waitFor(() => expect(document.querySelector('[data-message-id="u157"] .chat-search-mark')).not.toBeNull())
+    fireEvent.click(screen.getByRole('button', { name: '上一个' }))
+    await count(2, 3)
+    await waitFor(() => expect(document.querySelectorAll('[data-message-id="u2"] .chat-search-mark')).toHaveLength(2))
+    expect(document.querySelectorAll('[data-row-key]').length).toBeLessThanOrEqual(96)
   })
   it('按词查询后计数按 seq 升序走，下一个/上一个循环', async () => {
     // 首屏不带这个词：自动跳转不翻页，计数先显示 `0/2+`；命中行在下一页里，

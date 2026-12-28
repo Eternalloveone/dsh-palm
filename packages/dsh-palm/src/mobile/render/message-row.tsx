@@ -11,7 +11,7 @@
 import { memo, type CSSProperties } from 'react'
 import { formatTime } from '../shared/time.ts'
 import type { RenderMessage } from './messages.ts'
-import { triggerEmojiOf, triggerTitleOf } from './messages.ts'
+import { canPaintMessage, triggerEmojiOf, triggerTitleOf } from './messages.ts'
 import { CollapsibleText } from './markdown-text.tsx'
 import { DeliveryCard, type DeliveryDeliverable, type DeliveryFileChange, type DeliveryState } from '../ui/delivery-card.tsx'
 import type { TaskSteps } from '../session/task-status.ts'
@@ -48,7 +48,7 @@ export function resetEnteredIds(): void {
   enteredIds.clear()
 }
 
-export const MessageRow = memo(function MessageRow({ message, rowKey, sessionId, showToolCalls, showSystemMessages, showTime = true, focused = false, focusedQuery, anchorQuery, focusExpand = false, style, onRegenerate, onOpenFile, onOpenChanges, hostNow, hostNowMs, liveTurnStartAt, liveTurn, settled, hydrated, enter, turnGoal, modelName, turnSteps, turnChanges, turnCompleted, rowRunning }: {
+export const MessageRow = memo(function MessageRow({ message, rowKey, sessionId, showToolCalls, showSystemMessages, showTime = true, focused = false, focusedQuery, anchorQuery, focusExpand = false, style, onRegenerate, onOpenFile, onOpenChanges, hostNow, hostNowMs, liveTurnStartAt, liveTurn, settled, hydrated, cachedOnly, enter, turnGoal, modelName, turnSteps, turnChanges, turnCompleted, rowRunning }: {
   message: RenderMessage
   /**
    * 行的**位置身份**（`turn.step` 这类，见 ChatRows 的 `rowKeyOf`）。
@@ -99,6 +99,7 @@ export const MessageRow = memo(function MessageRow({ message, rowKey, sessionId,
   settled?: boolean
   /** 会话页水合完成（宿主快照 + 该会话的行都到位，见 `chat-rows.tsx`）：没水合只画 unknown。 */
   hydrated?: boolean
+  cachedOnly?: boolean
   /**
    * 这条行是不是第一次出现在列表里。
    *
@@ -158,6 +159,7 @@ export const MessageRow = memo(function MessageRow({ message, rowKey, sessionId,
    * 引用稳定，别的行照旧被 `memo` 挡住。
    */
   useLiveClock(rowRunning === true)
+  if (!canPaintMessage(message, showToolCalls, showSystemMessages, sessionId !== undefined)) return null
   const focusSeqAttr = message.startSeq ?? message.seq
   // 宿主唤醒消息（子代理/任务/定时/团队/外部事件…）在手机端也出卡，与桌面端
   // ui-chat 的 TurnTriggerNodeView 对齐：标题按 source.kind 取（文案与桌面端 locale
@@ -194,7 +196,6 @@ export const MessageRow = memo(function MessageRow({ message, rowKey, sessionId,
         </details>
       )
     }
-    if (!showSystemMessages) return null
   }
   // Command cards render before the empty-text guard: a running card has no
   // result text yet but must stay visible (it is the in-stream feedback).
@@ -215,30 +216,10 @@ export const MessageRow = memo(function MessageRow({ message, rowKey, sessionId,
       </div>
     )
   }
-  // Turn tail（收尾行）：**行内不再画卡**（2026-11-14 单一真源）。
-  //
-  // 以前这里和 ChatRows 的末尾槽位各画一张：两套判定、两个渲染点，任何一次判定分叉
-  // 都会出现"一张卡在、另一张卡不在"或"先画后撤"。现在卡的可见性只有一个纯函数
-  // （`session/deliveries.ts` 的 `cardVisible`）、只有一个渲染点（ChatRows 末尾槽位），
-  // 收尾行只作为数据存在，不上屏。
-  if (message.kind === 'turn') return null
-  const hasReasoning = message.kind === 'assistant' && message.reasoning !== undefined && message.reasoning !== ''
-  const hasTools = showToolCalls && message.kind === 'assistant' && message.tools !== undefined && message.tools.length > 0
-  const hasText = message.text !== ''
-  const hasFailTag = message.failed === true
-  // 图片：纯图片消息文本为空，若不算进"有内容"这一关，整行会被下面的空行守卫丢掉。
   const images = sessionId !== undefined && message.images !== undefined && message.images.length > 0
     ? message.images
     : undefined
-  const hasImages = images !== undefined
   const files = message.files !== undefined && message.files.length > 0 ? message.files : undefined
-  // Flow rows with at least one non-empty text run carry visible content even
-  // when `text` is empty (tool-interleaved turns put their payload in flow).
-  const hasFlowText = message.flow !== undefined
-    && message.flow.some(part => part.kind === 'text' && part.text !== '')
-  if (!hasReasoning && !hasTools && !hasText && !hasFailTag && !hasFlowText && !hasImages && files === undefined) {
-    return null
-  }
   // 同一个 id 只播一次入场：重挂（key 变）不重播 —— 否则流式期间每补齐一次 turn/step
   // 就闪一下。
   const alreadyEntered = enteredIds.has(message.id)
@@ -252,11 +233,13 @@ export const MessageRow = memo(function MessageRow({ message, rowKey, sessionId,
       data-mid={message.id}
       data-message-id={message.id} data-row-key={rowKey}
       data-row-seq={focusSeqAttr}
+      data-assistant-tail={message.kind === 'assistant' && message.turn !== undefined && message.seq > 0
+        ? `${message.turn}:${message.seq}` : undefined}
       className={`chat-msg chat-msg-${message.kind}${showEnter ? '' : ' chat-msg-no-enter'}${message.pending === true ? ' chat-msg-pending' : ''}${message.failed === true ? ' chat-msg-failed' : ''}${focused ? ' chat-msg-focus' : ''}`}
       style={style}
     >
       {message.kind === 'assistant' ? (
-        <AssistantBody message={message} showToolCalls={showToolCalls} forceOpen={focused} focusedQuery={focusedQuery} anchorQuery={anchorQuery} focusExpand={focused && focusExpand === true} sessionId={sessionId} hostNow={hostNow} hostNowMs={hostNowMs} liveTurnStartAt={liveTurnStartAt} liveTurn={liveTurn} settled={settled} hydrated={hydrated} {...(turnGoal === undefined ? {} : { turnGoal })} {...(modelName === undefined ? {} : { modelName })} {...(turnSteps === undefined ? {} : { turnSteps })} />
+        <AssistantBody message={message} showToolCalls={showToolCalls} forceOpen={focused} focusedQuery={focusedQuery} anchorQuery={anchorQuery} focusExpand={focused && focusExpand === true} sessionId={sessionId} hostNow={hostNow} hostNowMs={hostNowMs} liveTurnStartAt={liveTurnStartAt} liveTurn={liveTurn} settled={settled} hydrated={hydrated} cachedOnly={cachedOnly} {...(turnGoal === undefined ? {} : { turnGoal })} {...(modelName === undefined ? {} : { modelName })} {...(turnSteps === undefined ? {} : { turnSteps })} />
       ) : (
         <>
           <CollapsibleText text={message.text} forceOpen={focused} highlightQuery={focusedQuery} />

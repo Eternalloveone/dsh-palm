@@ -1,30 +1,4 @@
 /* PWA worker for the standalone /m mobile shell. */
-/* Local patch (2026-08-23): never cache /m/mobile.js — on weak phone links the
-   network-first fallback served a stale bundle (poll:A0Q0, no question panel).
-   The bundle must always come from the network. Bumped the cache name so old
-   cached bundles are purged on activate. */
-/* Local patch (2026-08-28): the page now references /m/mobile.js?v=<hash>
-   (content hash from mobile-routes). Bundle responses ARE cached under that
-   versioned URL — repeat visits skip the ~120KB download, and an upgrade
-   (new hash) fetches fresh bytes automatically. Old-version bundle entries
-   are purged on activate. */
-/* Local patch (2026-09-02): Web Push (L2) — push + notificationclick
-   handlers for the completion-notify feature. Bumped the cache name so the
-   new worker replaces the old one on activate. */
-/* Local patch (2026-09-11): the versioned bundle is cache-FIRST. The 08-28
-   patch claimed repeat visits skipped the download, but networkFirst fetches
-   every time and its cache write is skipped for query URLs — so the page's
-   /m/mobile.js?v=<hash> request was never cached and every open re-downloaded
-   the whole bundle (~152 KB brotli, 269 KB before the minify work). The page
-   always carries the content hash and mobile-routes serves those bytes
-   unchanged for the process lifetime, so same URL means same bytes: a cache
-   hit is always correct. The unversioned URL keeps network-first. Bumped the
-   cache name so old entries are purged on activate. */
-/* Local patch (2026-10-21): the surface split into content-hashed chunks under
-   /m/mobile/ (chat + settings views, lazy-loaded). Chunks are cache-first like
-   the versioned bundle; any stale entry is dropped on activate together with
-   the previous shell cache, so the bumped name below also clears the chunks the
-   old bundle referenced. */
 // Build hash is injected by the host when it serves this file
 // (`mobile-routes.ts` substitutes __BUILD_HASH__ with the current bundle hash).
 // A new build therefore ships different worker bytes, which is what makes the
@@ -43,6 +17,8 @@ const OFFLINE_URL = '/m/offline.html'
 const SHELL_URL = '/m/'
 const SHELL_PATHS = new Set([
   '/m/',
+  '/m/boot-skin.js',
+  '/m/running-whale.png',
   '/m/manifest.webmanifest',
   '/m/apple-touch-icon.png',
   '/m/icon-192.png',
@@ -50,31 +26,40 @@ const SHELL_PATHS = new Set([
   OFFLINE_URL,
 ])
 
+// First-visit imports can finish before this worker controls the page. Follow
+// only the emitted bundle's relative JS imports (including lazy import() calls).
+// Never accept arbitrary URLs, query strings, parent paths or API endpoints.
+async function precacheModules(cache, url, seen = new Set()) {
+  if (seen.has(url)) return
+  seen.add(url)
+  await cache.add(url)
+  const source = await (await cache.match(url)).text()
+  const imports = source.matchAll(/\b(?:from\s*|import\s*(?:\(\s*)?)["'\x60]\.\/(mobile\/)?([A-Za-z0-9_-]+\.js)["'\x60]/g)
+  const entry = url.startsWith('/m/mobile.js?')
+  const jobs = []
+  for (const [, folder, file] of imports) {
+    if (entry === Boolean(folder)) jobs.push(precacheModules(cache, '/m/mobile/' + file, seen))
+  }
+  await Promise.all(jobs)
+}
+
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE_NAME)
-    await cache.add(OFFLINE_URL)
-    // Precache the exact bundle the page currently references. The page's own
-    // request cannot populate the cache until this worker controls it, so
-    // without this the first controlled load still pays the download and an
-    // offline open has no bundle at all. The URL carries the content hash, so
-    // the entry can never go stale.
-    try {
-      const page = await fetch('/m/', { cache: 'no-store' })
-      // Cache the shell itself (not only its bundle): an offline phone must be
-      // able to boot the cached app and show cached conversations, instead of
-      // the static offline page.
-      await cache.put(SHELL_URL, page.clone())
-      const html = await page.text()
-      const match = /src="(\/m\/mobile\.js\?v=[0-9a-f]{8})"/.exec(html)
-      if (match !== null) await cache.add(match[1])
-      // 样式表也带内容 hash：一起预缓存，离线首开才不会裸奔成一页无样式文本。
-      const cssMatch = /<link rel="stylesheet" href="(\/m\/assets\/app\.css\?v=[0-9a-f]{8})"/.exec(html)
-      if (cssMatch !== null) await cache.add(cssMatch[1])
-    } catch {
-      // Offline install or an unreachable host: the cache-first path fills the
-      // entry on the next successful load instead.
-    }
+    const page = await fetch(SHELL_URL, { cache: 'no-store' })
+    if (!page.ok || page.redirected) throw new Error('mobile shell unavailable')
+    const html = await page.clone().text()
+    const script = /src="(\/m\/mobile\.js\?v=[0-9a-f]{8})"/.exec(html)
+    if (!script) throw new Error('mobile shell has no versioned script')
+    const css = /<link rel="stylesheet" href="(\/m\/assets\/app\.css\?v=[0-9a-f]{8})"/.exec(html)
+    // Keep the previous worker active if an update is incomplete. Only replace
+    // the shell once its code and styles are available in CacheStorage.
+    await Promise.all([
+      precacheModules(cache, script[1]),
+      css && cache.add(css[1]),
+      Promise.allSettled([cache.add(OFFLINE_URL), cache.add('/m/boot-skin.js'), cache.add('/m/running-whale.png')]),
+    ])
+    await cache.put(SHELL_URL, page)
     // Take over on the next page load instead of waiting for every client to
     // close: an iOS home-screen PWA is frozen, not destroyed, so "waiting" can
     // last for days and the user keeps the old build.
@@ -263,6 +248,12 @@ self.addEventListener('fetch', event => {
     return
   }
 
+  // Only artwork that this device actually requests. The server checks the skin manifest.
+  if (!url.search && /^\/m\/skin-assets\/[\w.-]+\/[\w.-]+\.(?:png|jpe?g|svg|webp)$/i.test(url.pathname)) {
+    event.respondWith(networkFirst(request, request))
+    return
+  }
+
   const isMobileNavigation = request.mode === 'navigate' && (url.pathname === '/m/' || url.pathname === '/m')
   if (isMobileNavigation) {
     event.respondWith(navigationFirst(request))
@@ -278,12 +269,11 @@ self.addEventListener('fetch', event => {
  * never be stale.
  */
 async function cacheFirst(request) {
-  const cache = await caches.open(CACHE_NAME)
-  const cached = await cache.match(request)
+  const cached = await readCache(request)
   if (cached !== undefined) return cached
   try {
     const response = await fetch(request)
-    if (response.ok) await cache.put(request, response.clone())
+    if (response.ok) await saveResponse(request, response)
     return response
   } catch {
     return new Response('', { status: 503, statusText: 'Service Unavailable' })
@@ -296,40 +286,48 @@ async function cacheFirst(request) {
  * cached conversations), then to the static offline page.
  */
 async function navigationFirst(request) {
-  const cache = await caches.open(CACHE_NAME)
   try {
     const response = await fetch(request)
     if (response.status >= 500) throw new Error('mobile shell unavailable')
-    if (response.ok) await cache.put(SHELL_URL, response.clone())
+    if (response.ok && !response.redirected) {
+      try {
+        const cache = await caches.open(CACHE_NAME)
+        await cache.put(SHELL_URL, response.clone())
+      } catch { /* A storage error must not discard a successful navigation. */ }
+    }
     return response
   } catch {
-    const shell = await cache.match(SHELL_URL)
-    if (shell !== undefined) return shell
-    const offline = await cache.match(OFFLINE_URL)
-    if (offline !== undefined) return offline
-    return new Response('', { status: 503, statusText: 'Service Unavailable' })
+    return await readCache(SHELL_URL) ?? await readCache(OFFLINE_URL) ?? unavailable()
   }
 }
 
-async function networkFirst(request, fallbackPath, allowCachedResponse = true) {
+async function readCache(request) {
+  try {
+    const cache = await caches.open(CACHE_NAME)
+    return await cache.match(request)
+  } catch {
+    return undefined
+  }
+}
+
+async function saveResponse(request, response) {
+  try {
+    const cache = await caches.open(CACHE_NAME)
+    await cache.put(request, response.clone())
+  } catch { /* Private browsing and quota limits can disable cache writes. */ }
+}
+
+function unavailable() {
+  return new Response('', { status: 503, statusText: 'Service Unavailable' })
+}
+
+async function networkFirst(request, fallbackPath) {
   try {
     const response = await fetch(request)
     if (response.status >= 500) throw new Error('mobile shell unavailable')
-    if (response.ok && new URL(request.url).search === '') {
-      const cache = await caches.open(CACHE_NAME)
-      await cache.put(request, response.clone())
-    }
+    if (response.ok && !response.redirected && new URL(request.url).search === '') await saveResponse(request, response)
     return response
   } catch {
-    const cache = await caches.open(CACHE_NAME)
-    if (allowCachedResponse) {
-      const cached = await cache.match(request)
-      if (cached !== undefined) return cached
-    }
-
-    const fallback = await cache.match(fallbackPath)
-    if (fallback !== undefined) return fallback
-
-    return new Response('', { status: 503, statusText: 'Service Unavailable' })
+    return await readCache(request) ?? (fallbackPath === request ? undefined : await readCache(fallbackPath)) ?? unavailable()
   }
 }

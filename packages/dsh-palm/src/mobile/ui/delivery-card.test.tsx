@@ -53,7 +53,7 @@ describe('DeliveryCard（交付卡）', () => {
     expect(summary).toContain('4 个文件')
     expect(summary).toContain('+41')
     expect(summary).toContain('−38')
-    expect(summary).toContain('2,923 测试通过')
+    expect(container.querySelector('.palm-test-result')?.textContent).toContain('2,923 测试通过')
     // 卡尾：提交 + 已推送 + 看全部改动。
     expect(container.querySelector('.palm-delivery-foot')!.textContent).toContain('提交 8a8e13b · 已推送')
     expect(screen.getByRole('button', { name: '看全部改动 ›' })).toBeTruthy()

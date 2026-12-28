@@ -69,6 +69,14 @@ describe('GoalBar', () => {
     expect(onCommand).toHaveBeenCalledWith('/goal edit 换成新的目标')
   })
 
+  it('IME confirmation cannot submit a goal edit', () => {
+    const onCommand = vi.fn()
+    render(<GoalBar {...baseProps({ onCommand })} />)
+    fireEvent.click(screen.getByLabelText('编辑目标'))
+    fireEvent.keyDown(screen.getByLabelText('目标正文'), { key: 'Enter', keyCode: 229, isComposing: true })
+    expect(onCommand).not.toHaveBeenCalled()
+  })
+
   it('does not submit an empty edit', () => {
     const onCommand = vi.fn()
     render(<GoalBar {...baseProps({ onCommand })} />)

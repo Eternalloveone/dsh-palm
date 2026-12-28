@@ -1,11 +1,4 @@
-/**
- * **data 实现 · workspace 域**（W4-4：按域切分 `api.ts`）。
- *
- * 这些函数原来都挤在 `api.ts` 里——73 个端点一个文件，谁也说不清改一处会碰到谁。
- * 现在按域归位；`api.ts` 保留 re-export，所以调用点一行都不用改。
- *
- * @module dsh-palm/mobile/data/impl/workspace
- */
+/** Workspace operations for all mobile entry points. */
 import { callUnary } from '../../platform/rpc.ts'
 import { WORKSPACE_ROSTER_TTL_MS } from '../limits.ts'
 import { rosterCached, rosterInFlight, setRosterCached, setRosterInFlight } from '../workspace-roster.ts'
@@ -20,14 +13,27 @@ export async function listWorkspaces(): Promise<WorkspaceView[]> {
   if (cached !== undefined && Date.now() - cached.at < WORKSPACE_ROSTER_TTL_MS) return cached.items
   const inFlight = rosterInFlight()
   if (inFlight !== undefined) return inFlight
-  const run = callUnary<{ items: WorkspaceView[] }>('workspace.list', {})
-    .then(({ items }) => {
-      setRosterCached({ at: Date.now(), items })
+  const run: Promise<WorkspaceView[]> = callUnary<{
+    items: WorkspaceView[]; pinnedSessionIds?: string[]; canPinSessions?: boolean
+  }>('workspace.list', {})
+    .then(({ items, pinnedSessionIds, canPinSessions }) => {
+      if (rosterInFlight() === run) setRosterCached({ at: Date.now(), items, pinnedSessionIds, canPinSessions })
       return items
     })
-    .finally(() => { setRosterInFlight(undefined) })
+    .finally(() => { if (rosterInFlight() === run) setRosterInFlight(undefined) })
   setRosterInFlight(run)
   return run
+}
+
+export async function setSharedPin(sessionId: string, pinned: boolean): Promise<string[]> {
+  const method = pinned ? 'workspace.pinSession' : 'workspace.unpinSession'
+  const value = await callUnary<{ pinnedSessionIds: string[] }>(method, { sessionId })
+  const ids = value?.pinnedSessionIds
+  if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string') || ids.includes(sessionId) !== pinned) {
+    throw new Error('未确认 DSH 置顶状态')
+  }
+  invalidateWorkspaceRoster()
+  return ids
 }
 
 /** Create a workspace from an existing host directory (does not mkdir). */

@@ -13,6 +13,7 @@ import type { AddressInfo } from 'node:net'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { ApiProxy } from '../src/api-proxy-types'
 import { makeMobileApiRoutes } from '../src/mobile-api.ts'
+import { MuxClient, type EventSourceLike } from '../src/mobile/stream/mux.ts'
 import { ChatWindowService } from '../src/chat-window.ts'
 import { PendingTracker } from '../src/mobile-pending.ts'
 import { NotifyStore } from '../src/notify/notify-store.ts'
@@ -63,7 +64,10 @@ const apiProxy = {
     rename: async () => ({ rpcId: 'r', result: { ok: true, value: { ok: true } } }),
     cancel: async () => ({ rpcId: 'r', result: { ok: true, value: { accepted: true } } }),
     updateQueue: async () => ({ rpcId: 'r', result: { ok: true, value: { accepted: true } } }),
+    resumeQueue: async () => ({ rpcId: 'r', result: { ok: true, value: { accepted: true } } }),
   },
+  readState: async () => ({ active: false, running: false, pendingInput: [], cursor: 3,
+    queue: [{ id: 'q1', placement: 'queued', content: [] }] }),
   events: { mux: () => (async function* () {})() },
   settings: {
     describe: async () => ({ rpcId: 'r', result: { ok: true, value: { writable: true, hasDocument: false, namespaces: [] } } }),
@@ -110,7 +114,7 @@ async function serve(routes: WebRoute[]): Promise<TestServer> {
 
 async function call(port: number, method: string): Promise<{ status: number; body: string }> {
   return await new Promise((resolve, reject) => {
-    const body = JSON.stringify({ type: 'client-request', rpcId: 'probe-1', method, payload: {} })
+    const body = JSON.stringify({ type: 'client-request', rpcId: 'probe-1', method, payload: method === 'session.resumeQueue' ? { sessionId: 's', headId: 'q1' } : {} })
     const req = httpRequest({
       host: '127.0.0.1', port, path: `/m/api/${method}`, method: 'POST',
       headers: { 'content-type': 'application/json', cookie: `${cookieName}=device-1`, 'content-length': Buffer.byteLength(body) },
@@ -208,6 +212,25 @@ describe('mobile api directory listing with files', () => {
   })
 })
 
+it('cold goal action uses only its own resolved agent and writes once', async () => {
+  const agent = { session: { id: 'cold' } }
+  const current = { id: 'g1', revision: 1, objective: 'test', phase: 'active' }
+  const pause = vi.fn(() => ({ ...current, activation: 'disarmed' as const }))
+  const resolveAgent = vi.fn(async () => ({ agent }))
+  const server = await serve(makeMobileApiRoutes({
+    service, apiProxy, mobileEnterToSend, agents: { get: () => undefined },
+    sessionServices: { controller: { resolveAgent } },
+    goals: { get: scope => scope === agent ? current : undefined, pause, resume: vi.fn(), edit: vi.fn(), clear: vi.fn() },
+  }))
+  try {
+    const result = await callWith(server.port, 'mobile.goalAction', { sessionId: 'cold', action: 'pause' })
+    expect(JSON.parse(result.body).result.value?.activation).toBe('disarmed')
+    expect(resolveAgent).toHaveBeenCalledWith('cold')
+    expect(pause).toHaveBeenCalledTimes(1)
+    expect(pause).toHaveBeenCalledWith(agent, { id: 'g1', revision: 1 })
+  } finally { await server.close() }
+})
+
 describe('mobile api attachment upload', () => {
   /** 一次带附件的调用：body 里是 base64 + 会话 id，服务端回 receiptId。 */
   async function upload(port: number, payload: Record<string, unknown>): Promise<{ status: number; body: string }> {
@@ -261,6 +284,26 @@ describe('mobile api attachment upload', () => {
     } finally {
       await server.close()
     }
+  })
+
+  it('cold agent is resolved only after upload validation and only for the requested session', async () => {
+    const agent = { session: { id: 's-cold' } }
+    const resolveAgent = vi.fn(async (id: string) => id === 's-cold' ? { agent } : { error: 'missing' })
+    const stage = vi.fn(async () => ({ receiptId: 'test-receipt' }))
+    const server = await serve(makeMobileApiRoutes({
+      service, apiProxy, mobileEnterToSend, fileUploads: { upload: stage }, agents: { get: () => undefined },
+      sessionServices: { controller: { resolveAgent } },
+    }))
+    try {
+      await upload(server.port, { sessionId: 's-cold', data: '' })
+      expect(resolveAgent).not.toHaveBeenCalled()
+      const result = await upload(server.port, { sessionId: 's-cold', data: 'AAAA' })
+      expect(JSON.parse(result.body).result.value?.receiptId).toBe('test-receipt')
+      expect(stage).toHaveBeenCalledWith(agent, { data: 'AAAA' }, expect.any(AbortSignal))
+      const missing = await upload(server.port, { sessionId: 'missing', data: 'AAAA' })
+      expect(JSON.parse(missing.body).result.ok).toBe(false)
+      expect(stage).toHaveBeenCalledTimes(1)
+    } finally { await server.close() }
   })
 
   it('refuses an upload for a session with no live agent', async () => {
@@ -671,6 +714,7 @@ describe('mobile api envelope', () => {
         'session.rename',
         'session.cancel',
         'session.updateQueue',
+        'session.resumeQueue',
       ]) {
         const { status, body } = await call(server.port, method)
         expect(status).toBe(200)
@@ -862,6 +906,41 @@ describe('mobile api envelope', () => {
 
     req.destroy()
     await new Promise<void>(resolve => server.close(() => resolve()))
+  })
+
+  it('delivers live adapter frames to the mobile mux client over the paired SSE route', async () => {
+    const event = { type: 'assistant/chunk', seq: 3, time: 12, data: { text: '测试' } }
+    const payload = { type: 'session/event', sessionId: 's-1', event }
+    const proxy = {
+      ...apiProxy,
+      events: { mux: async function* () { yield { rpcId: 'live-1', payload } } },
+    } as unknown as ApiProxy
+    const server = await serve(makeMobileApiRoutes({
+      service, apiProxy: proxy, mobileEnterToSend, pendingTracker: new PendingTracker(),
+    }))
+    const source: EventSourceLike = { onmessage: null, onerror: null, close() {} }
+    const client = new MuxClient(undefined, { sourceFactory: () => source, runningProbe: async () => [] })
+    const received = vi.fn()
+    try {
+      client.onFrame(received)
+      client.start()
+      const response = await fetch(`http://127.0.0.1:${server.port}/m/api/events.mux`, {
+        headers: { cookie: 'dsh_pair=device-1', connection: 'close' },
+        signal: AbortSignal.timeout(4000),
+      })
+      expect(response.status).toBe(200)
+      expect(response.headers.get('content-type')).toContain('text/event-stream')
+      const data = (await response.text()).split(/\r?\n/).filter(line => line.startsWith('data:'))
+        .map(line => line.slice(5).trimStart())
+      expect(data.map(line => JSON.parse(line))).toContainEqual({
+        type: 'server-request', rpcId: 'live-1', method: 'events.mux', payload,
+      })
+      for (const line of data) source.onmessage?.({ data: line })
+      expect(received).toHaveBeenCalledWith(payload, 'live-1')
+    } finally {
+      client.stop()
+      await server.close()
+    }
   })
 
   it('replays still-pending approvals and questions on a new stream', async () => {
@@ -1776,8 +1855,17 @@ describe('mobile.readFile (in-chat file preview)', () => {
       expect(envelope.result.value?.rows.map(row => row.kind)).toEqual(['user'])
       expect(envelope.result.value?.rows[0]?.text).toBe('你好')
       expect(envelope.result.value?.maxSeq).toBe(3)
-      // 尾部窗口只覆盖最新一段，往上翻仍要交给宿主分页。
-      expect(envelope.result.value?.hasMore).toBe(true)
+      // The entire file is visible. Only a clipped page should offer pagination.
+      expect(envelope.result.value?.hasMore).toBe(false)
+      const next = JSON.stringify({
+        type: 'user/message', seq: 4, time: 2000,
+        data: { id: 'u-2', role: 'user', content: [{ type: 'text', text: '下一条' }] },
+      }) + '\n'
+      writeFileSync(logPath, Buffer.concat([header, userEvent, next].map(line => zstdCompressSync(Buffer.from(line)))))
+      const clipped = await callWith(server.port, 'mobile.logTail', { sessionId: 'session-logtail-1', maxRows: 1 })
+      expect(JSON.parse(clipped.body).result.value).toMatchObject({
+        rows: [{ text: '下一条' }], maxSeq: 4, hasMore: true,
+      })
     } finally {
       await server.close()
       if (previousHome === undefined) delete process.env.DSH_HOME

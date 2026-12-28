@@ -47,7 +47,7 @@ export function turnReportsToRecover(input: RecoverCandidatesInput): number[] {
   // ① 这一轮现在**没有卡**：列表会被整份换掉好几次（缓存页 → 网络页 → 实时重放基线、
   //    往上补页），卡跟着没了；靠"补过一次就记账"会把它永久丢掉（真机：点进会话卡片又消失）。
   const missing = new Set(missingTurnReports(rows, openTurn))
-  const done = completedTurns(rows)
+  const done = completedTurns(rows).filter(turn => turn !== openTurn)
   const newestDone = done.reduce((max, turn) => (turn > max ? turn : max), 0)
   return done.filter(turn => (
     // 亲眼见过收尾的不补：卡本来就从同一批实时事件折出来。

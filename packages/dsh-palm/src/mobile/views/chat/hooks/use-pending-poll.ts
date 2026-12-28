@@ -26,6 +26,7 @@ export const PENDING_POLL_FAST_MS = 1_500
 /** Minimal view of the mux client this hook needs. */
 export interface PendingSse {
   isSseLive(): boolean
+  pendingSnapshot?(): { sessionId: string }[]
 }
 
 /** Everything the poll needs from the chat view. */
@@ -46,7 +47,7 @@ export function usePendingPoll(options: PendingPollOptions): void {
   const { sessionId, running, foreground, mux, setApprovals, setQuestions } = options
 
   useEffect(() => {
-    if (!running || !foreground) return
+    if (!foreground || (!running && !mux?.pendingSnapshot?.().some(item => item.sessionId === sessionId))) return
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | undefined
 
@@ -65,6 +66,7 @@ export function usePendingPoll(options: PendingPollOptions): void {
       // While SSE is delivering, pending items also arrive as frames — the poll
       // is a safety net, so it runs at a long cadence instead of adding a
       // request every 15 s on a weak link. Only a stalled SSE goes fast.
+      if (!running) return // Recover a parked task once on entry.
       const live = mux?.isSseLive() ?? true
       timer = setTimeout(tick, live ? PENDING_POLL_IDLE_MS * 4 : PENDING_POLL_FAST_MS)
     }

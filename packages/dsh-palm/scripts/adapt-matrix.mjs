@@ -7,9 +7,10 @@
  * 就知道要改哪几处。
  *
  * 用法：
- *   node scripts/adapt-matrix.mjs                 # 默认跑推荐矩阵（含 2.1.0 目标 0.3.0-rc.2）
+ *   node scripts/adapt-matrix.mjs                 # 默认跑推荐矩阵（含 0.4.0-rc.1）
  *   node scripts/adapt-matrix.mjs 0.2.2-alpha.2   # 只跑一个版本
  *   node scripts/adapt-matrix.mjs --no-docker     # 只打印要执行的命令
+ *   node scripts/adapt-matrix.mjs --local         # 不需要 Docker，逐版独立 npm 安装
  *
  * 依赖 docker（远程仓库脚本 `docker-adapt-check.sh` 与本文件同仓根目录）。
  */
@@ -20,13 +21,24 @@ import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(here, '../../..')
-const image = process.env.DSH_ADAPT_IMAGE ?? 'node:22-bookworm'
-const DEFAULT_MATRIX = ['0.3.0-rc.2', '0.2.2-alpha.2', '0.2.1-rc.4', '0.2.1-rc.2', '0.1.5-rc.2']
+const image = process.env.DSH_ADAPT_IMAGE ?? 'node:24-bookworm'
+const DEFAULT_MATRIX = ['0.4.0-rc.1', '0.3.0-rc.5', '0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.2', '0.2.1-rc.2']
 
 const argv = process.argv.slice(2)
 const dryRun = argv.includes('--no-docker')
 const versions = argv.filter(arg => !arg.startsWith('-'))
 const matrix = versions.length > 0 ? versions : DEFAULT_MATRIX
+const local = argv.includes('--local')
+if (argv.some(arg => arg.startsWith('-') && arg !== '--local' && arg !== '--no-docker')
+  || matrix.some(version => !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version))
+  || new Set(matrix).size !== matrix.length || (local && dryRun)) {
+  console.error('[adapt] expected distinct, exact SDK versions and either --local or --no-docker')
+  process.exit(2)
+}
+if (local) {
+  const { adaptLocal } = await import('./adapt-local.mjs')
+  process.exit(adaptLocal(repoRoot, matrix) ? 0 : 1)
+}
 
 if (!dryRun) {
   const probe = spawnSync('docker', ['version', '--format', '{{.Server.Version}}'], { encoding: 'utf8' })

@@ -6,27 +6,22 @@
  *   ① 同一个 turn 不允许同时挂 2 张过程卡；
  *   ② 不允许出现重复的 data-message-id（React key 唯一性）。
  *
- * 两种现场都要跑：
- *   · 静置会话：缓存快照 + 尾页 两个生产者重叠；
- *   · 在跑会话：缓存 + 尾页 + 实时帧 三个生产者同时有数据（当初 turn 147 两张卡就是这种）。
- *
- * 用法：
- *   node tools/mobile-render-audit/stress-entry.mjs            # 两种现场都跑
- *   node tools/mobile-render-audit/stress-entry.mjs --idle     # 只跑静置会话
- *   node tools/mobile-render-audit/stress-entry.mjs --running  # 只跑在跑会话（自己起一个长回合）
+ * 默认只读静置会话。--running 只观察指定 PALM_TEST_SESSION 的已有运行状态。
+ * --idle 显式选择只读静置路径，供发布验证。
  */
-import pw from 'file:///C:/Users/Administrator/.dsh/skills/feishu-report/node_modules/playwright/index.js'
+import { launchBrowser } from '../lib/mobile-browser.mjs'
+import { verifyEntry } from './session-sample.mjs'
 import { PAIR_DEVICE_ID } from '../lib/pair-cookie.mjs'
 
 const BASE = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
 const PAIR = PAIR_DEVICE_ID
 const WS = process.env.PALM_WORKSPACE ?? '469ac44d-a832-4cae-8511-75796e59852d'
-const RUNNING_SESSION = process.env.PALM_SESSION ?? 'session-3dac00f8-00b1-472f-9820-c1ac96c60c9c'
+const RUNNING_SESSION = process.env.PALM_TEST_SESSION
 const FRAMES = Number(process.env.PALM_STRESS_FRAMES ?? 40)
 const SESSIONS = Number(process.env.PALM_STRESS_SESSIONS ?? 6)
 
-const onlyIdle = process.argv.includes('--idle')
 const onlyRunning = process.argv.includes('--running')
+if (onlyRunning && (!RUNNING_SESSION || process.argv.includes('--idle'))) throw new Error('指定 PALM_TEST_SESSION 并单独使用 --running')
 
 async function rpc(method, payload = {}) {
   const res = await fetch(`${BASE}/m/api/${method}`, {
@@ -63,6 +58,7 @@ const sampleOnce = page => page.evaluate(() => {
     .filter(el => el.closest('[class*=page-exit]') === null)
     .map(el => el.getAttribute('data-message-id'))
   return {
+    rows: ids.length,
     cards: cards.length,
     noTurnCards,
     sameStepDuplicates: [...byTurn.entries()].filter(([, n]) => n > 1).map(([key, n]) => `${key}x${n}`),
@@ -70,22 +66,25 @@ const sampleOnce = page => page.evaluate(() => {
   }
 })
 
-const browser = await pw.chromium.launch({ channel: 'chrome', headless: true })
+const browser = await launchBrowser()
 const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
-await ctx.addCookies([{ name: 'dsh_pair', value: PAIR, domain: '127.0.0.1', path: '/' }])
+await ctx.addCookies([{ name: 'dsh_pair', value: PAIR, url: BASE }])
 
 let total = 0
 let violations = 0
 const offenders = []
+let painted = 0
 
 async function enterAndWatch(sessionId, rounds, label) {
   for (let round = 1; round <= rounds; round += 1) {
     const page = await ctx.newPage()
     await page.goto(`${BASE}/m/?debug=1&workspace=${WS}&session=${encodeURIComponent(sessionId)}`, { waitUntil: 'domcontentloaded' })
+    let maxRows = 0
     for (let i = 0; i < FRAMES; i += 1) {
       await page.waitForTimeout(50)
       const snap = await sampleOnce(page)
       total += 1
+      maxRows = Math.max(maxRows, snap.rows)
       if (snap.sameStepDuplicates.length > 0 || snap.dupIds > 0) {
         violations += 1
         if (offenders.length < 6) {
@@ -93,29 +92,25 @@ async function enterAndWatch(sessionId, rounds, label) {
         }
       }
     }
+    if (await verifyEntry(sessionId, maxRows, process.env.PALM_VISUAL_COMPOSER, page, rpc)) painted++
     await page.close()
   }
 }
 
 if (!onlyRunning) {
-  const page = (await rpc('session.list', { workspaceId: WS }))?.value
-  const ids = (page?.items ?? []).slice(0, SESSIONS).map(row => row.sessionId ?? row.id)
-  for (const id of ids) await enterAndWatch(id, 2, '静置')
-}
-
-if (!onlyIdle) {
-  // 自己起一个长回合：让实时帧在整段观测期内持续存在。
-  await rpc('session.prompt', {
-    sessionId: RUNNING_SESSION,
-    mode: 'queue',
-    content: [{ type: 'text', text: '请连续执行三条 bash 命令：python -c "import time; time.sleep(12)"，每次执行完说一下第几步，一共三轮。' }],
-  })
-  await new Promise(resolve => setTimeout(resolve, 4000))
+  const page = await rpc('session.list', { workspaceId: WS })
+  if (!page?.ok) throw new Error('未能读取压测会话列表')
+  const ids = (page.value?.items ?? []).filter(row => row.running !== true && (!row.blank || (row.sessionId ?? row.id) === process.env.PALM_VISUAL_COMPOSER)).slice(0, SESSIONS)
+  for (const row of ids) await enterAndWatch(row.sessionId ?? row.id, 2, '静置')
+} else {
+  const state = await rpc('mobile.sessionState', { sessionId: RUNNING_SESSION, rows: false })
+  if (!state?.ok || !(state.value?.running || state.value?.turn?.running)) throw new Error('指定会话当前没有运行中的回合')
   await enterAndWatch(RUNNING_SESSION, 3, '在跑')
 }
 
 await browser.close()
 
+if (!painted) throw new Error('入场压测未采集到任何消息行')
 console.log(`采样 ${total} 次（${FRAMES} 帧 @50ms）`)
 if (violations === 0) {
   console.log('违规 0 次：整个入场过程没有同轮多卡、没有重复 key ✓')

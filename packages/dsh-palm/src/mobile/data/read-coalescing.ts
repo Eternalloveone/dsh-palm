@@ -32,6 +32,9 @@ const readRecent = new Map<string, { at: number; value: unknown }>()
  */
 let readGeneration = 0
 
+/** Same-turn consumers may share a snapshot only across an uninterrupted read generation. */
+export const currentReadGeneration = (): number => readGeneration
+
 /** One coalesced read: share the in-flight call, then reuse the answer briefly. */
 export async function coalescedRead<T>(method: string, payload: unknown, ttlMs = READ_COALESCE_TTL_MS): Promise<T> {
   const key = method + ' ' + JSON.stringify(payload ?? {})
@@ -52,7 +55,7 @@ export async function coalescedRead<T>(method: string, payload: unknown, ttlMs =
       }
       return value
     })
-    .finally(() => { readFlights.delete(key) })
+    .finally(() => { if (readFlights.get(key) === run) readFlights.delete(key) })
   readFlights.set(key, run as Promise<unknown>)
   return await run
 }

@@ -572,21 +572,21 @@ describe('composer 与 dock 触控和对齐契约', () => {
     return blocks.join('\n')
   }
 
-  it('输入框满足 16px 防缩放、44px 高度和统一焦点环', () => {
+  it('输入框满足 16px 防缩放，双层布局按一至六行增高', () => {
     const input = declarations('.chat-input')
     expect(input).toContain('min-height: var(--palm-hit)')
     expect(input).toContain('font-size: 16px')
     const field = declarations('.chat-field')
     expect(field).toContain('min-height: var(--palm-dock-field-h)')
-    // 2026-11-10 第三轮：**外壳不再留内边距**（textarea 自己带 12/16），
-    // 输入/点按的区域覆盖整个框 —— 用户要的「文字区域跟框一样大」。
-  expect(field).toContain('padding: 0')
-  expect(field).toContain('border-radius: 18px')
-    // 框内 textarea 只负责文字：22px 行高（4 行整 = 92px 封顶），触控高度由外壳保证。
-  expect(declarations('.chat-field > .chat-input')).toContain('min-height: 46px')
-  // 2026-11-12：左右 16 → 12（用户：「一行放不了几个字」）。字形仍离圆弧有余量。
-    expect(declarations('.chat-field > .chat-input')).toContain('padding: 12px 12px')
-  expect(declarations('.chat-field > .chat-input')).toContain('line-height: 22px')
+    expect(field).toContain('padding: 0')
+    expect(field).toContain('border-radius: 18px')
+    const editor = declarations('.chat-field > .chat-input')
+    expect(editor).toContain('min-height: var(--palm-dock-row)')
+    expect(editor).toContain('max-height: var(--palm-dock-max)')
+    expect(editor).toContain('padding: 11px 11px 4px')
+    expect(editor).toContain('line-height: 22px')
+    expect(mobileCss).toContain('--palm-dock-row: 37px')
+    expect(mobileCss).toContain('--palm-dock-max: 147px')
     expect(mobileCss).toContain('--palm-dock-field-h: 48px')
     expect(mobileCss).toContain('--palm-dock-input-h: 44px')
     expect(declarations('.chat-field:focus-within')).toContain('box-shadow: 0 0 0 3px var(--palm-tint-accent)')

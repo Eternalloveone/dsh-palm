@@ -8,6 +8,7 @@
  */
 import type { RenderMessage } from '../render/messages.ts'
 import { turnKeyOf } from './deliveries.ts'
+import { isArchivedSessionId } from './list-persist.ts'
 
 /** 留几场会话：与 `stream/session-store.ts` 的 8 对齐。 */
 const MAX_SESSIONS = 8
@@ -56,7 +57,7 @@ const snapshots = createScopedStore<ChatSnapshot>(MAX_SESSIONS)
 
 /** 记下这一场当前画出来的样子（空表不记，否则二次挂载会跳过加载态）。 */
 export function rememberChatSnapshot(sessionId: string, rows: RenderMessage[], hasOlder: boolean): void {
-  if (sessionId === '' || rows.length === 0) return
+  if (sessionId === '' || rows.length === 0 || isArchivedSessionId(sessionId)) return
   const kept = rows.length > MAX_ROWS ? rows.slice(rows.length - MAX_ROWS) : [...rows]
   snapshots.set(sessionId, { rows: kept, hasOlder })
 }
@@ -67,14 +68,17 @@ export function recallChatSnapshot(sessionId: string): ChatSnapshot | undefined 
   return found !== undefined && found.rows.length > 0 ? found : undefined
 }
 
-export function forgetChatSnapshot(sessionId: string): void { snapshots.delete(sessionId) }
+export function forgetChatSnapshot(sessionId: string): void {
+  snapshots.delete(sessionId)
+  turnReports.delete(sessionId)
+}
 export function clearChatSnapshots(): void { snapshots.clear() }
 
 /** 已解析的交付卡：键 = `sessionId#turn`（turn 号每场都从 1 起，单用 turn 会串场）。 */
 const turnReports = createScopedStore<Map<string, RenderMessage>>(MAX_REPORT_SESSIONS)
 
 export function rememberTurnReports(sessionId: string, cards: readonly RenderMessage[]): void {
-  if (sessionId === '' || cards.length === 0) return
+  if (sessionId === '' || cards.length === 0 || isArchivedSessionId(sessionId)) return
   const existing = turnReports.get(sessionId) ?? new Map<string, RenderMessage>()
   for (const card of cards) {
     if (card.kind !== 'turn' || card.turn === undefined) continue

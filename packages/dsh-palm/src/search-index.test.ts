@@ -178,6 +178,19 @@ describeIndex('索引库：写入 / 查询 / 排序 / 删除', () => {
     index.close()
   })
 
+  it('history query shares exact and separated term anchors with the phone', async () => {
+    const index = await open()
+    try {
+      index.upsertSession({ sessionId: 's1', updatedAt: 1, complete: true, indexedThroughSeq: 2 }, [
+        { messageId: 'exact', seq: 1, text: 'DP534 支付', user: true },
+        { messageId: 'separate', seq: 2, text: 'dp534 与 支付', user: true },
+      ], 1000)
+      expect(index.querySessionOccurrences('DP534 支付', 's1', 10).hits.map(hit => hit.messageId))
+        .toEqual(['exact', 'separate', 'separate'])
+      expect(index.countSessionOccurrences('DP534 支付', 's1').total).toBe(3)
+    } finally { index.close() }
+  })
+
   it('全历史计数不受 200 条上限，并如实报告索引是否覆盖整个会话', async () => {
     const index = await open()
     index.upsertSession(
@@ -316,6 +329,31 @@ describeIndex('索引库：写入 / 查询 / 排序 / 删除', () => {
   })
 })
 describe('索引口径版本', () => {
+  it('rechecks previously missing titles only once and keeps the v5 body index searchable', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'palm-title-'))
+    const path = join(dir, 'index.db')
+    try {
+      const first = (await SearchIndex.open(path))!
+      const data = { sessionId: 's', updatedAt: 100, complete: true, indexedThroughSeq: 2 }
+      first.upsertSession(data, [{ messageId: 'u', seq: 2, text: '重要内容', user: true }], 200)
+      first.upsertSession({ ...data, sessionId: 'known', title: '已知' }, [], 200)
+      first.close()
+      const { DatabaseSync } = await import('node:sqlite')
+      const raw = new DatabaseSync(path)
+      raw.exec("DELETE FROM meta WHERE key = 'history_titles'")
+      raw.close()
+      const migrated = (await SearchIndex.open(path))!
+      try {
+        expect(migrated.covers([data])).toBe(false)
+        expect(migrated.sessionState('known')?.updatedAt).toBe(100)
+        expect(migrated.query('重要内容')).toHaveLength(1)
+        migrated.upsertSession(data, [], 250)
+      } finally { migrated.close() }
+      const reopened = (await SearchIndex.open(path))!
+      try { expect(reopened.covers([data])).toBe(true) } finally { reopened.close() }
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
   it('版本不符时整库作废（旧口径的文档不能留下来继续被搜到）', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-index-version-'))
     const path = join(dir, 'index.db')

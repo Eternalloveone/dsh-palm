@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
   buildHealthReport,
   countPromptFileParts,
@@ -8,7 +8,7 @@ import {
   MAX_PROMPT_FILE_PARTS,
   MOBILE_ALLOWLIST,
   noteRunningFrame,
-  liveInboxOf, queueItemsOf, MOBILE_GOAL_ACTION_METHOD, applyGoalAction, goalActivationOf, goalSnapshotOf, preferLiveGoal, resetCommandDirectoryCache, shouldRefreshInbox, resolveCommandDirectory, toRosterItems, turnVerdict, visibleSessionRows, type CommandRegistry, type AgentLookup, type GoalLookup, type RosterItem } from './mobile-api.ts'
+  liveInboxOf, queueItemsOf, MOBILE_GOAL_ACTION_METHOD, applyGoalAction, goalActivationOf, goalSnapshotOf, preferLiveGoal, shouldRefreshInbox, resolveCommandDirectory, toRosterItems, turnVerdict, visibleSessionRows, type CommandRegistry, type AgentLookup, type GoalLookup, type RosterItem } from './mobile-api.ts'
 
 /**
  * The phone's session.list page slices come from this filtered array: the
@@ -120,8 +120,6 @@ const registry = (): CommandRegistry => ({
 const agents = (): AgentLookup => ({ get: (sessionId: string) => sessionId === 's-live' ? { session: { id: 's-live' } } : undefined })
 
 describe('resolveCommandDirectory', () => {
-  // 完整视角是模块级缓存（冷会话要靠它补齐），用例之间必须清干净。
-  beforeEach(() => { resetCommandDirectoryCache() })
   it('resolves the session agent view when the session is live (plan/compact included)', () => {
     const items = resolveCommandDirectory(registry(), agents(), 's-live')
     expect(items.map(item => item.name)).toEqual(['compact', 'export', 'goal', 'plan'])
@@ -165,16 +163,8 @@ describe('resolveCommandDirectory', () => {
     expect(items.map(item => item.name)).toEqual(['export', 'goal'])
   })
 
-  it('fills a cold session from the last complete agent view, so /plan does not vanish', () => {
-    // 真机 2026-10-22：当前会话有 /goal、/plan，换个会话就只剩全局几条 —— 那些历史会话
-    // 没有活的 agent，目录退回了 plain 视角。命令目录本身不随会话变（plan mode 除外）。
-    resetCommandDirectoryCache()
-    // 先在一个"热"会话里见到完整视角。
-    expect(resolveCommandDirectory(registry(), agents(), 's-live').map(item => item.name)).toEqual(['compact', 'export', 'goal', 'plan'])
-    // 冷会话：/plan、/compact 也要在。
-    expect(resolveCommandDirectory(registry(), agents(), 's-cold').map(item => item.name)).toEqual(['compact', 'export', 'goal', 'plan'])
-    // 没见过的 agent 视角之前，冷会话只有全局那几条，不会凭空编。
-    resetCommandDirectoryCache()
+  it('never borrows commands from another session', () => {
+    expect(resolveCommandDirectory(registry(), agents(), 's-live').map(item => item.name)).toContain('plan')
     expect(resolveCommandDirectory(registry(), agents(), 's-cold').map(item => item.name)).toEqual(['export', 'goal'])
   })
 

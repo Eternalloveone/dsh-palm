@@ -187,7 +187,7 @@ export const SKIN_CATALOG: readonly SkinCatalogEntry[] = [
   {
     id: 'maid-atelier',
     label: '女仆工坊',
-    hint: '奶油粉白，蕾丝边',
+    hint: '奶油粉白，人物立绘',
     source: '来自 @linxin666\dsh-client-ui-skin-center\skins\maid-atelier\skin.css · MIT',
     builtin: false,
   },

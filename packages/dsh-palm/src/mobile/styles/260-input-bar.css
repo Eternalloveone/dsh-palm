@@ -369,9 +369,7 @@
   align-items: center;
   gap: var(--palm-s1);
   min-height: var(--palm-dock-field-h);
-  /* 4 行整行高（24px×4）+ 上下各 8px = 112px：切在整行边界上，
-     不会出现"最后一行只露出半截"的残缺观感。 */
-  max-height: 168px;      /* 2026-11-12：4 行 → 6 行（用户：写长一点就得翻） */
+  max-height: var(--palm-dock-max);
   /* 2026-11-10 三轮实机：外**壳不再留内边距**。
      原因：内边距留在壳上时，textarea 只有壳内那一小块，左右各 16px 的死区
      点不到、也不会出光标 —— 用户说的「输入文字显示区域要跟这个框一样」。
@@ -406,19 +404,16 @@
   overflow-wrap: anywhere;
   /* 高度由组件按 scrollHeight 写死（见 composer-section 的 autosize），
      不再依赖 field-sizing —— iOS 16/17 本来就不支持它。 */
-  /* 内边距归 textarea 自己：上下 12 + 行高 22 = 46px，壳再撑到 48px；
-     左右 16px 让字形躲开 18px 圆角。盒子覆盖整个壳 → 点框内任何位置都能落光标。 */
-  padding: 12px 12px;
+  /* 文字上方 11，下方 4；输入一行时和空框同高。 */
+  padding: 11px 11px 4px;
   /* 2026-11-11 真机第四轮：**圆角必须清零**。
      通用 `.chat-input` 上的 `border-radius: var(--palm-r-full)`（9999px）在
      textarea 上会变成一个椭圆，`overflow-y:auto` 又按这个椭圆裁切 ——
      这就是「四角缺字、首尾两行被啃掉一块」的真正原因（描边截图可证）。
      壳自己已经有 18px 圆角 + overflow:hidden，textarea 只需要一个直角盒子。 */
   border-radius: 0;
-  min-height: 46px;
-  /* 高度取行高的整数倍（4 行整）：滚动时看到的都是整行，不会上下各露半行；
-     上下再留一点余量，首行的字头（丿/一横）不贴边被切（2026-11-10 真机）。 */
-  max-height: 168px;      /* 2026-11-12：4 行 → 6 行（用户：写长一点就得翻） */
+  min-height: var(--palm-dock-row);
+  max-height: var(--palm-dock-max);
   line-height: 22px;
   border: none;
   background: transparent;
@@ -727,16 +722,6 @@
   color: var(--palm-danger);
 }
 
-.chat-voice-status {
-  flex: 1 1 auto;
-  min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--palm-t-s);
-  color: var(--palm-fg-2);
-}
-
 .chat-voice-stop {
   flex: none;
   display: inline-flex;
@@ -811,4 +796,13 @@
 
 .chat-voice-cancel:active {
   color: var(--palm-fg);
+}
+
+.chat-composer > .chat-composer-hint {
+  display: block;
+  width: 100%;
+  color: var(--palm-fg-2);
+  text-align: center;
+  font-size: var(--palm-t-s);
+  padding: var(--palm-s1);
 }

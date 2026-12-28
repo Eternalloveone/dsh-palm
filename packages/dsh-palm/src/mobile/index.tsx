@@ -16,6 +16,7 @@ import { applyWallpaper } from './platform/wallpaper.ts'
 import { registerMobilePwa } from '../mobile-pwa.ts'
 import { watchBuildRefresh } from './platform/build-refresh.ts'
 import { consumeMobilePairUrl } from './platform/pairing.ts'
+import { finishPairing } from './platform/teardown.ts'
 import { installJumpProbeIfRequested } from './platform/debug-jump-log.ts'
 import { watchPushResubscribe } from './platform/notify.ts'
 
@@ -55,10 +56,7 @@ async function bootMobile(mount: HTMLElement): Promise<void> {
   }
 
   const pair = await consumeMobilePairUrl(window.location.href)
-  if (pair.kind === 'accepted') {
-    window.location.replace(pair.path)
-    return
-  }
+  if (pair.kind === 'accepted') return finishPairing(pair.path)
   if (pair.kind === 'failed') window.history.replaceState(null, '', pair.path)
 
   void registerMobilePwa()

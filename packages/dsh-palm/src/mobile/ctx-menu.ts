@@ -10,6 +10,25 @@
  * 目标左边缘为起点，夹在左右边距之间。
  */
 
+import type { RenderMessage } from './render/messages.ts'
+
+/** 长按落在哪一行、以及那一刻的定位信息。 */
+export interface MessageCtxMenuState {
+  x: number
+  y: number
+  text: string
+  raw?: string
+  /** Message kind drives the message-specific actions (edit for user). */
+  kind?: RenderMessage['kind']
+  messageId?: string
+  /** 长按落在过程行上：这一行的标题/摘要/状态与命令原文，行级操作用。 */
+  row?: { title: string; summary: string; state: string; command?: string }
+  /** 被长按的元素：「选择文字」用它决定在哪一块上建选区。 */
+  target?: Element
+  /** 当前选区里有字（有选区时菜单只留"复制选中内容"）。 */
+  selected?: string
+}
+
 export interface CtxAnchor {
   readonly top: number
   readonly bottom: number
@@ -63,4 +82,22 @@ export function placeCtxMenu(
 
   // 两侧都放不下（目标本身比视口还高，常见于长命令卡）：夹到视口内，至少可用。
   return fit(anchor.top, 'clamped')
+}
+
+/** Count the actions actually rendered for this message before choosing a side. */
+export function placeMessageMenu(
+  content: Omit<MessageCtxMenuState, 'x' | 'y'>,
+  anchor: CtxAnchor,
+  viewport: CtxSize,
+): MessageCtxMenuState {
+  const { row, kind, messageId, raw, target } = content
+  // Copy, quote, cancel, and either share or copy the selected step.
+  const items = 4
+    + Number(Boolean(row?.command))
+    + Number(row === undefined && raw !== undefined)
+    + Number(kind === 'user' && messageId !== undefined)
+    + Number(target !== undefined)
+  const height = items * 44 + 12 + (row === undefined ? 0 : 34)
+  const { left, top } = placeCtxMenu(anchor, { width: CTX_MENU_WIDTH, height }, viewport)
+  return { ...content, x: left, y: top }
 }

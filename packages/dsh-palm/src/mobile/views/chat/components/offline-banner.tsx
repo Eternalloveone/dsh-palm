@@ -1,19 +1,36 @@
-/**
- * 连接提示：会话页顶部的一行（断线 / 已重连）。
- *
- * 三条硬规则：
- * 1. **一行、展开 ≤28px**（`--palm-offline-h`）：只说连接状态，不做 toast、
- *    不盖内容区、不和插入条/队列条抢空间；
- * 2. **无图标块、无按钮**：断线「网络慢了一点，正在恢复…」，恢复「已重连」；
- * 3. **节点常驻 DOM**：收起走 `data-state`（0 高 + 透明过渡），不条件卸载 ——
- *    卸载再挂载会让下面的正文跳一下。
- *
- * 与状态条的 `unknown` 是两件事：断线只说明「手里没有权威数据」，
- * 状态条仍保持 unknown，但不在这里把它染成红色（不碰任何状态条样式）。
- *
- * @module dsh-palm/mobile/views/chat/components/offline-banner
- */
+/** Connection status and per-session delivery review. */
 import { useEffect, useState } from 'react'
+import { Button } from '../../../ui/primitives.tsx'
+import { ConfirmDialog } from '../../../components/dialog.tsx'
+
+export function OutboxReview({ text, busy, resolve }: {
+  text: string
+  busy: boolean
+  resolve: (action: 'check' | 'retry' | 'discard') => Promise<void>
+}) {
+  const [confirm, setConfirm] = useState<'retry' | 'discard'>()
+  return (
+    <div className="chat-offline-banner" data-state="review" role="group" aria-label="核实离线消息">
+      <details>
+        <summary>离线消息待核实 · 后续补发已暂停</summary>
+        <p>{text}</p>
+      </details>
+      <Button disabled={busy} onClick={() => void resolve('check')}>核实送达</Button>
+      <Button disabled={busy} onClick={() => setConfirm('retry')}>重试</Button>
+      <Button disabled={busy} onClick={() => setConfirm('discard')}>移除</Button>
+      {confirm && (
+        <ConfirmDialog
+          title={confirm === 'retry' ? '重试这条消息？' : '移除本地待发记录？'}
+          body={confirm === 'retry' ? '请先核对聊天记录。旧版宿主可能重复处理同一条消息。' : '这不会撤回宿主已接收的消息。'}
+          confirmLabel={confirm === 'retry' ? '确认重试' : '确认移除'}
+          onConfirm={() => { setConfirm(undefined); void resolve(confirm) }}
+          onCancel={() => setConfirm(undefined)}
+        />
+      )}
+    </div>
+  )
+}
+
 
 /** 「已重连」停留多久再淡出：够看清一句话，又不占着版面。 */
 export const RECONNECT_FLASH_MS = 800
@@ -46,4 +63,10 @@ export function OfflineBanner({ offline }: OfflineBannerProps) {
       {state === 'off' ? '网络慢了一点，正在恢复…' : state === 'back' ? '已重连' : ''}
     </div>
   )
+}
+
+export function OtherReviews({ count, open }: { count: number; open: () => void }) {
+  return <div className="chat-offline-banner" data-state="review">
+    <Button type="button" onClick={open}>{count} 个其他会话有消息待核实 · 查看任务 ›</Button>
+  </div>
 }

@@ -151,6 +151,18 @@ describe('createCache · has', () => {
 })
 
 describe('fitByteBudget', () => {
+  it('counts encoded bytes for CJK and multi-codepoint strings', () => {
+    const pack = (values: readonly string[]): string => values.join('')
+    expect(fitByteBudget(['旧', '测', '🌴'], pack, 7)).toEqual(['测', '🌴'])
+    expect(fitByteBudget(['🌴'], pack, 3, 1)).toBeUndefined()
+  })
+
+  it('never drops below the requested minimum on its final cut', () => {
+    const items = Array.from({ length: 9 }, () => 'x')
+    expect(fitByteBudget(items, rows => rows.join(''), 8, 8)).toHaveLength(8)
+    expect(fitByteBudget(items, rows => rows.join(''), 7, 8)).toBeUndefined()
+  })
+
   /** 每条 10 个字符，编码后 JSON 长度可预估。 */
   const encode = (items: readonly string[]): string => JSON.stringify(items)
 

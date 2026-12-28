@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { render } from '@testing-library/react'
+import { act, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ChatPageResult } from '../../../data/chat-page.ts'
 import type { RenderMessage } from '../../../render/messages.ts'
@@ -148,6 +148,22 @@ describe('useChatHistory', () => {
     expect(handle?.pendingRef.current).toBe(false)
   })
 
+  it('tracks disjoint history after a deep jump and clears gaps on switch', async () => {
+    loadChatPageMock.mockResolvedValueOnce(page([row(1)], false)).mockResolvedValueOnce(page([row(6), row(7)]))
+      .mockResolvedValueOnce(page([row(1), row(2)], false))
+    const view = render(<Harness firstSeq={10} />)
+    handle!.loadOlder(true, 2, false, 80)
+    await vi.waitFor(() => expect(handle!.gaps).toEqual([{ from: 2, before: 10 }]))
+    view.rerender(<Harness firstSeq={1} />)
+    handle!.loadOlder(false, 10, false, 80)
+    await vi.waitFor(() => expect(handle!.gaps).toEqual([{ from: 2, before: 6 }]))
+    expect(handle!.hasOlder).toBe(false)
+    handle!.loadOlder(false, 6, false, 80)
+    await vi.waitFor(() => expect(handle!.gaps).toEqual([]))
+    view.rerender(<Harness sessionId="s-2" />)
+    expect(handle!.gaps).toEqual([])
+  })
+
   it('pages from the first row seq and adopts the rendered page', async () => {
     loadChatPageMock.mockResolvedValue(page([row(7), row(8)]))
     render(<Harness />)
@@ -157,6 +173,18 @@ describe('useChatHistory', () => {
     expect(loadChatPageMock.mock.calls[0]![0]).toBe('s-1')
     expect(loadChatPageMock.mock.calls[0]![1]).toBe(10)
     expect(adopted[0]!.map(entry => (entry as Row).seq)).toEqual([7, 8])
+    expect(handle.hasOlder).toBe(true)
+  })
+
+  it('does not adopt an incomplete older page or clear the retry affordance', async () => {
+    loadChatPageMock.mockResolvedValueOnce({ ...page([row(5)], false), stale: true })
+    const onError = vi.fn()
+    render(<Harness onError={onError} />)
+    if (!handle) throw new Error('hook did not run')
+    act(() => handle?.setHasOlder(true))
+    handle.loadOlder()
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(1))
+    expect(adopted).toHaveLength(0)
     expect(handle.hasOlder).toBe(true)
   })
 
@@ -218,6 +246,24 @@ describe('useChatHistory', () => {
     // No chain flag: exactly one page.
     await new Promise(resolve => setTimeout(resolve, 20))
     expect(loadChatPageMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('anchors a reader who scrolled up during the opening history request', () => {
+    const scroller = document.createElement('div')
+    Object.defineProperty(scroller, 'scrollHeight', { value: 1500, configurable: true })
+    const setScrollTopProgrammatically = vi.fn()
+    const scroll = {
+      scrollRef: { current: scroller }, scrollTopRef: { current: 420 },
+      scrollStateRef: { current: { stick: false, gap: 400 } },
+      setScrollTopProgrammatically, lastScrollHeightRef: { current: 1500 },
+    } as unknown as ChatScrollHandle
+    const actions = { scrollToBottom: vi.fn(), settleBottomAfterCommit: vi.fn() }
+    const view = render(<Harness messages={[row(3)]} scroll={scroll} actions={actions} />)
+    handle?.markFollowAfterPrepend()
+    Object.defineProperty(scroller, 'scrollHeight', { value: 2100 })
+    view.rerender(<Harness messages={[row(2), row(3)]} scroll={scroll} actions={actions} />)
+    expect(setScrollTopProgrammatically).toHaveBeenCalledWith(scroller, 1020)
+    expect(actions.scrollToBottom).not.toHaveBeenCalled()
   })
 
   it('re-follows the tail after markFollowAfterPrepend once rows change', () => {

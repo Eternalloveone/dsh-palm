@@ -13,7 +13,7 @@
  *
  * @module dsh-palm/mobile/views/SubagentView
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import type { SubagentFlatNode } from '../session/subagent-tree.ts'
 import { SUBAGENT_POLL_MS } from '../session/subagent-tree.ts'
 import { loadSubagentDetail, type SubagentDigest, type SubagentStep } from '../session/subagent-detail.ts'
@@ -50,36 +50,43 @@ function stepTime(at: number | undefined, now: number): string {
  * @param props - 见 {@link SubagentViewProps}
  * @returns 详情页
  */
-export function SubagentView({ node, onBack }: SubagentViewProps) {
+export function SubagentView(props: SubagentViewProps) {
+  const { id, child } = props.node
+  return <SubagentDetail key={JSON.stringify([child?.parentSessionId, id, child?.mode])} {...props} />
+}
+
+function SubagentDetail({ node, onBack }: SubagentViewProps) {
   const [digest, setDigest] = useState<SubagentDigest | undefined>(undefined)
   const [error, setError] = useState<string | undefined>(undefined)
   const [expanded, setExpanded] = useState(false)
   const [now, setNow] = useState(() => Date.now())
-  const aliveRef = useRef(true)
 
   const running = node.activity === 'running'
 
   const load = useCallback(async (signal: AbortSignal): Promise<void> => {
     try {
-      const next = await loadSubagentDetail(node.id, signal)
-      if (!aliveRef.current || signal.aborted) return
+      const next = await loadSubagentDetail(node, signal)
+      if (signal.aborted) return
       setDigest(next)
       setError(undefined)
     } catch (reason) {
-      if (!aliveRef.current || signal.aborted) return
+      if (signal.aborted) return
       setError(errorText(reason))
     }
-  }, [node.id])
+  }, [node.id, node.child?.parentSessionId, node.child?.mode])
 
   useEffect(() => {
-    aliveRef.current = true
     const controller = new AbortController()
-    void load(controller.signal)
-    // 运行中才轮询：结束的子会话内容不会再变，没必要一直读。
-    const timer = running ? window.setInterval(() => { void load(controller.signal) }, SUBAGENT_POLL_MS) : undefined
+    let reading = false
+    const refresh = () => {
+      if (reading) return
+      reading = true
+      void load(controller.signal).finally(() => { reading = false })
+    }
+    refresh()
+    const timer = running ? window.setInterval(refresh, SUBAGENT_POLL_MS) : undefined
     const clock = running ? window.setInterval(() => { setNow(Date.now()) }, 1_000) : undefined
     return () => {
-      aliveRef.current = false
       controller.abort()
       if (timer !== undefined) window.clearInterval(timer)
       if (clock !== undefined) window.clearInterval(clock)

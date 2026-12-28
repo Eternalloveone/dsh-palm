@@ -14,7 +14,7 @@
  */
 
 import { readdir, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { dshHome } from './dsh-home.ts'
 import { readSessionLogTail, type TailReadResult } from './session-log-tail.ts'
 import { EventFolder, foldEvents, foldTodoSnapshot, lastOpenTurnStartTime, type WireEvent } from './mobile/render/messages.ts'
@@ -52,11 +52,25 @@ type TailReader = (options: { maxFrames: number; windowBytes: number }) => Promi
 function makeTailReader(sessionId: string): TailReader {
   /** 已读过的：越宽越能顶替。 */
   let best: { maxFrames: number; windowBytes: number; page: SessionLogTailPage } | undefined
+  let stopWidening = false
   return async (options) => {
-    if (best !== undefined && best.maxFrames >= options.maxFrames && best.windowBytes >= options.windowBytes) {
+    if (best !== undefined && (stopWidening || best.page.readFrom === 0
+      || (best.maxFrames >= options.maxFrames && best.windowBytes >= options.windowBytes))) {
       return best.page
     }
-    const page = await readSessionLogTailPage(sessionId, options)
+    let page: SessionLogTailPage | undefined
+    try {
+      page = await readSessionLogTailPage(sessionId, options)
+    } catch (error) {
+      if (!best) throw error
+      stopWidening = true
+      return best.page
+    }
+    // A page and its replay floor must describe the same file cut, even as a turn streams in.
+    if (best && (!page || page.sizeBytes !== best.page.sizeBytes || page.maxSeq !== best.page.maxSeq)) {
+      stopWidening = true
+      return best.page
+    }
     if (page !== undefined
       && (best === undefined || (options.maxFrames >= best.maxFrames && options.windowBytes >= best.windowBytes))) {
       best = { maxFrames: options.maxFrames, windowBytes: options.windowBytes, page }
@@ -68,7 +82,6 @@ function makeTailReader(sessionId: string): TailReader {
 
 /** 一次尾部读取的默认帧数上限：约 40~80 行事件，够铺满手机首屏。 */
 const DEFAULT_TAIL_FRAMES = 48
-/** 找不到边界时往回读的帧数上限：一次工具密集的行，边界可能在几十帧之外。 */
 /**
  * 补读交付卡时要往回看多少帧。
  *
@@ -82,7 +95,7 @@ const REPORT_TAIL_FRAMES = 240
  * 这一份尾页需不需要补读交付卡？
  *
  * 三个条件同时成立才补：最新一轮收工了（`turnOpen === false`）、页里没有它的卡、
- * 且这一轮最近没补过（避免轮询每隔几百毫秒就多读一个 240 帧窗口）。
+ * 且调用方没有可复用的同轮结果。只记录曾经读过，不能证明本次响应里也有那张卡。
  */
 export function needsReportInjection(input: {
   newestTurn: number | undefined
@@ -101,15 +114,6 @@ export function needsReportInjection(input: {
   if (cached !== undefined && cached.turn === newestTurn && now - cached.at < ttl) return false
   return true
 }
-
-/**
- * 刚为哪些会话补过卡（sessionId → 轮号 + 时间）。
- *
- * 尾页是**轮询**的：不记账的话，空闲会话每 2~8 秒就要多读一整个 240 帧窗口，纯粹浪费。
- * 同一个会话的同一轮补过一次就 60 秒内不再补。
- */
-const injectedReportCache = new Map<string, { turn: number; at: number }>()
-const INJECTED_REPORT_TTL_MS = 60_000
 
 const BOUNDARY_TAIL_FRAMES = 2048
 /** 找"这一轮什么时候开始"时放宽的字节窗口：工具事件很占地方，256KB 常常不够。 */
@@ -133,6 +137,8 @@ export interface SessionLogTailPage {
   frames: number
   /** 尾部是否有一帧写了一半（并发 append），已被丢弃。 */
   tornTail: boolean
+  /** One or more records could not be joined to the intact suffix. */
+  gap?: boolean
   /**
    * 这个尾部窗口在日志文件里的起始偏移（字节）。
    *
@@ -191,7 +197,8 @@ async function locateLogFile(sessionId: string): Promise<string | undefined> {
         // 目录项刚被清理：跳过，下一次读再定位。
       }
     }
-    if (best !== undefined) return best.path
+    // Discover the latest generation first. Reading a leftover v4 after migration is unsafe.
+    if (best !== undefined) return /^session(?:\.v[0-4])?\.jsonl(?:\.zstd)?$/.test(basename(best.path)) ? best.path : undefined
   }
   return undefined
 }
@@ -236,56 +243,66 @@ export function resetLogPathCache(): void {
   locatedPaths.clear()
 }
 
-/**
- * 读一个会话日志的尾部：先定位文件，再只解尾部若干帧，最后把 JSONL 行解析成
- * 事件对象。解析失败的行（写了一半的残行）直接跳过，不让它拖垮整页。
- */
+async function resolvedLog(sessionId: string, now: number): Promise<{ path: string; size: number } | undefined> {
+  const key = sessionsRoot() + '\0' + sessionId
+  const cached = locatedPaths.get(key)
+  if (cached && now >= cached.at && now - cached.at < LOG_RELOCATE_MS) {
+    try { return { path: cached.path, size: (await stat(cached.path)).size } } catch { locatedPaths.delete(key) }
+  }
+  const path = await locateLogFile(sessionId)
+  if (!path) return undefined
+  const info = await stat(path).catch(() => undefined)
+  if (!info) return undefined
+  rememberLocatedPath(key, path, now)
+  return { path, size: info.size }
+}
+
+/** The SDK observes and decodes the entire log even for a 1-message request.
+ * Use a bounded tail on large, known local formats. An absent file always leaves the SDK eligible. */
+export async function preferBoundedLog(sessionId: string): Promise<boolean> {
+  return ((await resolvedLog(sessionId, Date.now()))?.size ?? 0) > 2 * 1024 * 1024
+}
+
 export async function readSessionLogTailPage(
   sessionId: string,
   options: { maxFrames?: number; windowBytes?: number; now?: number } = {},
 ): Promise<SessionLogTailPage | undefined> {
-  const now = options.now ?? Date.now()
   tailReadCount += 1
-  const cached = locatedPaths.get(sessionId)
-  let path = cached !== undefined && now - cached.at < LOG_RELOCATE_MS ? cached.path : undefined
-  if (path !== undefined) {
-    try {
-      await stat(path)
-    } catch {
-      locatedPaths.delete(sessionId)
-      path = undefined
-    }
-  }
-  if (path === undefined) {
-    path = await locateLogFile(sessionId)
-    if (path === undefined) return undefined
-    // 只在「真的扫了一遍目录」时记时刻：每次读都刷新的话，一直在读的会话永远不会
-    // 重新定位，换代之后就会一直停在旧代上（正是这条缓存最初的问题）。
-    rememberLocatedPath(sessionId, path, now)
-  }
-
+  const file = await resolvedLog(sessionId, options.now ?? Date.now())
+  if (!file) return undefined
+  const { path } = file
   const tail: TailReadResult = await readSessionLogTail(path, {
     maxFrames: options.maxFrames ?? DEFAULT_TAIL_FRAMES,
     windowBytes: options.windowBytes ?? DEFAULT_TAIL_WINDOW_BYTES,
   })
   const lines: SessionLogLine[] = []
   let maxSeq = -1
+  let gap = false, invalid = false
   for (const raw of tail.text.split('\n')) {
     if (raw === '') continue
     let parsed: unknown
     try {
       parsed = JSON.parse(raw)
     } catch {
+      invalid = true
       continue
     }
-    if (parsed === null || typeof parsed !== 'object') continue
-    const event = parsed as Record<string, unknown>
-    // 第一帧是 session header（type: session），它不是事件，折叠要跳过。
-    if (event.type === 'session') continue
-    if (typeof event.seq === 'number' && Number.isFinite(event.seq) && event.seq > maxSeq) maxSeq = event.seq
+    const event = parsed as Record<string, unknown> | null
+    if (event?.type === 'session') continue
+    const seq = event?.seq
+    if (!event || typeof event.type !== 'string' || typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+      invalid = true
+      continue
+    }
+    if (invalid || (maxSeq >= 0 && seq !== maxSeq + 1)) {
+      if (lines.length) lines.length = 0
+      gap = true
+      invalid = false
+    }
+    maxSeq = seq
     lines.push({ event })
   }
-  return { lines, maxSeq, sizeBytes: tail.size, frames: tail.frames, tornTail: tail.tornTail, readFrom: tail.from }
+  return { lines, maxSeq, ...(gap || invalid ? { gap: true } : {}), sizeBytes: tail.size, frames: tail.frames, tornTail: tail.tornTail, readFrom: tail.from }
 }
 
 /** 一屏折叠结果的默认消息条数（与 mobile.readChat 的默认页大小一致）。 */
@@ -305,6 +322,24 @@ function turnOfEvent(event: WireEvent | undefined): number | undefined {
   }
   const loose = (event as unknown as Record<string, unknown>)['turn']
   return typeof loose === 'number' && Number.isFinite(loose) ? loose : undefined
+}
+
+/** 连续尾窗包含开头和结尾时，向前翻页不会为这一轮增加工具或交付卡。 */
+function completeTurns(events: readonly WireEvent[]): Set<number> {
+  const started = new Set<number>()
+  const complete = new Set<number>()
+  for (const event of events) {
+    if (event.type !== 'turn/start' && event.type !== 'turn/end') continue
+    const turn = turnOfEvent(event)
+    if (turn === undefined) continue
+    if (event.type === 'turn/start') {
+      started.add(turn)
+      complete.delete(turn)
+    } else if (started.delete(turn)) {
+      complete.add(turn)
+    }
+  }
+  return complete
 }
 
 /** 这段事件里最新的一轮（没有 assistant/tool 事件时是 undefined）。 */
@@ -356,8 +391,7 @@ async function turnStartFromLog(sessionId: string, turn: number, readTail: TailR
  * 省。折叠用的是手机端同一份纯函数（mobile/messages.ts 无任何 import、无 DOM），
  * 所以两端结果一致，客户端拿到就能直接渲染。
  *
- * 尾部窗口天然只覆盖最新的一段事件，所以 hasMore 恒为 true：往上翻由宿主的
- * 分页读取负责（它掌握投影与窗口缓存）。
+ * 读取未覆盖文件开头或渲染行被裁剪时，客户端仍需通过宿主读取更早的事件。
  */
 /**
  * 最近一条轮次边界（含 seq，供与服务端帧镜像按"谁更新"合并）。
@@ -525,10 +559,9 @@ export async function readChatTailPage(
     maxFrames: frameBudget,
     windowBytes,
   })
-  if (tail === undefined) return undefined
+  if (tail === undefined || ((tail.gap || tail.tornTail) && tail.lines.length === 0)) return undefined
+  let activeTail = tail
   let events = tail.lines.map(line => line.event) as unknown as WireEvent[]
-  /** 折叠后若发现「已收工的历史回合缺卡」，会把事件窗口整体换成更宽的一份。 */
-  let widened = false
   // 窗口里看不到这一轮的 turn/start 时，先把真起点从日志里捞出来交给折叠：
   // turn/end 只带轮号，锚点缺席就只能拿"窗口最早一行"凑，收工用时被算短一截
   // （真机：8分40秒 的一轮，卡片写 3分22秒）。必须在折叠之前种进去 ——
@@ -555,33 +588,26 @@ export async function readChatTailPage(
       rows: rows.length,
       maxRows,
       windowBytes: round === 0 ? windowBytes : (lastWindow ?? windowBytes),
-      atFileStart: tail.readFrom <= 0,
+      atFileStart: activeTail.readFrom <= 0,
     })
     if (nextWindow === undefined) break
     const wider = await readTail({ maxFrames: frameBudget, windowBytes: nextWindow })
     lastWindow = nextWindow
-    if (wider === undefined) break
+    if (!wider || wider.lines.length <= events.length) break
     const widerEvents = wider.lines.map(line => line.event) as unknown as WireEvent[]
-    const widerRows = new EventFolder().fold(widerEvents)
+    const widerFolder = new EventFolder()
+    if (externalStart !== undefined && newestTurn !== undefined) widerFolder.noteTurnStart(newestTurn, externalStart)
+    const widerRows = widerFolder.fold(widerEvents)
     // 更宽的那份必须真的多了行才替换：否则是白读一次，还可能把边界/锚点的窗口换掉。
     if (widerRows.length <= rows.length) break
+    activeTail = wider
     events = widerEvents
     rows = widerRows
     todo = foldTodoSnapshot(widerEvents)
   }
 
-  // 首屏就把「已收工回合的 turn/end」一起带回来。
-  //
-  // 以前尾窗只覆盖最近几十行，更早那些回合的 turn/end 落在窗口之外 —— 手机上只能先画
-  // 一张**猜的**卡（内容不全），几秒后被正式版替换，或者干脆等 cardRecovery 回读才出现。
-  // 用户看到的就是「点进会话，交付卡一张张长出来」。
-  //
-  // 现在：折完之后检查一遍「有工具行却没有卡的历史回合」，只要存在就**再多读一次更宽的
-  // 尾窗**（BOUNDARY_TAIL_FRAMES，本来就用它摸回合边界），把这些回合的 turn/end 一并
-  // 带回来重折。只多一次本地文件读，请求仍然只有一个 —— 首屏一次成型。
-  //
-  // 只补**比最新轮更早**的回合：最新那一轮由下面的边界判定处理（它可能还在跑，
-  // 没 turn/end 才是对的）。
+  // 回合有工具但没有交付卡时，只为不完整的历史回合补读。完整回合也可能没有卡。
+  const complete = activeTail.gap || activeTail.tornTail ? new Set<number>() : completeTurns(events)
   const lackingCardTurns = (list: readonly { kind?: string; turn?: number; tools?: readonly unknown[] }[]): number[] => {
     const newest = list.reduce((max, row) => (
       row.turn !== undefined && row.turn > max ? row.turn : max
@@ -593,15 +619,15 @@ export async function readChatTailPage(
       if (row.kind === 'turn') { hasCard.add(row.turn); continue }
       if (row.turn < newest && (row.tools?.length ?? 0) > 0) wantsCard.add(row.turn)
     }
-    return [...wantsCard].filter(turn => !hasCard.has(turn))
+    return [...wantsCard].filter(turn => !complete.has(turn) && !hasCard.has(turn))
   }
-  if (!widened && lackingCardTurns(rows).length > 0) {
-    widened = true
+  const missingCards = lackingCardTurns(rows)
+  if (missingCards.length > 0) {
     const wide = await readTail({
       maxFrames: BOUNDARY_TAIL_FRAMES,
       windowBytes: TURN_START_WINDOW_BYTES,
     })
-    if (wide !== undefined) {
+    if (wide && wide.lines.length > events.length) {
       const wideEvents = wide.lines.map(line => line.event) as unknown as WireEvent[]
       const wideFolder = new EventFolder()
       const wideNewest = newestTurnOf(wideEvents)
@@ -610,10 +636,9 @@ export async function readChatTailPage(
         if (startAnchor !== undefined) wideFolder.noteTurnStart(wideNewest, startAnchor)
       }
       const wideRows = wideFolder.fold(wideEvents)
-      // 只在「更宽的那份确实补上了缺的卡」时才替换，避免白干一次还换掉已有内容。
-      const before = lackingCardTurns(rows).length
-      const after = lackingCardTurns(wideRows).length
-      if (after < before) {
+      // 只认原先缺失的卡。不能让宽窗口里额外发现的旧回合抵消本轮恢复。
+      if (wideRows.some(row => row.kind === 'turn' && row.turn !== undefined && missingCards.includes(row.turn))) {
+        activeTail = wide
         events = wideEvents
         rows = wideRows
         todo = foldTodoSnapshot(wideEvents)
@@ -652,55 +677,32 @@ export async function readChatTailPage(
       lastEventAt = time
     }
   }
-  // 最新一轮已经收工、却看不到它的交付卡：`turn/end` 被尾窗切掉了。补读一段把卡折出来，
-  // 让首屏就有卡（不然要等 client 的 cardRecovery 翻历史页，真机就是「卡片闪一下」）。
-  // 只在「这一轮收工了但没有卡」时读，且同一轮 60 秒内只补一次。
-  const cachedInject = injectedReportCache.get(sessionId)
-  const freshInject = cachedInject !== undefined && cachedInject.turn === newestTurn
-    && Date.now() - cachedInject.at < INJECTED_REPORT_TTL_MS
-  // 两个都要补：这一轮收工了却没有交付卡（`turn/end` 被切掉），或者整页没有计划
-  // （`todo/write` 被切掉 —— 计划胶囊于是永远不出现）。同一轮 60 秒内只补一次。
-  const wantsCard = newestTurn !== undefined && needsReportInjection({
-    newestTurn,
-    turnOpen,
-    rows,
-    cached: cachedInject,
-    now: Date.now(),
-    ttlMs: INJECTED_REPORT_TTL_MS,
-  })
-  const wantsPlan = newestTurn !== undefined && !freshInject && todo === undefined
-  if (wantsCard || wantsPlan) {
-    {
-      injectedReportCache.set(sessionId, { turn: newestTurn, at: Date.now() })
-      try {
-        const wider = await readTail({
-          maxFrames: REPORT_TAIL_FRAMES,
-          windowBytes: TURN_START_WINDOW_BYTES,
-        })
-        if (wider !== undefined) {
-          const wideEvents = wider.lines.map(line => line.event) as unknown as WireEvent[]
-          const wideFolder = new EventFolder()
-          // 起点用已经补到的那份：窗口更靠后时它自己看不到 turn/start，没有锚点就会把
-          // 收工用时算成本窗口的宽度。
-          if (externalStart !== undefined) wideFolder.noteTurnStart(newestTurn, externalStart)
-          const wideRows = wideFolder.fold(wideEvents)
-          const card = wideRows.filter(row => row.kind === 'turn' && row.turn === newestTurn)
-          const alreadyHasCard = rows.some(row => row.kind === 'turn' && row.turn === newestTurn)
-          // 位置放在最后：卡属于最新一轮，折叠顺序里也在尾部。
-          if (card.length > 0 && !alreadyHasCard) rows.push(...card)
-          // 计划：宽窗口里折出来的那份同时喂给交付卡（卡上的胶囊）和页面（状态条）。
-          if (todo === undefined) todo = foldTodoSnapshot(wideEvents)
-        }
-      } catch {
-        // 补不到就照原样返回：卡片缺席，聊天本身不受影响。
+  // 同一份响应必须自足。旧请求即使刚恢复过卡或计划，也不能代替当前响应里的内容。
+  // turn/start 清空计划，因此起点已在窗口里时，无需再向历史找 todo/write。
+  const wantsCard = newestTurn !== undefined && !complete.has(newestTurn)
+    && needsReportInjection({ newestTurn, turnOpen, rows, now: Date.now() })
+  const wantsPlan = missingStart && todo === undefined
+  if (newestTurn !== undefined && (wantsCard || wantsPlan)) {
+    const wider = await readTail({ maxFrames: REPORT_TAIL_FRAMES, windowBytes: TURN_START_WINDOW_BYTES })
+    if (wider && wider.lines.length > events.length) {
+      const wideEvents = wider.lines.map(line => line.event) as unknown as WireEvent[]
+      if (wantsCard) {
+        const wideFolder = new EventFolder()
+        if (externalStart !== undefined) wideFolder.noteTurnStart(newestTurn, externalStart)
+        const card = wideFolder.fold(wideEvents).filter(row => row.kind === 'turn' && row.turn === newestTurn)
+        rows.push(...card)
       }
+      if (wantsPlan) todo = foldTodoSnapshot(wideEvents)
     }
   }
   const keep = rows.length > maxRows ? rows.slice(rows.length - maxRows) : rows
   return {
     rows: keep,
-    maxSeq: tail.maxSeq === -1 ? folder.lastSeq : tail.maxSeq,
-    hasMore: true,
+    source: 'log',
+    throughSeq: activeTail.maxSeq,
+    maxSeq: activeTail.maxSeq === -1 ? folder.lastSeq : activeTail.maxSeq,
+    ...(activeTail.gap || activeTail.tornTail ? { stale: true } : {}),
+    hasMore: !!activeTail.gap || activeTail.readFrom > 0 || rows.length > keep.length,
     ...(todo === undefined ? {} : { todo }),
     ...(turnStartAt === undefined ? {} : { turnStartAt }),
     ...(lastEventAt === undefined ? {} : { lastEventAt }),

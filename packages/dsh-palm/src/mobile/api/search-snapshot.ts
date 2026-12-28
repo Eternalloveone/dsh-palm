@@ -10,7 +10,9 @@
  *
  * @module dsh-palm/mobile/api/search-snapshot
  */
+import { workspaceOwners } from '../../workspace-ownership.ts'
 import { RpcId } from '../../api-proxy-types.ts'
+import type { ApiProxy } from '../../api-proxy-types.ts'
 import { SESSION_LIST_TTL_MS, SESSION_SNAPSHOT_STALE_MS } from './constants.ts'
 import { processState } from './process-state.ts'
 import type { OrdinarySearchSession, OrdinarySearchSnapshot } from './process-state.ts'
@@ -23,62 +25,64 @@ type SnapshotProxy = {
 
 /** 取快照（带缓存与后台刷新）。 */
 export async function ordinarySearchSnapshot(apiProxy: unknown): Promise<OrdinarySearchSnapshot> {
-  const proxy = apiProxy as never
-  const cached = processState.ordinarySearchSnapshotCache
+  const proxy = apiProxy as ApiProxy
+  const revision = proxy.workspace?.revision?.()
+  const previous = processState.ordinarySearchSnapshotCache
+  const cached = previous?.revision === revision ? previous : undefined
   const fresh = cached !== undefined && cached.proxy === apiProxy && Date.now() - cached.at < SESSION_LIST_TTL_MS
   if (fresh) return cached.value
   const stale = cached !== undefined && cached.proxy === apiProxy && Date.now() - cached.at < SESSION_SNAPSHOT_STALE_MS
-  if (stale) {
-    processState.ordinarySearchSnapshotRefresh ??= loadOrdinarySearchSnapshot(proxy)
-      .catch(() => undefined)
-      .finally(() => { processState.ordinarySearchSnapshotRefresh = undefined })
-    return cached.value
+  let active = processState.ordinarySearchSnapshotRefresh
+  if (active?.proxy !== proxy || active.revision !== revision) {
+    const task = loadOrdinarySearchSnapshot(proxy).then(value => {
+      if (processState.ordinarySearchSnapshotRefresh?.task === task) {
+        processState.ordinarySearchSnapshotCache = { at: Date.now(), proxy, revision, value }
+      }
+      return value
+    }).finally(() => {
+      if (processState.ordinarySearchSnapshotRefresh?.task === task) processState.ordinarySearchSnapshotRefresh = undefined
+    })
+    active = processState.ordinarySearchSnapshotRefresh = { proxy, revision, task }
   }
-  const pending = loadOrdinarySearchSnapshot(proxy)
-  processState.ordinarySearchSnapshotRefresh = pending.catch(() => undefined).finally(() => { processState.ordinarySearchSnapshotRefresh = undefined })
-  return await pending
+  if (!stale) return active.task
+  void active.task.catch(() => undefined)
+  return cached.value
 }
 
 /** 现读一次名册与工作区，折叠成快照。 */
-async function loadOrdinarySearchSnapshot(apiProxy: never): Promise<OrdinarySearchSnapshot> {
+async function loadOrdinarySearchSnapshot(apiProxy: ApiProxy): Promise<OrdinarySearchSnapshot> {
   const proxy = apiProxy as unknown as SnapshotProxy
   const [sessionResponse, workspaceResponse] = await Promise.all([
     proxy.sessions.list({ rpcId: RpcId('dsh-palm-search-roster'), payload: {} } as never),
     proxy.workspace?.list === undefined ? undefined : proxy.workspace.list({ rpcId: RpcId('dsh-palm-search-workspaces'), payload: {} } as never).catch(() => undefined),
   ])
-  const sessionResult = (sessionResponse as { result?: { ok?: boolean; value?: { items?: Array<{ sessionId: string; updatedAt?: number; cwd?: string; origin?: string; projections?: { values?: Record<string, unknown> } }>; hasMore?: boolean } } }).result
-  if (sessionResult?.ok !== true) throw new Error('search session classification unavailable')
+  const sessionResult = (sessionResponse as { result?: { ok?: boolean; value?: { items?: Array<{ sessionId: string; updatedAt?: number; cwd?: string; origin?: string; projections?: { asOfSeq?: number; values?: Record<string, unknown> } }>; hasMore?: boolean } } }).result
+  if (sessionResult?.ok !== true || !Array.isArray(sessionResult.value?.items)) throw new Error('search session classification unavailable')
   const workspaceResult = (workspaceResponse as { result?: { ok?: boolean; value?: { items?: Array<{ workspaceId: string; path?: string; title?: string; sessionIds?: string[] }>; archivedSessionIds?: string[] } } } | undefined)?.result
   const archived = new Set(workspaceResult?.ok === true ? (workspaceResult.value?.archivedSessionIds ?? []).map(String) : [])
   const workspace = new Map<string, string>()
   const workspaceTitle = new Map<string, string>()
-  const workspacePaths: Array<{ workspaceId: string; path: string }> = []
-  const normalizePath = (value: string): string => value.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
-  if (workspaceResult?.ok === true) {
-    for (const item of workspaceResult.value?.items ?? []) {
-      if (typeof item.title === 'string' && item.title !== '') workspaceTitle.set(item.workspaceId, item.title)
-      if (typeof item.path === 'string' && item.path !== '') workspacePaths.push({ workspaceId: item.workspaceId, path: normalizePath(item.path) })
-      for (const sessionId of item.sessionIds ?? []) workspace.set(String(sessionId), item.workspaceId)
-    }
+  const entries = workspaceResult?.ok === true ? workspaceResult.value?.items ?? [] : []
+  const { owner } = workspaceOwners(entries)
+  for (const item of entries) {
+    if (item.title) workspaceTitle.set(item.workspaceId, item.title)
   }
   const sessions: OrdinarySearchSession[] = []
-  for (const item of sessionResult.value?.items ?? []) {
+  for (const item of sessionResult.value.items) {
+    if (typeof item?.sessionId !== 'string' || !item.sessionId) throw new Error('invalid search roster entry')
     const sessionId = String(item.sessionId)
     // 花名册里没有的（子代理 / 已归档 / 已删除）一律不进快照，和列表口径一致。
     if (item.origin === 'subagent' || archived.has(sessionId)) continue
     const projectedTitle = item.projections?.values?.title
+    const asOfSeq = item.projections?.asOfSeq
     sessions.push({
       sessionId,
       updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : 0,
+      ...(asOfSeq !== undefined && Number.isSafeInteger(asOfSeq) ? { asOfSeq } : {}),
       ...(typeof projectedTitle === 'string' && projectedTitle !== '' ? { title: projectedTitle } : {}),
     })
-    if (!workspace.has(sessionId) && typeof item.cwd === 'string' && item.cwd !== '') {
-      const cwd = normalizePath(item.cwd)
-      const owner = workspacePaths
-        .filter(entry => cwd === entry.path || cwd.startsWith(`${entry.path}/`))
-        .sort((a, b) => b.path.length - a.path.length)[0]
-      if (owner !== undefined) workspace.set(sessionId, owner.workspaceId)
-    }
+    const workspaceId = owner(item)
+    if (workspaceId) workspace.set(sessionId, workspaceId)
   }
   const value: OrdinarySearchSnapshot = {
     sessions,
@@ -87,6 +91,5 @@ async function loadOrdinarySearchSnapshot(apiProxy: never): Promise<OrdinarySear
     workspaceTitle,
     rosterPartial: sessionResult.value?.hasMore === true,
   }
-  processState.ordinarySearchSnapshotCache = { at: Date.now(), proxy: apiProxy, value }
   return value
 }

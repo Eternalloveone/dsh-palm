@@ -178,8 +178,8 @@ export { readSettings, mutateSettings, fetchMobilePreferences, selectModel, mode
 
 
 // workspace 域的实现已搬到 data/impl/workspace.ts（W4-4）；这里只转出，对外 API 不变。
-export { listWorkspaces, createWorkspace, deleteWorkspace, renameWorkspace, listAgentPresets, uploadAttachment } from './data/impl/workspace.ts'
+export { listWorkspaces, setSharedPin, createWorkspace, deleteWorkspace, renameWorkspace, listAgentPresets, uploadAttachment } from './data/impl/workspace.ts'
 
 
 // session 域的实现已搬到 data/impl/session.ts（W4-4）；这里只转出，对外 API 不变。
-export { turnOutlineOf, sessionState, inboxOf, goalOf, goalAction, turnState, runningSessions, deliveryAccepted, listSessions, searchAll, searchSessions, searchMessages, createSession, history, readChat, observeSession, prompt, newRequestId, queueItemViewOf, updateQueue, sendCommand, renameSession, cancelSession, subagentsList, respondApproval, respondQuestion, archiveSession, readSessionFolders, createSessionFolder, renameSessionFolder, removeSessionFolder, assignSessionFolder } from './data/impl/session.ts'
+export { turnOutlineOf, sessionState, inboxOf, goalOf, goalAction, turnState, runningSessions, deliveryAccepted, listSessions, searchAll, searchSessions, searchMessages, createSession, history, readChat, observeSession, prompt, newRequestId, queueItemViewOf, updateQueue, resumeQueue, sendCommand, renameSession, cancelSession, subagentsList, respondApproval, respondQuestion, archiveSession, readSessionFolders, createSessionFolder, renameSessionFolder, removeSessionFolder, assignSessionFolder } from './data/impl/session.ts'

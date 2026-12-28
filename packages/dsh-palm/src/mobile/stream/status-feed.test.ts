@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { deriveStatusFrame, feedStatusFrame } from './status-feed.ts'
+import { createStepReader, deriveStatusFrame, feedStatusFrame } from './status-feed.ts'
+import { recordRowChange } from '../render/row-change.ts'
 import { createSessionStatus } from './session-status.ts'
 
 const row = (turn: number | undefined, step: number | undefined, time = 0) => ({ turn, step, time })
@@ -27,6 +28,27 @@ describe('状态条投影：deriveStatusFrame', () => {
 
   it('步序取**原始行**里这一轮的最大 step（合并行只剩第一步）', () => {
     expect(deriveStatusFrame(baseInput).turnStep).toBe(3)
+  })
+
+  it('新帧重算末步，重载、跳帧和轮次变化时重新扫描', () => {
+    const read = createStepReader()
+    let visits = 0
+    const older = Array.from({ length: 400 }, () => ({
+      get turn() { visits++; return 4 }, step: 22, time: 0,
+    }))
+    const first = [...older, row(5, 2), row(5, 7)]
+    expect(read(first, 5)).toBe(7)
+    visits = 0
+    const second = recordRowChange(first, [...older, first[400]!, row(5, 1)], older.length + 1)
+    expect(read(second, 5)).toBe(2)
+    const third = recordRowChange(second, [...second, row(5, 8)], second.length)
+    expect(read(third, 5)).toBe(8)
+    expect(visits).toBe(0)
+    expect(read(third, 4)).toBe(22)
+    const skipped = recordRowChange(third, [...third, row(4, 29)], third.length)
+    const latest = recordRowChange(skipped, [...skipped, row(5, 9)], skipped.length)
+    expect(read(latest, 4)).toBe(29)
+    expect(read([row(4, 3)], 4)).toBe(3)
   })
 
   it('最近活动时刻只看最后 8 行', () => {

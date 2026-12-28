@@ -12,6 +12,7 @@ import {
   markQueuedEchoSeen,
   normalizeEchoText,
   readQueuedEchoes,
+  reconcileQueuedEchoes,
   rememberQueuedEcho,
 } from './queued-echo.ts'
 
@@ -23,6 +24,37 @@ const NOW = 1_000_000
 describe('queued echo storage', () => {
   beforeEach(() => { localStorage.clear() })
   afterEach(() => { localStorage.clear() })
+
+  it('preserves two intents with identical text, even after one is edited or removed', () => {
+    const first = { sessionId: SESSION, text: '继续', requestId: 'a', at: 1 }
+    const second = { ...first, requestId: 'b', itemId: 'b-1', at: 2 }
+    rememberQueuedEcho(first)
+    rememberQueuedEcho(second)
+    expect(readQueuedEchoes()).toEqual([first, second])
+    rememberQueuedEcho({ ...second, text: '换一条' })
+    expect(readQueuedEchoes().map(e => e.text)).toEqual(['继续', '换一条'])
+    forgetQueuedEcho(SESSION, '继续', { requestId: 'b', id: 'b-1' })
+    expect(readQueuedEchoes()).toEqual([first])
+  })
+
+  it('does not claim or clear a legacy draft based on text, even when another submission is edited', () => {
+    const legacy = { sessionId: SESSION, text: '继续', at: 1 }
+    rememberQueuedEcho(legacy)
+    const modern = { sessionId: SESSION, text: '继续', at: 2, itemId: 'q', requestId: 'r' }
+    rememberQueuedEcho(modern)
+    const pending = { id: 'q', requestId: 'r', text: '继续' }
+    expect(reconcileQueuedEchoes(SESSION, [], [pending], 5)).toEqual([])
+    const [older, recent] = readQueuedEchoes()
+    expect(older).toMatchObject({ ...legacy, seenAt: 5 })
+    expect(older?.itemId).toBeUndefined()
+    expect(recent).toMatchObject({ ...modern, seenAt: 5 })
+    forgetQueuedEcho(SESSION, '继续', pending)
+    const missing = reconcileQueuedEchoes(SESSION, [{ ...pending, kind: 'user', seq: 55 }], [], 100)
+    expect(missing).toEqual([{ ...legacy, seenAt: 5 }])
+    expect(readQueuedEchoes()).toEqual(missing)
+    forgetQueuedEcho(SESSION, '继续')
+    expect(readQueuedEchoes()).toEqual([])
+  })
 
   it('remembers one copy per session and text', () => {
     rememberQueuedEcho({ sessionId: SESSION, text: '第一句', at: 1 })

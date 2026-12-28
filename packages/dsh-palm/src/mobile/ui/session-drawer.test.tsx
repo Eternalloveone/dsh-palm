@@ -94,6 +94,8 @@ describe('会话抽屉', () => {
     const current = document.querySelector('.palm-drawer-row-current')
     expect(current).not.toBeNull()
     expect(current!.textContent).toContain('当前这条')
+    expect(current!.closest('li')?.dataset.sessionId).toBe('a')
+    expect(screen.getByText('另一条').closest('li')?.dataset.sessionId).toBe('b')
   })
 
   it('日期分桶按本地午夜切：昨天 23:59 属于昨天，今天 00:01 属于今天', () => {
@@ -205,8 +207,14 @@ describe('会话抽屉', () => {
     expect(screen.queryByText('运行中')).toBeNull()
   })
 
-  it('单工作区不画切换箭头；多工作区才画，点它回传动作', () => {
-    renderDrawer({ workspaceCount: 1, onSwitchWorkspace: () => {} })
+  it('只有一个工作区时仍能管理，显示并存的待办和历史会话短号', () => {
+    const first = renderDrawer({ workspaceCount: 1, onSwitchWorkspace: () => first.actions.push('manage'),
+      rows: [session({ sessionId: 'session-123abc', title: '新会话', blank: false })],
+      attention: new Map([['session-123abc', '待审批 · 待回答']]) })
+    expect(screen.getByText('待审批 · 待回答')).toBeTruthy()
+    expect(screen.getByText('会话 123abc')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '管理工作区' }))
+    expect(first.actions).toEqual(['manage'])
     expect(screen.queryByRole('button', { name: '切换工作区' })).toBeNull()
     cleanup()
     const second = renderDrawer({ workspaceCount: 2, onSwitchWorkspace: () => { second.actions.push('switch') } })

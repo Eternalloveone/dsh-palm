@@ -128,6 +128,17 @@ export default defineConfig([
     // Fully self-contained: no externals, no module table.
     external: [],
     noExternal: [/.*/],
+    plugins: [{
+      name: 'palm-single-mobile-entry',
+      generateBundle(_options, bundle) {
+        for (const file of Object.values(bundle)) {
+          if (file.type !== 'chunk') continue
+          if ([...file.imports, ...file.dynamicImports].includes('mobile.js')) {
+            this.error(`${file.fileName} imports mobile.js again. Move common dependencies to the shared chunk.`)
+          }
+        }
+      },
+    }],
     define: {
       'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV ?? 'production'),
       'import.meta.env.MODE': JSON.stringify(process.env.NODE_ENV ?? 'production'),
@@ -154,7 +165,11 @@ export default defineConfig([
             // 这里就断了"视图 chunk 反向 import 入口"的回边；视图自身的组件仍
             // 留在各自的 chunk 里，独占的代码不会被拖回首屏。
             test: (id: string) => /[\\/]src[\\/]/.test(id)
-              && !/[\\/]src[\\/]mobile[\\/]views[\\/]/.test(id)
+              // App 在配对失效和归档时清理，ChatView 在切换会话时读写同一张快照表。
+              // The drawer and the chat use the same outbox review selector and session scope.
+              && (/[\\/]views[\\/]chat[\\/]hooks[\\/]use-(chat-outbox-flush|session-scope)\.ts$/.test(id)
+                || !/[\\/]src[\\/]mobile[\\/]views[\\/]/.test(id)
+                || /[\\/]views[\\/]chat[\\/]state[\\/]session-view-snapshot\.ts$/.test(id))
               && !/mobile[\\/]index\.tsx$/.test(id)
               // 开发用画（`/m/#dev/ui`）不能进 shared：它是动态 import 的，一旦被
               // 拽进首屏共享 chunk，每个用户都要多下约 6 KB 只为看一个开发页。

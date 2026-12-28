@@ -1,32 +1,22 @@
-/**
- * 「任务」页的取数入口（W4-3：视图不再直连 `api.ts`）。
- *
- * `TasksView` 要两样东西：会话列表（用来算「刚完成」）与在跑的会话 id。
- * 这两个调用原本直接写在视图里，会让"数据从哪来"散在视图层；收到这里之后，
- * 视图只表达"我要一份任务总览所需的原料"。
- *
- * @module dsh-palm/mobile/session/task-feed
- */
+/** 任务页分区读取。不可用的分区保留上次快照，空数组表示宿主明确没有记录。 */
 import { listSessions, readChat, runningSessions } from '../api.ts'
 
 /** 任务页要的原料：一页会话 + 在跑的会话 id。 */
 export interface TaskFeed {
-  sessions: Awaited<ReturnType<typeof listSessions>>
-  running: Awaited<ReturnType<typeof runningSessions>>
+  sessions: Awaited<ReturnType<typeof listSessions>> | undefined
+  running: Awaited<ReturnType<typeof runningSessions>> | undefined
 }
 
-/**
- * 并行拉齐任务页要的两份数据。任一份失败都只退回空值——任务页是只读总览，
- * 一个分区拉不到不该让整页变成错误态。
- *
- * @returns 会话列表与在跑会话 id
- */
 export async function loadTaskFeed(): Promise<TaskFeed> {
   const [sessions, running] = await Promise.all([
-    listSessions().catch(() => ({ items: [], hasMore: false })),
-    runningSessions().catch(() => ({ sessionIds: [] as string[] })),
+    listSessions().catch(() => undefined),
+    runningSessions().catch(() => undefined),
   ])
-  return { sessions: sessions as TaskFeed['sessions'], running: running as TaskFeed['running'] }
+  return {
+    sessions: Array.isArray(sessions) || Array.isArray(sessions?.items) ? sessions : undefined,
+    running: Array.isArray(running?.sessionIds) && running.sessionIds.every(id => typeof id === 'string' && id)
+      ? { sessionIds: [...new Set(running.sessionIds)] } : undefined,
+  }
 }
 
 /** 按 id 回查出来的一条会话元信息（有哪项填哪项）。 */

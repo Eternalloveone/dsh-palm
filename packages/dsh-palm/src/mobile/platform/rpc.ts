@@ -17,7 +17,6 @@ export class RpcTransportError extends Error {
   }
 }
 
-/** A business error the host answered with (200 + err result). */
 /**
  * 宿主的方法级错误码带命名空间前缀（`session/queue-item-not-found`、
  * `session/steer-unavailable`），而界面里判的是裸名。
@@ -48,8 +47,8 @@ let rpcCounter = 0
  * state instead of hanging the composer/buttons forever). */
 export const DEFAULT_RPC_TIMEOUT_MS = 60_000
 
-/** Mint one process-unique rpcId (stable under crypto.randomUUID absence). */
-export function mintRpcId(): string {  const random = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+export function mintRpcId(): string {
+  const random = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
     : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
   rpcCounter += 1
@@ -92,17 +91,6 @@ export function reportConnectivity(online: boolean): void {
 }
 
 /**
- * One unary call: POST /m/api/<method> (the plugin's own mobile channel —
- * NOT the connection plugin's /api prefix, so the tunneled Host never needs
- * to enter the transport trust fence) with the client-request envelope,
- * resolve the server-response value, reject with the mapped error classes.
- * @param method - the dotted RPC method, e.g. `session.list`.
- * @param payload - the business payload.
- * @param signal - optional caller abort.
- * @param timeoutMs - built-in ceiling (default 60 s; pass 0 to disable).
- * @returns the response value.
- */
-/**
  * **传输层 IO**（W4-2）：RPC 唯一碰网络的地方。
  *
  * 为什么要有这一层：`callUnary` 里内联 `fetch` 意味着"超时/断网/宿主 4xx"这三条最
@@ -130,12 +118,14 @@ export function resetRpcIO(): void {
   io = defaultIO
 }
 
+/** POST /m/api/<method>。timeoutMs 为 0 时只响应调用方取消。 */
 export async function callUnary<T>(
   method: string,
   payload: unknown,
   signal?: AbortSignal,
   timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS,
 ): Promise<T> {
+  if (signal?.aborted) throw new RpcTransportError('请求已取消')
   const rpcId = mintRpcId()
   // Manual timeout wiring (AbortSignal.timeout/any are too new for older
   // phone WebViews): one controller fed by the caller's signal and a timer.

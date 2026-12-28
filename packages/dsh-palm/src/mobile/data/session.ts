@@ -42,6 +42,7 @@ export {
   subagentsList,
   turnState,
   updateQueue,
+  resumeQueue,
 } from '../api.ts'
 
 /** 门面也转类型：视图从域里一次拿全，避免"值在 data、类型在 api"的两头找。 */

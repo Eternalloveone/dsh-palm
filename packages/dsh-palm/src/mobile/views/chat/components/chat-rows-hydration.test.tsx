@@ -65,6 +65,21 @@ const assistantRow = (turn: number, extra: Partial<RenderMessage> = {}): RenderM
 beforeEach(() => { resetSessionStoreForTest() })
 afterEach(() => { cleanup(); resetSessionStoreForTest() })
 
+it('tool-only and empty rows cannot push the last visible message out of the DOM window', () => {
+  const hidden = Array.from({ length: 150 }, (_, i) => assistantRow(i + 2, {
+    seq: 11 + i, text: '', ...(i % 2 ? {
+      tools: [{ callId: 'c' + i, name: 'bash', state: 'running' as const, arguments: '{}' }],
+    } : {}),
+  }))
+  const messages = [assistantRow(1), ...hidden]
+  const { container, rerender } = render(<ChatRows {...viewOf({ messages, showToolCalls: false })} />)
+  expect(container.querySelector('[data-message-id="a1"]')).not.toBeNull()
+  expect(container.querySelectorAll('[data-row-key]')).toHaveLength(1)
+  rerender(<ChatRows {...viewOf({ messages, showToolCalls: true })} />)
+  expect(container.querySelector('[data-message-id="a151"]')).not.toBeNull()
+  expect(container.querySelectorAll('[data-row-key]').length).toBeGreaterThan(15)
+})
+
 describe('未水合：只画骨架，不画任何结论态', () => {
   it('没有行 + 没有宿主快照 → 任务头骨架，且没有「加载中…」「已完成」', () => {
     const { container } = render(<ChatRows {...viewOf({ loading: true })} />)

@@ -17,6 +17,7 @@
  */
 import { describe, expect, it, vi } from 'vitest'
 import { makeApiProxyAdapter, toCatalogEntry } from './api-proxy-adapter.ts'
+import { RpcId } from './api-proxy-types.ts'
 import { SessionObserverRegistry } from './api-proxy-observe.ts'
 
 /** Poll a condition until it holds (no timer dependency on vitest helpers). */
@@ -82,6 +83,84 @@ function harness() {
   return { ctx, adapter, frames, controller }
 }
 
+it('broadcasts directory invalidation and calls explicit DSH pins only on supported hosts', async () => {
+  const { ctx, adapter, frames, controller } = harness()
+  const request = { rpcId: 'p', payload: { sessionId: 's' } } as never
+  try {
+    expect((await adapter.workspace.pinSession!(request)).result.ok).toBe(false)
+    const pinSession = vi.fn(async () => ({ pinnedSessionIds: ['s'] }))
+    const unpinSession = vi.fn(async () => ({ pinnedSessionIds: [] }))
+    Object.assign(ctx.get('workspaceController') as object, {
+      pinSession, unpinSession,
+      async *follow(signal: AbortSignal) {
+        yield { type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } }
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    })
+    expect((await adapter.workspace.list(request)).result).toMatchObject({ value: { canPinSessions: true, pinnedSessionIds: [] } })
+    expect((await adapter.workspace.pinSession!(request)).result.ok).toBe(true)
+    expect(pinSession).toHaveBeenCalledWith({ sessionId: 's' })
+    await until(() => expect(frames.some(frame => frame.payload.type === 'host/workspaces-invalidated')).toBe(true))
+    expect((await adapter.workspace.list(request)).result).toMatchObject({ value: { pinnedSessionIds: ['s'] } })
+    expect((await adapter.workspace.unpinSession!(request)).result.ok).toBe(true)
+    expect((await adapter.workspace.list(request)).result).toMatchObject({ value: { pinnedSessionIds: [] } })
+  } finally {
+    controller.abort()
+    adapter.dispose()
+  }
+})
+
+it('validates passive 0.4 state, preserves null queue and rejects malformed queue items', async () => {
+  const { ctx, adapter, controller } = harness()
+  const absent = { active: false, running: false, cursor: 5, queue: null, pendingInput: [] }
+  const state = vi.fn().mockResolvedValueOnce(absent)
+    .mockResolvedValueOnce({ ...absent, active: true, queue: [{ id: '', content: null }] })
+  try {
+    Object.assign(ctx.get('sessionController') as object, { state })
+    expect(adapter.capabilities?.().state).toBe(true)
+    await expect(adapter.readState?.('s1')).resolves.toEqual(absent)
+    expect(state).toHaveBeenCalledWith({ sessionId: 's1' }, expect.any(AbortSignal))
+    await expect(adapter.readState?.('s1')).rejects.toThrow()
+  } finally {
+    controller.abort()
+    adapter.dispose()
+  }
+})
+
+it('wakes the queue only by session id and rejects a missing or malformed host acknowledgement', async () => {
+  const { ctx, adapter, controller } = harness()
+  const request = { rpcId: 'r', payload: { sessionId: 's1', headId: 'q', content: ['ignored'] } } as never
+  try {
+    expect((await adapter.sessions.resumeQueue!(request)).result.ok).toBe(false)
+    const resumeQueue = vi.fn().mockResolvedValueOnce({}).mockResolvedValueOnce({ accepted: true })
+    Object.assign(ctx.get('sessionController') as object, { resumeQueue })
+    expect((await adapter.sessions.resumeQueue!(request)).result.ok).toBe(false)
+    expect((await adapter.sessions.resumeQueue!(request)).result).toEqual({ ok: true, value: { accepted: true } })
+    expect(resumeQueue).toHaveBeenCalledWith({ sessionId: 's1' })
+  } finally {
+    controller.abort()
+    adapter.dispose()
+  }
+})
+
+it('reports live controller capabilities with registration lag and explicit legacy fallbacks', () => {
+  const { ctx, adapter, controller } = harness()
+  try {
+    expect(adapter.capabilities?.()).toMatchObject({ history: null, search: null, resumeQueue: false })
+    Object.assign(ctx.get('sessionController') as object, { follow: vi.fn(), page: vi.fn(), search: vi.fn(), modelCatalog: vi.fn() })
+    expect(adapter.capabilities?.()).toMatchObject({ history: 'page', search: 'search', model: 'modelCatalog' })
+    Object.assign(ctx.get('sessionController') as object, { events: vi.fn(), searchStream: vi.fn(), resumeQueue: vi.fn() })
+    Object.assign(ctx.get('modelController') as object, { catalog: vi.fn() })
+    Object.assign(ctx.get('subagents') as object, { listDescendants: vi.fn() })
+    expect(adapter.capabilities?.()).toMatchObject({
+      history: 'events', search: 'searchStream', model: 'catalog', children: 'listDescendants', resumeQueue: true,
+    })
+  } finally {
+    controller.abort()
+    adapter.dispose()
+  }
+})
+
 /** The desktop chain, still unanswered: a panel that is open and waiting. */
 const waitingDesktop = (): Promise<unknown> => new Promise<never>(() => { /* never settles */ })
 
@@ -125,6 +204,100 @@ function desktopPanel(request: { signal?: AbortSignal; [key: string]: unknown })
 
 const approvalRequest = { agent: { id: 's-1' }, toolName: 'bash', reason: '写入文件' }
 const questionRequest = { agent: { id: 's-1' }, questions: [{ id: 'q1', question: '选哪个' }] }
+
+describe('host API compatibility', () => {
+  const request = { rpcId: RpcId('s'), payload: { query: 'hello' } }
+
+  it('keeps an unavailable parent distinct from a parent with no children', async () => {
+    const { ctx, adapter, controller } = harness()
+    Object.assign(ctx.get('subagents') as object, { listChildren: async () => undefined })
+    const reply = await adapter.subagents.list({ rpcId: RpcId('a'), payload: { parentSessionId: 'gone' } }, controller.signal)
+    expect(reply.result).toEqual({ ok: true, value: { parentAvailable: false, entries: [] } })
+    controller.abort()
+  })
+
+  it('keeps only direct children and direct diagnostics from the recursive catalog', async () => {
+    const { ctx, adapter, controller } = harness()
+    const listDescendants = vi.fn(async () => [
+      { kind: 'child', id: 'a', depth: 1, parentId: 'root', label: 'A', mode: 'continuable', hasChildren: true, activity: 'running' },
+      { kind: 'child', id: 'b', depth: 2, parentId: 'a', mode: 'one-shot' },
+      { kind: 'diagnostic', id: 'c', depth: 1, parentId: 'root', reason: 'unavailable' },
+      { kind: 'child', id: 'd', depth: 1, parentId: 'other', mode: 'external' },
+    ])
+    Object.assign(ctx.get('subagents') as object, { listDescendants })
+    const reply = await adapter.subagents.list({ rpcId: RpcId('a'), payload: { parentSessionId: 'root' } }, controller.signal)
+    expect(listDescendants).toHaveBeenCalledWith('root', controller.signal)
+    expect(reply.result).toEqual({ ok: true, value: { parentAvailable: true, entries: [
+      { kind: 'child', id: 'a', label: 'A', mode: 'continuable', hasChildren: true, activity: 'running' },
+      { kind: 'diagnostic', id: 'c', reason: 'unavailable' },
+    ] } })
+    controller.abort()
+  })
+
+  it('collects ranked searchStream batches and keeps the old phone response shape', async () => {
+    const { ctx, adapter, controller } = harness()
+    const searchStream = vi.fn(async function* () {
+      yield { type: 'matches', items: [{ sessionId: 'b', snippet: 'hello', field: 'title' }] }
+      yield { type: 'matches', items: [{ sessionId: 'a', snippet: 'hello again' }] }
+      yield { type: 'done', hasMore: true, available: true, complete: true }
+    })
+    Object.assign(ctx.get('sessionController') as object, { searchStream })
+    const response = await adapter.sessions.search(request, controller.signal)
+    expect(searchStream).toHaveBeenCalledWith(request.payload, controller.signal)
+    expect(response.result).toEqual({ ok: true, value: {
+      items: [{ sessionId: 'b', snippet: 'hello' }, { sessionId: 'a', snippet: 'hello again' }],
+      hasMore: true,
+    } })
+    controller.abort()
+  })
+
+  it('forwards the 0.4 continuation request and raw coverage to the index combiner only', async () => {
+    const { ctx, adapter, controller } = harness()
+    const done = { type: 'done', hasMore: true, available: true, complete: false, progress: { state: 'building' } }
+    const searchStream = vi.fn(async function* () { yield done })
+    Object.assign(ctx.get('sessionController') as object, { searchStream })
+    const page = { query: 'hello', seen: ['a'], expanded: true, continuation: true }
+    const frames = []
+    for await (const frame of adapter.searchStream!(page, controller.signal)) frames.push(frame)
+    expect(frames).toEqual([done])
+    expect(searchStream).toHaveBeenCalledWith(page, controller.signal)
+    controller.abort()
+  })
+
+  it('distinguishes a disabled stream from a completed empty result for old clients', async () => {
+    const { ctx, adapter, controller } = harness()
+    Object.assign(ctx.get('sessionController') as object, {
+      async *searchStream() { yield { type: 'done', available: false, complete: false, hasMore: false } },
+    })
+    expect((await adapter.sessions.search(request, controller.signal)).result).toMatchObject({
+      ok: true, value: { available: false, items: [], hasMore: false },
+    })
+    controller.abort()
+  })
+
+  it('does not turn a truncated stream into a successful search', async () => {
+    const { ctx, adapter, controller } = harness()
+    Object.assign(ctx.get('sessionController') as object, {
+      async *searchStream() { yield { type: 'matches', items: [] } },
+    })
+    const response = await adapter.sessions.search(request, controller.signal)
+    expect(response.result).toMatchObject({ ok: false, error: { message: expect.stringContaining('done') } })
+    controller.abort()
+  })
+
+  it('keeps unary search on older hosts and does not grant preset editing without a capability', async () => {
+    const { ctx, adapter, controller } = harness()
+    const value = { items: [{ sessionId: 'a', snippet: 'hello' }], hasMore: false }
+    const search = vi.fn(async () => value)
+    Object.assign(ctx.get('sessionController') as object, { search })
+    Object.assign(ctx.get('agentPresets') as object, { remoteExportList: async () => ({ presets: [] }) })
+    expect((await adapter.sessions.search(request, controller.signal)).result).toEqual({ ok: true, value })
+    expect(search).toHaveBeenCalledWith(request.payload, controller.signal)
+    const roster = await adapter.agentPresets.list({ rpcId: RpcId('p'), payload: {} })
+    expect(roster.result).toMatchObject({ ok: true, value: { authorable: false } })
+    controller.abort()
+  })
+})
 
 describe('approval bridge over the mux', () => {
   it('broadcasts approval/resolved once the phone answers', async () => {

@@ -1,21 +1,9 @@
 /**
- * Scroll mechanics for the chat surface.
- *
- * This is the part of ChatView that talks to the browser: the scroll
- * container ref, the programmatic-scroll claim (so an echo of our own write is
- * never mistaken for a reader gesture), the scroll state machine's event
- * inbox, the settle burst after a turn lands, the re-pin when a message gets
- * shorter, the passive gesture listeners, and the viewport/content resize
- * watcher.
- *
- * Business decisions stay in ChatView (what a gesture means for unread counts
- * or whether to load older rows); this hook only owns "where the viewport is
- * and who moved it". Extracting it is step S2 of the refactor plan: ChatView
- * keeps the JSX and the feature wiring, the mechanics live here.
- *
+ * Chat viewport mechanics. This hook owns scroll writes, programmatic echo
+ * suppression, touch and resize handling, follow state and prepend anchors.
+ * ChatView decides when to fetch older pages and mark rows read.
  * @module dsh-palm/mobile/ui/hooks/use-stick-to-bottom
  */
-
 import { useCallback, useEffect, useRef, type MutableRefObject } from 'react'
 import { createScrollState, mayAutoPin, maySettlePin, scrollReducer, type ScrollEvent, type ScrollState } from '../../stream/scroll-machine.ts'
 import { scheduleSettleBurst } from '../../stream/settle-timers.ts'
@@ -32,42 +20,24 @@ export interface ChatScrollHandle {
   scrollRef: MutableRefObject<HTMLDivElement | undefined>
   /** Reader's last read position (also written by locate). */
   scrollTopRef: MutableRefObject<number>
-  /**
-   * True while a programmatic scroll is in flight. The FIRST scroll event
-   * consumes the claim; while claimed the event must not count as a gesture.
-   */
+  /** A programmatic write claims its first scroll event so it cannot count as a gesture. */
   programmaticScrollRef: MutableRefObject<boolean>
-  /** scrollTop we wrote, and when 鈥?used to verify the claim on the echo. */
+  /** Verify the echo against the value and time of the scroll write. */
   programmaticValueRef: MutableRefObject<number>
   programmaticAtRef: MutableRefObject<number>
-  /**
-   * 「区间认领」截止时刻（ms）：平滑滚动期间每帧续期，期间所有回声都算自己人。
-   *
-   * 见 `stream/scroll-claim.ts`：点判据只能认领第一个事件，`scrollTo({behavior:'smooth'})`
-   * 会连发几十个，剩下的被当成读者手势 → `userMoved` 置真 → 本轮补钉永久失效。
-   */
+  /** 平滑滚动每帧续期，防止连续的滚动事件被误认成手势。见 stream/scroll-claim.ts。 */
   programmaticUntilRef: MutableRefObject<number>
   /** Last finger/wheel contact time (decides "was this the reader?"). */
   lastTouchAtRef: MutableRefObject<number>
-  /** The scroll state machine ("鍞竴鐪熸簮", see `scroll-machine.ts`). */
+  /** The scroll state machine in scroll-machine.ts. */
   scrollStateRef: MutableRefObject<ScrollState>
   /** Feed one event into the state machine. */
   scrollEvent(event: ScrollEvent): void
   /** Write scrollTop and arm the claim (only when it really moves). */
   setScrollTopProgrammatically(el: HTMLDivElement, value: number): void
-  /**
-   * 滚到指定位置（**聊天容器唯一的滚动入口**）。
-   *
-   * @param target - 目标 scrollTop（内部再夹到 [0, scrollHeight-clientHeight]）。
-   * @param options.smooth - 走 `scrollTo({behavior:'smooth'})` 并开区间认领。
-   */
+  /** 在滚动范围内定位。平滑移动期间自动延长回声识别窗口。 */
   scrollToTarget(target: number, options?: { smooth?: boolean }): void
-  /**
-   * 相对当前位置挪 `delta` 像素（**行高账本补偿专用**）。
-   *
-   * 视口上方某行被测出更准的高度时，画面会整体位移；补偿就靠这一条，而不是让
-   * 测量层自己去写 `scrollTop`（K4：写点只有这里）。
-   */
+  /** 补偿视口上方行高的变化。测量层只能通过此处调整滚动位置。 */
   scrollBy(delta: number): void
   scheduleResizePin(): void
   /**
@@ -383,20 +353,16 @@ export function useStickToBottom(scope?: string, autoScroll = true): ChatScrollH
   }
 }
 
-/*
- * ── 补页锚点（S4-3a：从 history/chat-scroll-anchor.ts 搬进来）─────────────
- *
- * 为什么放进这个文件：K4 说"几何只有一个所有者"。补页要按**屏幕位置**校准（不是高度差），
- * 它读的是同一批几何属性；留在 history/ 里就是第二个读点、第二套锚定口径。
- * 搬进来之后，整个仓库里读布局的地方只有这里和行高账本两处。
- */
-
+/** 补页前记录可见行的屏幕位置，缺少稳定行时按总高度变化校准。 */
 export interface PrependAnchor {
   top: number
   height?: number
+  rowIndex?: number
   rowId?: string
   rowTop?: number
   rowSeq?: number
+  assistantTail?: string
+  rowBottom?: number
 }
 
 export function restorePrependScrollTop(scroller: HTMLElement, anchor: PrependAnchor): number | undefined {
@@ -405,27 +371,54 @@ export function restorePrependScrollTop(scroller: HTMLElement, anchor: PrependAn
     return grown > 0 ? Math.max(0, anchor.top + grown) : undefined
   }
   const rows = [...scroller.querySelectorAll('[data-message-id]')]
-  const row = rows.find(item => item.getAttribute('data-message-id') === anchor.rowId)
-    ?? (anchor.rowSeq === undefined || anchor.rowSeq <= 0 ? null : [...scroller.querySelectorAll('[data-row-seq]')]
-      .find(item => Number(item.getAttribute('data-row-seq') ?? '0') === anchor.rowSeq) ?? null)
-  if (row === null) return undefined
-  const delta = Math.round(row.getBoundingClientRect().top) - anchor.rowTop
-  if (Math.abs(delta) <= 2 || Math.abs(delta) > scroller.clientHeight * 2) return undefined
+  let index = rows.findIndex(item => item.getAttribute('data-message-id') === anchor.rowId)
+  if (index < 0 && anchor.rowSeq !== undefined && anchor.rowSeq > 0) {
+    index = rows.findIndex(item => Number(item.getAttribute('data-row-seq')) === anchor.rowSeq)
+  }
+  let delta: number
+  if (index >= 0) {
+    delta = Math.round(rows[index]!.getBoundingClientRect().top) - anchor.rowTop
+  } else {
+    // Prepending steps can change both the id and the first seq of the
+    // coalesced turn. Only an unambiguous extension of this exact suffix
+    // can replace the original anchor. Measure from its unchanged end.
+    if (!anchor.assistantTail || anchor.rowBottom === undefined || anchor.rowSeq === undefined) return undefined
+    const suffix = rows.filter(item => item.getAttribute('data-assistant-tail') === anchor.assistantTail)
+    if (suffix.length !== 1) return undefined
+    const row = suffix[0]!
+    const start = Number(row.getAttribute('data-row-seq') ?? NaN)
+    if (!Number.isSafeInteger(start) || start < 0 || start >= anchor.rowSeq) return undefined
+    index = rows.indexOf(row)
+    delta = Math.round(row.getBoundingClientRect().bottom) - anchor.rowBottom
+  }
+  // A normal 25-row page can be several screens tall. Accept a large shift
+  // only when growth above the reader accounts for it, not an unrelated jump.
+  const growth = scroller.scrollHeight - (anchor.height ?? scroller.scrollHeight)
+  const shiftedIndex = anchor.rowIndex !== undefined && index > anchor.rowIndex
+  const prepended = delta > 0 && (shiftedIndex || (growth > 0 && delta <= growth + scroller.clientHeight))
+  if (Math.abs(delta) <= 2 || (!prepended && Math.abs(delta) > scroller.clientHeight * 2)) return undefined
   return Math.max(0, scroller.scrollTop + delta)
 }
 
 export function capturePrependAnchor(scroll: ChatScrollHandle | undefined, silent: boolean): PrependAnchor | undefined {
   const scroller = scroll?.scrollRef.current
   if (scroll === undefined || scroller === undefined) return undefined
-  const row = silent ? undefined : [...scroller.querySelectorAll('[data-message-id]')]
-    .find(item => item.getBoundingClientRect().bottom > 80)
+  // Automatic near-top pagination also needs a row anchor. A fixed-size window
+  // may drop 25 rows at the bottom as it adds 25 above the reader.
+  const rows = silent && scroll.scrollStateRef?.current.stick && scroller.scrollHeight <= scroller.clientHeight
+    ? [] : [...scroller.querySelectorAll('[data-message-id]')]
+  const index = rows.findIndex(item => item.getBoundingClientRect().bottom > 80)
+  const row = rows[index]
+  const tail = row?.getAttribute('data-assistant-tail')
   return {
     top: scroll.scrollTopRef.current,
     height: scroller.scrollHeight,
     ...(row === undefined ? {} : {
+      rowIndex: index,
       rowId: row.getAttribute('data-message-id') ?? '',
       rowTop: Math.round(row.getBoundingClientRect().top),
       rowSeq: Number(row.getAttribute('data-row-seq') ?? '0'),
+      ...(tail ? { assistantTail: tail, rowBottom: Math.round(row.getBoundingClientRect().bottom) } : {}),
     }),
   }
 }

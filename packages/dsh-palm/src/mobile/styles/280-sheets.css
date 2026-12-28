@@ -846,6 +846,11 @@
 }
 
 .ws-search-new {
+  flex: none;
+  width: var(--palm-hit);
+  height: var(--palm-hit);
+  border: none;
+  border-radius: var(--palm-r-m);
   background: var(--palm-tint-accent);
   color: var(--palm-accent);
   font-size: var(--palm-t-m);
@@ -866,8 +871,7 @@
   color: var(--palm-fg-3);
 }
 
-.ws-search-clear,
-.ws-search-new {
+.ws-search-clear {
   flex: none;
   width: 28px;
   height: 28px;
@@ -1246,42 +1250,6 @@
   color: var(--palm-fg);
 }
 
-/* 菜单浮在这一行右下：不改网格、不挤动别的行。 */
-.ws-menu {
-  position: absolute;
-  inset-block-start: calc(100% - var(--palm-s1));
-  inset-inline-end: var(--palm-s2);
-  z-index: 2;
-  display: flex;
-  flex-direction: column;
-  min-inline-size: 120px;
-  padding: var(--palm-s1);
-  border: 1px solid var(--palm-line);
-  border-radius: var(--palm-r-s);
-  background: var(--palm-sur-1);
-  box-shadow: var(--palm-shadow);
-}
-
-.ws-menu [role='menuitem'] {
-  padding: var(--palm-s2);
-  border: none;
-  border-radius: var(--palm-r-s);
-  background: transparent;
-  color: var(--palm-fg);
-  font: inherit;
-  font-size: var(--palm-t-s);
-  text-align: start;
-  cursor: pointer;
-}
-
-.ws-menu [role='menuitem']:active {
-  background: var(--palm-sur-2);
-}
-
-.ws-menu [role='menuitem'][data-danger] {
-  color: var(--palm-danger);
-}
-
 .ws-create-submit[data-danger] {
   background: var(--palm-danger);
 }
@@ -1432,18 +1400,10 @@
   background: var(--palm-sur-2);
 }
 
-.tasks-dot {
-  flex: none;
-  inline-size: 8px;
-  block-size: 8px;
-  border-radius: 50%;
-  background: var(--palm-fg-3);
-}
+
 
 /* 状态点：强调色 = 在跑，灰点 = 没在跑 —— 用户要一眼分出"哪个在动"和"哪个已经停了"。 */
-.tasks-dot-live {
-  background: var(--palm-accent);
-}
+
 
 .tasks-title {
   flex: 1 1 auto;
@@ -1495,7 +1455,22 @@
   font-size: var(--palm-t-m);
 }
 
-.tasks-new {
-  flex: 1;
-  min-block-size: var(--palm-hit);
+
+.palm-drawer-row > [data-part='attention'] {
+  flex: none;
+  max-inline-size: 50%;
+  white-space: normal;
+  text-align: end;
+  color: var(--palm-accent);
+  font-size: var(--palm-t-s);
+  font-weight: var(--palm-w-bold);
+}
+.palm-drawer-title > small { margin-inline-start: var(--palm-s2); color: var(--palm-fg-2); font-size: var(--palm-t-s); }
+.ws-row-current .sheet-option-desc.is-compact {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: start;
 }

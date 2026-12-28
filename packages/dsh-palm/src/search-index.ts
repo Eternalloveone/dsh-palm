@@ -22,6 +22,7 @@
  * 工具/技能原始块的剥离逻辑在 `shared/strip-tool-blocks.ts`：手机端的「本地搜索口径」
  * 也要用它，两边各写一份就会一边剥一边不剥（搜得到、点进去没高亮）。
  */
+import { compileSearch, normalizeQueryText } from './search-match.ts'
 import { stripToolBlocks } from './shared/strip-tool-blocks.ts'
 export { stripToolBlocks }
 
@@ -144,9 +145,7 @@ export function indexTokens(text: string): string {
  * 搜「ＲＲＡＭ」一条都搜不到、换成半角才有 —— 这不是用户的问题。只在查询侧归一化，
  * 不动已索引的正文（否则摘要会跟着变形）。
  */
-export function normalizeQueryText(query: string): string {
-  return query.replace(/[\uff01-\uff5e]/g, char => String.fromCharCode(char.charCodeAt(0) - 0xfee0)).replace(/\u3000/g, ' ')
-}
+export { normalizeQueryText }
 
 export function matchExpression(query: string): string | undefined {
   const phrases: string[] = []
@@ -201,19 +200,14 @@ export function firstTextAnchor(text: string, query: string): TextAnchor | undef
  * @param query - 用户查询词
  * @returns 出现位置（没有命中时为空数组）
  */
-export function occurrenceAnchors(text: string, query: string): TextAnchor[] {
-  const anchor = firstTextAnchor(text, query)
-  if (anchor === undefined) return []
-  const folded = text.toLowerCase()
-  const needle = folded.slice(anchor.at, anchor.at + anchor.length)
-  if (needle === '') return []
+export function occurrenceAnchors(text: string, query: string, match = compileSearch(query)): TextAnchor[] {
+  const pattern = match(text)
   const out: TextAnchor[] = []
-  let cursor = 0
-  while (out.length < SESSION_HIT_LIMIT) {
-    const at = folded.indexOf(needle, cursor)
-    if (at < 0) break
-    out.push({ at, length: needle.length })
-    cursor = at + needle.length
+  if (pattern) {
+    for (const hit of text.matchAll(pattern)) {
+      out.push({ at: hit.index, length: hit[0].length })
+      if (out.length >= SESSION_HIT_LIMIT) break
+    }
   }
   return out
 }
@@ -431,6 +425,13 @@ export class SearchIndex {
       const index = new SearchIndex(db)
       index.db.exec(SCHEMA)
       index.ensureVersion()
+      // v5 already has the title column. Invalidate just missing roster hints once,
+      // keeping the full-text index readable until the next background pass.
+      index.db.exec(`
+        UPDATE sessions SET updated_at = -1 WHERE title IS NULL
+          AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'history_titles');
+        INSERT OR IGNORE INTO meta (key, value) VALUES ('history_titles', '1');
+      `)
       return index
     } catch {
       return undefined
@@ -591,12 +592,29 @@ export class SearchIndex {
     }
   }
 
+  /** 缺会话、历史尚未补齐或轮次落后时，不能把空结果标为已搜全。 */
+  covers(sessions: readonly { sessionId: string; updatedAt: number; asOfSeq?: number }[]): boolean {
+    const rows = this.db.prepare(
+      'SELECT session_id, indexed_through_seq, updated_at FROM sessions WHERE complete = 1',
+    ).all() as Array<{ session_id: string; indexed_through_seq: number; updated_at: number }>
+    const byId = new Map(rows.map(row => [row.session_id, row]))
+    return sessions.every(({ sessionId, updatedAt, asOfSeq }) => {
+      const row = byId.get(sessionId)
+      return row !== undefined && row.updated_at >= updatedAt && (asOfSeq === undefined || row.indexed_through_seq >= asOfSeq)
+    })
+  }
+
   /** Sessions already in the index (used to skip unchanged ones without touching history). */
   indexedSessionIds(): Set<string> {
     const rows = this.db.prepare('SELECT session_id FROM sessions').all() as Array<{ session_id?: unknown }>
     const ids = new Set<string>()
     for (const row of rows) if (typeof row.session_id === 'string') ids.add(row.session_id)
     return ids
+  }
+
+  /** A title-only session is searchable, even when no body rows have been stored. */
+  hasSessions(): boolean {
+    return this.db.prepare('SELECT 1 FROM sessions LIMIT 1').get() !== undefined
   }
 
   stats(): { docs: number; sessions: number; bytes: number } {
@@ -641,11 +659,13 @@ export class SearchIndex {
   querySessionOccurrences(query: string, sessionId: string, limit: number): { hits: SearchIndexHit[]; hasMore: boolean } {
     const cap = Math.min(Math.max(limit, 1), SESSION_HIT_LIMIT)
     // 多取一条文档用于判 hasMore（一处文档至少贡献一处命中，所以够）。
+    const match = compileSearch(query)
     const docs = this.runQuery(query, { limit: cap + 1, sessionId, withSnippets: false, documentOrder: true })
     const hits: SearchIndexHit[] = []
     for (const doc of docs) {
       const text = doc.text ?? ''
-      const anchors = occurrenceAnchors(text, query)
+      const anchors = occurrenceAnchors(text, query, match)
+      if (!anchors.length && /\s/.test(query.trim())) continue
       // 字面锚点一个都找不到（FTS 靠分词相邻命中，正文里拼不出原词）：保留一条，
       // 让用户至少能点进这条消息，而不是凭空少一条命中。
       const points: Array<TextAnchor | undefined> = anchors.length === 0 ? [undefined] : anchors
@@ -696,12 +716,13 @@ export class SearchIndex {
         WHERE docs_fts MATCH ? AND d.session_id = ?
       `).all(expression, sessionId) as Array<Record<string, unknown>>
     }
+    const match = compileSearch(trimmed)
     let total = 0
     for (const row of rows) {
       const raw = typeof row['text'] === 'string' ? row['text'] : ''
       const text = stripToolBlocks(raw)
       if (text !== raw && !text.toLowerCase().includes(trimmed.toLowerCase())) continue
-      total += occurrenceAnchors(text, trimmed).length
+      total += occurrenceAnchors(text, trimmed, match).length
     }
     return { total, complete }
   }
@@ -826,7 +847,7 @@ export class SearchIndex {
   queryGroupsDetailed(
     query: string,
     options: { limits?: number; sessions?: number; offset?: number } = {},
-  ): { groups: SearchGroupDetail[]; hasMore: boolean; totalGroups: number } {
+  ): { groups: SearchGroupDetail[]; hasMore: boolean; totalGroups: number; truncated?: boolean } {
     const perSession = Math.min(Math.max(options.limits ?? 2, 1), 5)
     const sessionCap = Math.min(Math.max(options.sessions ?? 12, 1), 40)
     const offset = Math.max(Math.floor(options.offset ?? 0), 0)
@@ -865,7 +886,7 @@ export class SearchIndex {
       const best = group.messages[0]
       if (best !== undefined) group.best = best
     }
-    return { groups: page, hasMore: grouped.size > offset + sessionCap, totalGroups: grouped.size }
+    return { groups: page, hasMore: grouped.size > offset + sessionCap, totalGroups: grouped.size, ...(all.length >= SEARCH_POOL_HITS && { truncated: true }) }
   }
 
   /**
@@ -874,16 +895,16 @@ export class SearchIndex {
    * microseconds — and it keeps the FTS index per-message, which is what makes
    * hit counts per session honest.
    */
-  titleHits(query: string, limit = 20): Array<{ sessionId: string; title: string }> {
+  titleHits(query: string, limit = 20, offset = 0): Array<{ sessionId: string; title: string }> {
     const trimmed = normalizeQueryText(query).trim()
     if (trimmed === '') return []
     const like = `%${trimmed.replace(/[%_]/g, match => `\\${match}`)}%`
     const rows = this.db.prepare(`
       SELECT session_id, title FROM sessions
       WHERE title IS NOT NULL AND lower(title) LIKE lower(?) ESCAPE '\\'
-      ORDER BY indexed_at DESC
-      LIMIT ?
-    `).all(like, Math.min(Math.max(limit, 1), MAX_LIMIT)) as Array<Record<string, unknown>>
+      ORDER BY indexed_at DESC, session_id
+      LIMIT ? OFFSET ?
+    `).all(like, Math.min(Math.max(limit, 1), MAX_LIMIT), offset) as Array<Record<string, unknown>>
     const hits: Array<{ sessionId: string; title: string }> = []
     for (const row of rows) {
       if (typeof row['session_id'] !== 'string' || typeof row['title'] !== 'string') continue

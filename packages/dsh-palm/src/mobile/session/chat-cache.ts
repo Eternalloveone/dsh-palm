@@ -27,6 +27,8 @@ export interface CachedRow {
 import { fitByteBudget } from '../kernels/cache.ts'
 import { beginSpan } from '../platform/perf.ts'
 import { buildHash } from '../platform/build-info.ts'
+import { ownedStorageKeys } from '../platform/storage.ts'
+import { isArchivedSessionId } from './list-persist.ts'
 
 const PREFIX = 'dsh-palm.chat-cache.v1.'
 const INDEX_KEY = 'dsh-palm.chat-cache.v1.index' //gitleaks:allow（localStorage 键名，不是凭据；改名会丢用户设置）
@@ -98,8 +100,6 @@ function touchIndex(sessionId: string, at: number): void {
 
 /** 存一页渲染行（调用方给的就是屏幕上正在显示的行）。 */
 export function saveChatCache(sessionId: string, rows: readonly CachedRow[], now: number = Date.now()): void {
-  // 同步 localStorage + 最多 10 次序列化（fitByteBudget 反复 encode）：给它一个区间，
-  // 好让真机上的长任务能归因到「缓存写」而不是继续当黑盒。
   const endSpan = beginSpan('cache:save')
   try {
     saveChatCacheInner(sessionId, rows, now)
@@ -110,22 +110,22 @@ export function saveChatCache(sessionId: string, rows: readonly CachedRow[], now
 
 function saveChatCacheInner(sessionId: string, rows: readonly CachedRow[], now: number): void {
   const store = storage()
-  if (sessionId === '' || store === undefined) return
+  if (sessionId === '' || store === undefined || isArchivedSessionId(sessionId)) return
   // 猜出来的卡不存：内容可能不全，存了下次会"对不上"
-  const stable = rows.filter(row => row.guessed !== true).slice(-CHAT_CACHE_MAX_ROWS)
+  const stable: CachedRow[] = []
+  for (let i = rows.length - 1; i >= 0 && stable.length < CHAT_CACHE_MAX_ROWS; i--) {
+    const row = rows[i]!
+    if (row.guessed !== true) stable.push(row)
+  }
   if (stable.length === 0) return
+  const build = buildHash()
   let payload = ''
   try {
-    payload = JSON.stringify({ at: now, build: buildHash(), rows: stable })
-  } catch {
-    return
-  }
-  // 超字节上限就继续砍头部（保留最新的一屏）。裁法在 Cache 内核里（W4），
-  // 连"至少留 8 条"这条下限也一起交出去：装不下就整条放弃，别存残缺的。
-  const kept = fitByteBudget(stable, rows => JSON.stringify({ at: now, rows }), CHAT_CACHE_MAX_BYTES, 8)
-  if (kept === undefined) return
-  try {
-    payload = JSON.stringify({ at: now, build: buildHash(), rows: kept })
+    const kept = fitByteBudget(stable.reverse(), tail => {
+      payload = JSON.stringify({ at: now, build, rows: tail })
+      return payload
+    }, CHAT_CACHE_MAX_BYTES, 8)
+    if (!kept) return
   } catch {
     return
   }
@@ -150,7 +150,7 @@ function saveChatCacheInner(sessionId: string, rows: readonly CachedRow[], now: 
 /** 读一页缓存；过期、坏数据、不认识的行一律不要。 */
 export function loadChatCache(sessionId: string, now: number = Date.now()): CachedRow[] {
   const store = storage()
-  if (sessionId === '' || store === undefined) return []
+  if (sessionId === '' || store === undefined || isArchivedSessionId(sessionId)) return []
   let raw: string | null = null
   try {
     raw = store.getItem(PREFIX + sessionId)
@@ -169,7 +169,7 @@ export function loadChatCache(sessionId: string, now: number = Date.now()): Cach
       try { store.removeItem(PREFIX + sessionId) } catch { /* 忽略 */ }
       return []
     }
-    if (typeof at !== 'number' || now - at > CHAT_CACHE_TTL_MS) {
+    if (typeof at !== 'number' || !Number.isFinite(at) || now < at || now - at > CHAT_CACHE_TTL_MS) {
       try { store.removeItem(PREFIX + sessionId) } catch { /* 忽略 */ }
       return []
     }
@@ -191,7 +191,7 @@ export function loadChatCache(sessionId: string, now: number = Date.now()): Cach
 export function hasAnyChatCache(now: number = Date.now()): boolean {
   const store = storage()
   if (store === undefined) return false
-  return readIndex().some(entry => now - entry.at <= CHAT_CACHE_TTL_MS)
+  return readIndex().some(entry => now >= entry.at && now - entry.at <= CHAT_CACHE_TTL_MS && loadChatCache(entry.sessionId, now).length > 0)
 }
 
 /** 清掉某条会话的缓存（会话被删/归档时用）。 */
@@ -206,8 +206,8 @@ export function dropChatCache(sessionId: string): void {
 export function dropAllChatCaches(): void {
   const store = storage()
   if (store === undefined) return
-  for (const entry of readIndex()) {
-    try { store.removeItem(PREFIX + entry.sessionId) } catch { /* 忽略 */ }
+  for (const key of ownedStorageKeys(store, [PREFIX], readIndex().map(entry => PREFIX + entry.sessionId))) {
+    try { store.removeItem(key) } catch { /* 忽略 */ }
   }
   try { store.removeItem(INDEX_KEY) } catch { /* 忽略 */ }
 }

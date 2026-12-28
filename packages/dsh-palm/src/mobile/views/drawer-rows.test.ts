@@ -22,43 +22,73 @@ const view = (sessionId: string, updatedAt: number, cwd?: string, title = sessio
 
 describe('pathKey', () => {
   it('反斜杠/大小写/尾斜杠都归一', () => {
-    expect(pathKey('D:\\work\\dsh-palm\\')).toBe('d:/work/dsh-palm')
-    expect(pathKey('d:/WORK/Dsh-Palm')).toBe('d:/work/dsh-palm')
+    expect(pathKey('D:\\proj\\dsh-palm\\')).toBe('d:/proj/dsh-palm')
+    expect(pathKey('d:/PROJ/Dsh-Palm')).toBe('d:/proj/dsh-palm')
     expect(pathKey(undefined)).toBe('')
   })
 })
 
 describe('scopedToWorkspace', () => {
+  it('A5 prefers explicit membership for shared roots and leaves ambiguous legacy rows unassigned', () => {
+    const a = { workspaceId: 'a', path: 'D:/repo', sessionIds: ['s1'] }
+    const b = { workspaceId: 'b', path: 'D:/REPO', sessionIds: ['s2'] }
+    const all = ['s1', 's2', 'unknown'].map(id => view(id, 1, 'D:/repo'))
+    for (const directory of [[a, b], [b, a]]) {
+      for (const target of directory) {
+        expect(scopedToWorkspace(all, { ...target, directory }, 'global').map(row => row.sessionId))
+          .toEqual(target.sessionIds)
+      }
+    }
+  })
+
+  it('A6 keeps owned sessions outside the current root even after a directory change', () => {
+    const target = { workspaceId: 'a', path: 'D:/repo', sessionIds: ['s1'] }
+    const other = { workspaceId: 'b', path: 'D:/second', sessionIds: [] }
+    const entries = [view('s1', 1, 'D:/second')]
+    const directory = [target, other]
+    expect(scopedToWorkspace(entries, { ...target, directory })).toEqual(entries)
+    expect(scopedToWorkspace(entries, { ...other, directory })).toEqual([])
+  })
+
   const rows = [
-    view('s1', 300, 'D:\\work\\dsh-palm'),
-    view('s2', 200, 'D:\\work\\dsh-palm\\packages\\palm'),
-    view('s3', 100, 'D:\\work\\ProjectA'),
+    view('s1', 300, 'D:\\proj\\dsh-palm'),
+    view('s2', 200, 'D:\\proj\\dsh-palm\\packages\\palm'),
+    view('s3', 100, 'D:\\proj\\ProjectA'),
     view('s4', 50),
   ]
 
   it('按 cwd 过滤：工作区目录本身与它下面的子目录都算', () => {
-    const scoped = scopedToWorkspace(rows, { path: 'D:\\work\\dsh-palm', sessionIds: [] })
+    const scoped = scopedToWorkspace(rows, { path: 'D:\\proj\\dsh-palm', sessionIds: [] })
     expect(scoped.map(row => row.sessionId)).toEqual(['s1', 's2'])
   })
 
   it('索引落后（sessionIds 只有当前这一条）时仍按路径给全量，不会只剩当前会话', () => {
-    const scoped = scopedToWorkspace(rows, { path: 'D:\\work\\dsh-palm', sessionIds: ['s1'] })
+    const scoped = scopedToWorkspace(rows, { path: 'D:\\proj\\dsh-palm', sessionIds: ['s1'] })
     expect(scoped.map(row => row.sessionId)).toEqual(['s1', 's2'])
   })
 
   it('没有 cwd 的老宿主：退回 sessionIds', () => {
     const legacy = [view('a', 10), view('b', 20)]
-    const scoped = scopedToWorkspace(legacy, { path: 'D:\\work\\x', sessionIds: ['b'] })
+    const scoped = scopedToWorkspace(legacy, { path: 'D:\\proj\\x', sessionIds: ['b'] })
     expect(scoped.map(row => row.sessionId)).toEqual(['b'])
   })
 
-  it('路径与索引都没命中：整页信任宿主（宿主已经过滤过）', () => {
-    const scoped = scopedToWorkspace(rows, { path: 'D:\\work\\elsewhere', sessionIds: ['zzz'] })
-    expect(scoped.map(row => row.sessionId)).toEqual(['s1', 's2', 's3', 's4'])
+  it('宿主返回已过滤的旧版页面没有任何归属信息时保留，明确冲突的页和全局兜底页不混入', () => {
+    const empty = { path: 'D:/proj/elsewhere', sessionIds: ['zzz'] }
+    expect(scopedToWorkspace([view('legacy', 1)], empty)).toHaveLength(1)
+    expect(scopedToWorkspace(rows, empty)).toEqual([])
+    expect(scopedToWorkspace([view('legacy', 1)], empty, 'global')).toEqual([])
+    expect(scopedToWorkspace(rows, {}, 'global')).toEqual([])
+  })
+
+  it('全局补查同时兼容旧记录的显式归属，嵌套工作区的记录由最长匹配目录认领', () => {
+    const directory = [{ workspaceId: 'outer', path: 'D:/proj' }, { workspaceId: 'nested', path: 'D:/proj/dsh-palm' }]
+    const scoped = scopedToWorkspace(rows, { ...directory[0]!, directory, sessionIds: ['s4'] }, 'global')
+    expect(scoped.map(row => row.sessionId)).toEqual(['s3', 's4'])
   })
 
   it('路径大小写/斜杠不同也算同一个工作区', () => {
-    const scoped = scopedToWorkspace([view('s1', 1, 'd:/WORK/dsh-palm/')], { path: 'D:\\work\\dsh-palm' })
+    const scoped = scopedToWorkspace([view('s1', 1, 'd:/PROJ/dsh-palm/')], { path: 'D:\\proj\\dsh-palm' })
     expect(scoped.map(row => row.sessionId)).toEqual(['s1'])
   })
 })
@@ -162,11 +192,11 @@ describe('paintDrawerRows：首帧的时间戳不许是 0', () => {
 })
 
 describe('paintDrawerRows：别的工作区的当前会话不进这张表', () => {
-  const here = 'D:\\work\\dsh-palm'
+  const here = 'D:\\proj\\dsh-palm'
   const cached = [view('mine', 200, here, '本工作区')]
 
   it('当前会话明确属于别的工作区目录：不钉、也不画（2026-11-16 真机）', () => {
-    const rows = paintDrawerRows(view('foreign', 300, 'D:\\work\\DP503', '别的工作区'), cached, 1_000, undefined, here)
+    const rows = paintDrawerRows(view('foreign', 300, 'D:\\proj\\DP503', '别的工作区'), cached, 1_000, undefined, here)
     expect(rows.map(row => row.sessionId)).toEqual(['mine'])
   })
 
@@ -177,13 +207,13 @@ describe('paintDrawerRows：别的工作区的当前会话不进这张表', () =
 
   it('cwd 缺失（深链 / 新会话）或没传工作区路径：保持原行为，仍然钉住', () => {
     expect(paintDrawerRows(view('deep', 300), cached, 1_000, undefined, here)[0]!.sessionId).toBe('deep')
-    expect(paintDrawerRows(view('foreign', 300, 'D:\\work\\DP503'), cached, 1_000)[0]!.sessionId).toBe('foreign')
+    expect(paintDrawerRows(view('foreign', 300, 'D:\\proj\\DP503'), cached, 1_000)[0]!.sessionId).toBe('foreign')
   })
 })
 
 describe('mergeDrawerRows', () => {
   it('并集去重、按更新时间倒序，宿主回空页也不清空已在显示的行', () => {
-    const shown = [view('cur', 100, 'D:\\work\\dsh-palm', '当前会话')]
+    const shown = [view('cur', 100, 'D:\\proj\\dsh-palm', '当前会话')]
     expect(mergeDrawerRows([], shown).map(row => row.sessionId)).toEqual(['cur'])
     const merged = mergeDrawerRows([view('new', 300), view('cur', 100)], shown)
     expect(merged.map(row => row.sessionId)).toEqual(['new', 'cur'])

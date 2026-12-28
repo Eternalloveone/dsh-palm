@@ -7,6 +7,7 @@
  * 用法：
  *   node tools/mobile-perf/run.mjs                 # 打印指标 + 与预算比较
  *   node tools/mobile-perf/run.mjs --json          # 只输出 JSON（给门禁/看板用）
+ *   node tools/mobile-perf/run.mjs --pairs=3       # 新建浏览器上下文及同会话再次打开，输出匿名 JSON
  *   node tools/mobile-perf/run.mjs --update-budget # 把这次的实测写成新预算
  *
  * 指标（都在聊天页，用最长的空闲会话）：
@@ -18,14 +19,18 @@
  */
 import { writeFile } from 'node:fs/promises'
 import { PAIR_DEVICE_ID } from '../lib/pair-cookie.mjs'
-import { BASE, WORKSPACE, chatUrl, pw, rpc } from '../mobile-scenarios/lib/env.mjs'
+import { BASE, WORKSPACE, chatUrl, launchBrowser, rpc } from '../mobile-scenarios/lib/env.mjs'
 import { loadPerformanceBudget, PERFORMANCE_BUDGET_FILE, validatePerformanceBudget } from './perf-budget.mjs'
 import { installInputLatencyProbe } from './input-probe.mjs'
+import { measurePairs, summarizeReplay } from './replay.mjs'
 import { selectIdlePerformanceSession } from './session-selection.mjs'
 
 const jsonOnly = process.argv.includes('--json')
 const updateBudget = process.argv.includes('--update-budget')
 const headed = process.argv.includes('--headed')
+const paired = process.argv.find(arg => arg.startsWith('--pairs='))
+const repeat = paired ? Number(paired.slice('--pairs='.length)) : 0
+if (paired && (!Number.isInteger(repeat) || repeat < 1 || repeat > 20 || updateBudget)) throw new Error('Use --pairs=1..20 without --update-budget')
 
 /** 挑一条历史最长的会话（长会话才压得出问题）。 */
 async function pickLongSession() {
@@ -79,7 +84,7 @@ async function measureInput(page) {
   }
 }
 
-async function measure(page) {
+async function measure(page, onReady) {
   await page.goto(chatUrl(sessionId, { debug: false }), { waitUntil: 'domcontentloaded' })
   const firstContent = await page.waitForFunction(() => {
     const box = document.querySelector('.chat-scroll')
@@ -93,6 +98,7 @@ async function measure(page) {
   }, undefined, { timeout: 10_000 })
   const firstContentMs = await firstContent.jsonValue()
   await page.waitForTimeout(1500)
+  if (onReady) await onReady(page)
 
   const scrollFps = await page.evaluate(async () => {
     const box = document.querySelector('.chat-scroll')
@@ -122,15 +128,30 @@ async function measure(page) {
   return { firstContentMs, scrollFps, inputLatencyMs }
 }
 
-const browser = await pw.chromium.launch({ channel: 'chrome', headless: !headed })
+const browser = await launchBrowser(headed)
+const openContext = async () => {
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+    // Replay routing must cover every request, including subsequent navigations.
+    ...(repeat ? { serviceWorkers: 'block' } : {}),
+  })
+  await context.addCookies([{ name: 'dsh_pair', value: PAIR_DEVICE_ID, url: BASE }])
+  return context
+}
 let metrics
 try {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
-  await context.addCookies([{ name: 'dsh_pair', value: PAIR_DEVICE_ID, url: BASE }])
-  metrics = await measure(await context.newPage())
+  if (repeat) {
+    const pairs = await measurePairs(repeat, openContext, measure, sessionId)
+    const summary = summarizeReplay(pairs, budget)
+    console.log(JSON.stringify({ summary, budget, pairs }))
+    process.exitCode = summary.cold.failed.length || summary.warm.failed.length ? 1 : 0
+  } else {
+    metrics = await measure(await (await openContext()).newPage())
+  }
 } finally {
   await browser.close()
 }
+if (repeat) process.exit(process.exitCode ?? 0)
 
 const { firstContentMs, scrollFps, inputLatencyMs } = metrics
 const measured = { sessionId, ...metrics }

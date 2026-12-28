@@ -5,7 +5,8 @@
  * 状态 —— 否则「上一条用例把设置页切成浅色」会让下一条莫名其妙失败。
  */
 import { mkdirSync } from 'node:fs'
-import { PLAYWRIGHT_ENTRY, VIEWPORT, WAIT, pathFor } from './config.mjs'
+import { VIEWPORT, WAIT, pathFor } from './config.mjs'
+import { launchBrowser } from '../../lib/mobile-browser.mjs'
 
 /** 断言失败：带上「看到的」和「期望的」，报告里能直接定位。 */
 export class Failed extends Error {
@@ -24,8 +25,7 @@ export class Skipped extends Error {
 }
 
 export async function createHarness({ base, pair, fixtures, headed, shotDir }) {
-  const pw = (await import(PLAYWRIGHT_ENTRY)).default
-  const browser = await pw.chromium.launch({ channel: 'chrome', headless: !headed })
+  const browser = await launchBrowser(headed)
   const context = await browser.newContext({
     viewport: VIEWPORT,
     deviceScaleFactor: 2,
@@ -33,7 +33,7 @@ export async function createHarness({ base, pair, fixtures, headed, shotDir }) {
     hasTouch: true,
     colorScheme: 'dark',
   })
-  await context.addCookies([{ name: 'dsh_pair', value: pair, domain: '127.0.0.1', path: '/' }])
+  await context.addCookies([{ name: 'dsh_pair', value: pair, url: base }])
   mkdirSync(shotDir, { recursive: true })
 
   let caseId = 'case'
@@ -208,18 +208,23 @@ export async function longPressVisibleMessage(page) {
   let spot = null
   for (let attempt = 0; attempt < 10 && spot === null; attempt += 1) {
     spot = await page.evaluate(() => {
-      const all = [...document.querySelectorAll('.chat-msg .chat-md-body')]
-      const bodies = all.filter(el => el.closest('.chat-proc') === null)
-      if (bodies.length === 0) bodies.push(...all)
-      const BAND_TOP = 140
-      const BAND_BOTTOM = 520
-      for (let i = bodies.length - 1; i >= 0; i -= 1) {
-        const rect = bodies[i].getBoundingClientRect()
-        if (rect.height < 24 || rect.width < 100) continue
-        if (!(rect.top < BAND_BOTTOM && rect.bottom > BAND_TOP)) continue
-        return {
-          x: Math.round(rect.x + 24),
-          y: Math.round(Math.min(BAND_BOTTOM, Math.max(BAND_TOP, rect.top + 60))),
+      // 只点消息正文与可见区域的交集。固定点在 top + 60 会落到短消息的下一行，
+      // 也可能命中悬浮层或链接，导致复制和菜单用例随机选错目标。
+      const bodies = [...document.querySelectorAll('.chat-msg .chat-md-body')]
+        .filter(el => el.closest('.chat-proc') === null)
+      for (const body of bodies.reverse()) {
+        const rect = body.getBoundingClientRect()
+        const top = Math.max(140, rect.top)
+        const bottom = Math.min(window.innerHeight - 160, rect.bottom)
+        const left = Math.max(0, rect.left)
+        const right = Math.min(window.innerWidth, rect.right)
+        if (bottom - top < 12 || right - left < 60) continue
+        for (const y of [Math.round((top + bottom) / 2), Math.round(top + 6)]) {
+          for (const x of [Math.round(left + 24), Math.round((left + right) / 2)]) {
+            const hit = document.elementFromPoint(x, y)
+            if (!hit || !body.contains(hit) || hit.closest('a,button,input,textarea,[role="button"]')) continue
+            return { x, y }
+          }
         }
       }
       return null
@@ -228,14 +233,18 @@ export async function longPressVisibleMessage(page) {
   }
   if (spot === null) return false
   const session = await page.context().newCDPSession(page)
-  await session.send('Input.dispatchTouchEvent', {
-    type: 'touchStart',
-    touchPoints: [{ x: spot.x, y: spot.y, id: 1, radiusX: 2, radiusY: 2, force: 1 }],
-  })
-  await page.waitForTimeout(800)
-  await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-  await page.waitForTimeout(700)
-  return true
+  try {
+    await session.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: spot.x, y: spot.y, id: 1, radiusX: 2, radiusY: 2, force: 1 }],
+    })
+    await page.waitForTimeout(800)
+    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await page.waitForTimeout(700)
+    return true
+  } finally {
+    await session.detach()
+  }
 }
 
 /**
@@ -251,6 +260,8 @@ export async function toastViaCopy(page) {
     return null
   }
   await copy.click()
+  // 等异步剪贴板完成，出现后再等位移动画，避免把未出现和几何位置混为一谈。
+  await page.locator('.toast').first().waitFor({ state: 'visible', timeout: 2000 })
   await page.waitForTimeout(300)
   return await page.evaluate(() => {
     const element = document.querySelector('.toast')

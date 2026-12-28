@@ -10,7 +10,6 @@
  * 改色只改这里，不要再去 mobile-styles.ts 里手写 --var。
  * @module dsh-palm/mobile/design/tokens
  */
-
 /** 一套完整的主题色。两套的键集必须完全一致。 */
 export type Palette = Readonly<Record<`--${string}`, string>>
 
@@ -154,6 +153,7 @@ const STRUCTURAL_CSS = `
      负值也进层级表 —— 裸写 -2/-1 同样是"魔法数字"，改一次要全表对一遍。 */
   --z-wallpaper-bg: -2;
   --z-wallpaper-art: -1;
+  --z-control-bg: -1; /* 控件内部独立层叠上下文的底色 */
   --z-header: 10;
   --z-scrim: 40;
   --z-popover: 45;

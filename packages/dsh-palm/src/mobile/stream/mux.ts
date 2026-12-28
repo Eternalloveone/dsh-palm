@@ -26,6 +26,7 @@ import type { HistoryEntry } from '../../api-proxy-types'
 import { history as fetchHistory, queueItemViewOf, type HistoryPage, type QueueItemView } from '../api.ts'
 import { runningSessions as runningSessionIds, turnState as turnStateOf } from '../api.ts'
 import { RunningMirror } from './running-mirror.ts'
+import { noteChatFrame, resetChatSyncLedger } from '../session/chat-sync-ledger.ts'
 import { RpcTransportError } from '../platform/rpc.ts'
 import { perfAnomaly, perfEnabled, perfMark } from '../platform/perf.ts'
 
@@ -39,7 +40,7 @@ export interface MuxClientOptions {
    * mobile `session.history` RPC, which rides the ordinary HTTP channel
    * (unaffected by SSE-impairing tunnels).
    */
-  pollLatest?: (sessionId: string, beforeSeq?: number) => Promise<HistoryPage>
+  pollLatest?: (sessionId: string, beforeSeq?: number, throughSeq?: number) => Promise<HistoryPage>
   /** Initial poll cadence while SSE is stalled (default 3000 ms). Empty polls back off to 60000 ms. */
   pollIntervalMs?: number
   /** Initial SSE stall window (default 12000 ms); a previously-live stream gets three windows before fallback. */
@@ -217,7 +218,7 @@ function isTerminalPollError(error: unknown): boolean {
  */
 export class MuxClient {
   private readonly sourceFactory: (url: string) => EventSourceLike
-  private readonly pollLatest: (sessionId: string, beforeSeq?: number) => Promise<HistoryPage>
+  private readonly pollLatest: (sessionId: string, beforeSeq?: number, throughSeq?: number) => Promise<HistoryPage>
   private readonly pollIntervalMs: number
   private readonly stallThresholdMs: number
   private readonly now: () => number
@@ -235,7 +236,7 @@ export class MuxClient {
    */
   private readonly cachedJobsBySession = new Map<string, JobView[]>()
   /** 会话 → 它在等用户做什么（approval/question）。 */
-  private readonly pendingBySession = new Map<string, 'approval' | 'question'>()
+  private readonly pendingBySession = new Map<string, Set<string>>()
   /**
    * Latest `session/queue` snapshot per session, retained regardless of
    * whether a ChatView listener was mounted when the frame arrived (same
@@ -272,8 +273,10 @@ export class MuxClient {
   /** Released on purpose because the page is hidden (see {@link pause}). */
   private paused = false
   private readonly url: string
-  /** Last live session/event seq seen per session (perf gap detection). */
+  /** Only durable events own the replay floor. Transient assistant chunks use fractional positions. */
   private readonly lastEventSeqBySession = new Map<string, number>()
+  private readonly projectionSeq = new Map<string, number>()
+  private runningGeneration = 0
 
   /** The session to keep live via fallback polling (undefined = none). */
   private observeSessionId: string | undefined
@@ -294,6 +297,13 @@ export class MuxClient {
    * was fetching would be lost for good. See {@link pollTick}.
    */
   private pollGeneration = 0
+  // Bound each poll to ten pages. Remember only page boundaries between ticks.
+  private readonly refillCursors: Array<{ beforeSeq: number; cut?: number }> = []
+
+  private invalidatePoll(): void {
+    this.pollGeneration += 1
+    this.refillCursors.length = 0
+  }
   /** Single scheduler tick: both the stall check and the poll cadence ride this one interval. */
   private tickTimer: ReturnType<typeof setInterval> | undefined
   private polling = false
@@ -309,7 +319,7 @@ export class MuxClient {
   constructor(url = '/m/api/events.mux', options: MuxClientOptions = {}) {
     this.url = url
     this.sourceFactory = options.sourceFactory ?? browserSource
-    this.pollLatest = options.pollLatest ?? ((sessionId, beforeSeq) => fetchHistory(sessionId, beforeSeq, DEFAULT_POLL_PAGE_SIZE))
+    this.pollLatest = options.pollLatest ?? ((id, before, cut) => fetchHistory(id, before, DEFAULT_POLL_PAGE_SIZE, undefined, undefined, cut))
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
     this.pollDelayMs = this.pollIntervalMs
     this.stallThresholdMs = options.stallThresholdMs ?? DEFAULT_STALL_THRESHOLD_MS
@@ -335,6 +345,12 @@ export class MuxClient {
   /** Close for good. */
   stop(): void {
     this.stopped = true
+    this.invalidatePoll()
+    this.runningGeneration++
+    this.lastEventSeqBySession.clear()
+    this.projectionSeq.clear()
+    this.pollWatermark.clear()
+    resetChatSyncLedger()
     if (this.runningResyncTimer !== undefined) {
       clearTimeout(this.runningResyncTimer)
       this.runningResyncTimer = undefined
@@ -346,21 +362,15 @@ export class MuxClient {
     this.nextPollAt = 0
   }
 
-  /**
-   * Release the transport because the page went to the background, keeping the
-   * client resumable — {@link resync} on the way back rebuilds the socket and
-   * replays the gap.
-   *
-   * The host already stops folding and pushing a released observation, so the
-   * frames stop; this drops the socket itself, so a pocketed page holds one
-   * live stream (the notify channel) instead of two idle ones, and no 1 s tick
-   * wakes a frozen tab. Deliberately NOT {@link stop}: nothing here is
-   * terminal, and the observation id, caches and poll watermarks all survive
-   * for the return.
-   */
+  /** Release timers and transport but retain the observed id and replay floor for resync. */
   pause(): void {
     if (this.stopped || this.paused) return
     this.paused = true
+    this.invalidatePoll()
+    this.runningGeneration++
+    if (this.runningResyncTimer !== undefined) clearTimeout(this.runningResyncTimer)
+    this.runningResyncTimer = undefined
+    resetChatSyncLedger()
     this.stopTick()
     this.stopPolling()
     this.closeSource()
@@ -397,6 +407,10 @@ export class MuxClient {
    */
   observe(sessionId: string | undefined): void {
     const changed = this.observeSessionId !== sessionId
+    if (changed) {
+      this.invalidatePoll()
+      resetChatSyncLedger()
+    }
     this.observeSessionId = sessionId
     if (sessionId === undefined) {
       this.stopPolling()
@@ -406,8 +420,8 @@ export class MuxClient {
       this.stopTick()
       return
     }
+    if (this.paused || this.stopped) return
     this.startTick()
-    if (this.paused) return
     if (changed) {
       // A session switch resets the poll state: the previous session's
       // backoff (up to MAX_POLL_BACKOFF_MS of silence) says nothing about
@@ -431,11 +445,10 @@ export class MuxClient {
    * waiting out the current stall window.
    */
   poke(): void {
-    if (this.stopped || this.paused) return
+    if (this.stopped || this.paused || this.nextPollAt === Number.POSITIVE_INFINITY) return
     this.pollDelayMs = this.pollIntervalMs
     this.nextPollAt = 0
   }
-
   /**
    * Force a resync when the page returns to the foreground.
    *
@@ -455,6 +468,7 @@ export class MuxClient {
     // elapsed silence cannot tell a released transport from a live one.
     const wasPaused = this.paused
     this.paused = false
+    if (wasPaused) this.armRunningResync()
     // Idempotent: a browser that suspended the page also suspended the timer.
     this.startTick()
     if (wasPaused || this.now() - this.lastDataAt > this.stallThresholdMs) {
@@ -478,17 +492,33 @@ export class MuxClient {
 
   private connect(): void {
     // A fresh stream starts unknown; only a delivered frame proves it works.
+    this.runningGeneration++
+    this.invalidatePoll()
+    this.stopPolling()
+    this.projectionSeq.clear()
+    resetChatSyncLedger()
     this.sseAlive = false
     const source = this.sourceFactory(this.sourceUrl())
     this.source = source
     source.onmessage = (event) => {
-      this.handleMessage(event.data)
+      if (this.source === source) this.handleMessage(event.data)
     }
     // **每一次连上都要重申"这台设备在看哪个会话"，包括浏览器自己重连的那一次。**
     // 宿主侧那份登记在内存里（重启即空），没有它就一条 `session/event` 都不到，
     // 而 `mux/ping` 照常来让客户端以为流是活的（2026-11-15 受控实验 P2 实证）。
     // 挂 onopen 才覆盖得到原生重连；只挂在 connect() 里只能覆盖我们主动重建那条路。
+    let opened = false
     source.onopen = () => {
+      if (this.source !== source) return
+      if (opened) {
+        this.runningGeneration++
+        this.projectionSeq.clear()
+        this.invalidatePoll()
+        this.stopPolling()
+        resetChatSyncLedger()
+      }
+      opened = true
+      this.lastDataAt = this.now()
       this.sseAlive = true
       try {
         this.onConnect?.()
@@ -497,6 +527,9 @@ export class MuxClient {
       }
     }
     source.onerror = () => {
+      if (this.source !== source) return
+      resetChatSyncLedger()
+      this.runningGeneration++
       // EventSource reconnects by itself; when we are closing, detach first
       // so the native reconnect cannot outlive stop(). Otherwise an error is
       // a strong signal the transport is not delivering — degrade to polling.
@@ -509,18 +542,7 @@ export class MuxClient {
     }
   }
 
-  /**
-   * 立刻用**当前**观察会话重建 SSE 连接（`?session=` 随之更新）。
-   *
-   * 为什么需要单独一个方法：`observe()` 只是记下"在看哪个会话"，真正让宿主按新会话
-   * 过滤的是连接的地址。而切会话时如果不重连，就只剩设备登记表那条路 ——
-   * `mobile.observe` 是一次独立 RPC，落地前的几十~几百毫秒里宿主按**旧**会话过滤，
-   * 新会话正在生成的帧被整段丢掉；这一轮若刚好结束，就再没有帧把它们补回来：
-   * 界面显示"已完成"、正文缺一块（真机 2026-11-15 23:40
-   * `stream-lag lag=30 batched=0 frames=[]` 正是这个形态）。
-   *
-   * 连接是本地对象，重建的代价是一百多毫秒的一次握手；换来的是"过滤依据与画面同源"。
-   */
+  /** Rebuild the SSE URL with the current observed session before the observe RPC arrives. */
   reconnect(): void {
     if (this.stopped || this.paused || this.source === undefined) return
     this.closeSource()
@@ -620,13 +642,8 @@ export class MuxClient {
       this.stopPolling()
       return
     }
-    // Snapshot the generation BEFORE the first await. Any SSE frame delivered
-    // while this poll is paging bumps the counter; the batch collected from a
-    // stream that has since recovered must not be emitted — the fold's
-    // watermark already advanced past it, so those rows would be dropped as
-    // replays and the gap would never be fetched again (the watermark was not
-    // advanced either, so the next poll re-fetches it).
     const generation = this.pollGeneration
+    const current = (): boolean => generation === this.pollGeneration && this.observeSessionId === sessionId
     let emitted = 0
     const seqOf = (entry: HistoryEntry): number => {
       const seq = entry?.event?.seq
@@ -640,37 +657,22 @@ export class MuxClient {
       let maxSeq = initialWatermark
       // Newest edge already emitted by this chain (the newest page's oldest
       // row); older pages must stay strictly below it.
-      let chainTop = Number.POSITIVE_INFINITY
-      let beforeSeq: number | undefined = undefined
-      // Collect the whole chain first, then emit strictly ascending by seq.
-      // Pages come back newest-first (the tail page, then beforeSeq refills),
-      // and the fold consumer keeps a per-batch watermark: emitting the newer
-      // rows before the older refill rows would make the downstream fold read
-      // the refill as replays and drop them forever — its maxSeq already
-      // passed them by the time they arrive, and this poll's watermark then
-      // advances past the gap, so the missing range is never re-fetched.
+      const resume = this.refillCursors.at(-1)
+      let chainTop = resume?.beforeSeq ?? Number.POSITIVE_INFINITY
+      let beforeSeq = resume?.beforeSeq
+      let cut = resume?.cut
       const pending: Array<{ seq: number; frame: SessionEventFrame }> = []
-      // True when the chain reached the watermark (no gap remains). A chain
-      // that hits the page cap with a gap still open must NOT advance the
-      // watermark past it — the events between the watermark and the page
-      // bottom would be skipped forever by every later poll.
       let coveredToFloor = false
       for (let pageIndex = 0; pageIndex < 10; pageIndex += 1) {
-        // The observation target changed mid-chain (stop/switch): stop
-        // emitting stale-session rows.
-        if (this.observeSessionId !== sessionId) {
-          coveredToFloor = true
-          // The collected rows belong to the old observation target; the new
-          // one will poll its own history. Drop them instead of broadcasting
-          // stale-session frames after the switch.
-          pending.length = 0
-          break
-        }
+        if (!current()) return
         const page: HistoryPage = await this.withPollTimeout(
           beforeSeq === undefined
             ? this.pollLatest(sessionId)
-            : this.pollLatest(sessionId, beforeSeq),
+            : cut === undefined ? this.pollLatest(sessionId, beforeSeq) : this.pollLatest(sessionId, beforeSeq, cut),
         )
+        if (!current()) return
+        if (page.stale || (cut !== undefined && page.throughSeq !== cut)) return
+        cut ??= page.throughSeq
         const ordered = [...page.events].sort((left, right) => seqOf(left) - seqOf(right))
         let pageEmitted = 0
         for (const entry of ordered) {
@@ -685,21 +687,16 @@ export class MuxClient {
           })
         }
         emitted += pageEmitted
-        // A（并流）：排队状态跟着这条轮询一起回来。
-        //
-        // 手机上的 SSE 被隧道掐断之后，对话内容全靠这条轮询续命；队列如果另开一条
-        // 请求，就多出一个会静默失败的独立通道 —— 卡片停在旧值、点删除也删不掉，
-        // 而桌面端一切正常，根源就在这里。tail 页本来就捎带投影基线
-        // （session.history 的 projections.values），白白不读太可惜。
+        // Queue revisions are independent of the durable event cursor.
         if (beforeSeq === undefined) {
           const inbox = page.projections?.values?.['inbox']
           if (inbox !== undefined) {
-            this.emit({
+            this.deliver({
               type: 'session/projection',
               sessionId: sessionId as SessionEventFrame['sessionId'],
               key: 'inbox',
               value: inbox,
-              seq: Math.max(maxSeq, 0),
+              seq: page.projections?.asOfSeq ?? Math.max(maxSeq, 0),
             })
           }
         }
@@ -718,33 +715,26 @@ export class MuxClient {
         chainTop = oldestSeq
         beforeSeq = oldestSeq
       }
-      if (coveredToFloor && generation === this.pollGeneration) {
-        this.pollWatermark.set(sessionId, maxSeq)
-      } else if (!coveredToFloor) {
-        // Page cap hit with a gap still open: hold the watermark where it
-        // was and retry next poll (re-emitting is safe — the fold is
-        // idempotent by seq), so the missing range is NOT silently dropped.
-        console.warn(
-          `poll gap refill hit the 10-page cap; events above seq ${initialWatermark} will be re-fetched next poll`,
-        )
+      if (!current()) return
+      if (!coveredToFloor && beforeSeq !== undefined) {
+        // Sending the newer chunk first would advance EventFolder past the gap.
+        // Walk back next tick, then re-read each deferred chunk oldest-first.
+        this.refillCursors.push({ beforeSeq, cut })
+        return
       }
-      // Emit the whole refill chain only now, oldest page first: the fold
-      // consumer's watermark must never jump past rows that have not reached
-      // it yet (see the pending collection note above).
-      //
-      // Generation check: if SSE delivered anything while the pages were in
-      // flight, the live stream owns the transcript now and this batch is
-      // already behind its watermark. Emitting it would be a no-op (the fold
-      // drops rows ≤ maxSeq) AND advance nothing, so dropping it merely avoids
-      // a pointless round trip; the unchanged watermark makes the next poll
-      // re-fetch the same range.
-      if (generation === this.pollGeneration) {
-        pending.sort((left, right) => left.seq - right.seq)
-        for (const item of pending) this.emit(item.frame)
-      } else {
-        pending.length = 0
+      if (resume !== undefined) {
+        this.refillCursors.pop()
+        // The oldest page may have been pruned while paging.
+        if (!pending.length) maxSeq = Math.max(maxSeq, resume.beforeSeq - 1)
+      }
+      this.pollWatermark.set(sessionId, maxSeq)
+      pending.sort((left, right) => left.seq - right.seq)
+      for (const item of pending) {
+        if (!current()) break
+        this.deliver(item.frame)
       }
     } catch (error) {
+      if (!current()) return
       // A terminal error means the device is no longer paired (revoked, or
       // remote control stopped): the host refuses every gated request with
       // 403/401. Without this, the catch would swallow it and the fallback
@@ -758,17 +748,14 @@ export class MuxClient {
       }
       // Transient (network, history paging); retry with backoff.
     } finally {
-      if (emitted > 0) {
-        this.pollDelayMs = this.pollIntervalMs
-      } else {
-        this.pollDelayMs = Math.min(MAX_POLL_BACKOFF_MS, this.pollDelayMs + this.pollIntervalMs)
-      }
-      if (this.polling && this.observeSessionId === sessionId) {
+      if (current() && this.polling) {
+        this.pollDelayMs = emitted > 0
+          ? this.pollIntervalMs
+          : Math.min(MAX_POLL_BACKOFF_MS, this.pollDelayMs + this.pollIntervalMs)
         this.nextPollAt = this.now() + this.pollDelayMs
       }
     }
   }
-
   private handleMessage(data: string): void {
     if (typeof data !== 'string' || data === '') return
     // The SSE channel carries server-request envelopes whose payload is the
@@ -785,32 +772,14 @@ export class MuxClient {
     if (frame.type === 'mux/ping') {
       this.sseAlive = true
       this.lastDataAt = this.now()
-      if (this.polling) this.stopPolling()
+      if (this.polling) {
+        this.invalidatePoll()
+        this.stopPolling()
+      }
       return
     }
-    // Opt-in perf mark: stamp the frame the moment it reaches the client,
-    // with its event seq when it is a session/event (later stages key spans
-    // off this mark). Seq gaps beyond +1 are the transport's own loss signal.
-    // Everything here is gated on the perf switch so the disabled hot path
-    // adds no per-frame work (no Map ops, no marks).
-    const eventSeq = (frame as { event?: { seq?: unknown } }).event?.seq
-    if (perfEnabled()) {
-      perfMark('recv', {
-        seq: typeof eventSeq === 'number' ? eventSeq : undefined,
-        frame: frame.type,
-      })
-      if (frame.type === 'session/event' && typeof eventSeq === 'number') {
-        const sessionId = (frame as { sessionId?: string }).sessionId
-        if (sessionId !== undefined) {
-          const last = this.lastEventSeqBySession.get(sessionId)
-          if (last !== undefined && eventSeq > last + 1) {
-            perfAnomaly('seq-gap', `session=${sessionId} last=${last} got=${eventSeq}`)
-          }
-          this.lastEventSeqBySession.set(sessionId, eventSeq)
-          capSessionMirror(this.lastEventSeqBySession)
-        }
-      }
-    }
+    const eventSeq = frame.type === 'session/event' ? frame.event.seq : undefined
+    if (perfEnabled()) perfMark('recv', { seq: eventSeq, frame: frame.type })
     // A delivered frame proves the SSE channel is live (the tunnel forwards
     // it) and delivers again — drop any fallback polling so the live stream
     // takes over without double delivery.
@@ -818,40 +787,64 @@ export class MuxClient {
     this.lastDataAt = this.now()
     if (this.polling) this.stopPolling()
     // Anything the fallback poll is currently paging is now stale.
-    this.pollGeneration += 1
+    this.invalidatePoll()
+    this.deliver(frame, envelope.rpcId)
+  }
+
+  private deliver(frame: MuxFrame, rpcId?: string): void {
+    if (frame.type === 'session/event') {
+      const { sessionId, event: { seq } } = frame
+      const last = this.lastEventSeqBySession.get(sessionId)
+      if (typeof seq === 'number' && last !== undefined && seq <= last) return
+      if (Number.isSafeInteger(seq)) {
+        if (last !== undefined && seq > last + 1 && perfEnabled()) perfAnomaly('seq-gap', `session=${sessionId} last=${last} got=${seq}`)
+        this.lastEventSeqBySession.set(sessionId, seq)
+        capSessionMirror(this.lastEventSeqBySession)
+        if (sessionId === this.observeSessionId && !this.polling) this.pollWatermark.set(sessionId, seq)
+      }
+    } else if (frame.type === 'session/projection') {
+      if (!Number.isFinite(frame.seq) || typeof frame.key !== 'string') return
+      const key = JSON.stringify([frame.sessionId, frame.key])
+      if ((this.projectionSeq.get(key) ?? -Infinity) > frame.seq) return
+      this.projectionSeq.set(key, frame.seq)
+      capSessionMirror(this.projectionSeq, MAX_CACHED_SESSION_MIRRORS * 8)
+      noteChatFrame(frame.sessionId)
+    }
     if (frame.type === 'session/jobs') this.rememberJobs(frame)
     if (frame.type === 'session/queue') this.rememberQueue(frame)
     if (frame.type === 'session/subscribed') this.rememberSubscribed(frame)
-    this.trackPending(frame)
+    this.trackPending(frame, rpcId)
     this.trackTurnState(frame)
-    this.emit(frame, envelope.rpcId)
+    this.emit(frame, rpcId)
   }
 
-  /**
-   * 谁在**等用户**：面板开着（approval/question requested）就记一条，解决/答复后删掉。
-   *
-   * 为什么运行中页需要它：会话卡在问题面板等回答时，宿主那边不算"在跑"（回合已经停在
-   * 等输入上），于是运行中页一条都不显示 —— 用户根本不知道有东西在等自己（真机：
-   * 会话卡了一整晚，运行中页是空的，既不在"正在运行"也不在"刚结束"）。
-   */
-  private trackPending(frame: MuxFrame): void {
+  /** Mirror waiting sessions even while the host omits them from runningSessions. */
+  private trackPending(frame: MuxFrame, rpcId?: string): void {
     const type = frame.type
     if (type !== 'approval/requested' && type !== 'approval/resolved'
       && type !== 'question/requested' && type !== 'question/resolved') return
     const sessionId = String((frame as { sessionId?: unknown }).sessionId ?? '')
     if (sessionId === '') return
-    const asked = type === 'approval/requested' || type === 'question/requested'
-    if (asked) {
-      this.pendingBySession.set(sessionId, type === 'approval/requested' ? 'approval' : 'question')
+    // Approval resolutions retire only the matching request. Questions resolve as a batch.
+    const ids = this.pendingBySession.get(sessionId) ?? new Set<string>()
+    const key = type === 'approval/requested' || type === 'approval/resolved'
+      ? 'approval:' + frame.approvalId : 'question:' + (type === 'question/resolved' ? frame.questionRpcId : rpcId)
+    if (type === 'approval/requested' || type === 'question/requested') ids.add(key)
+    else ids.delete(key)
+    if (ids.size) {
+      this.pendingBySession.set(sessionId, ids)
       capSessionMirror(this.pendingBySession)
-    } else {
-      this.pendingBySession.delete(sessionId)
-    }
+    } else this.pendingBySession.delete(sessionId)
   }
 
-  /** 正在等用户处理（回答/确认）的会话。 */
   pendingSnapshot(): Array<{ sessionId: string; kind: 'approval' | 'question' }> {
-    return [...this.pendingBySession.entries()].map(([sessionId, kind]) => ({ sessionId, kind }))
+    const entries: Array<{ sessionId: string; kind: 'approval' | 'question' }> = []
+    for (const [sessionId, ids] of this.pendingBySession) {
+      const keys = [...ids]
+      if (keys.some(id => id.startsWith('approval:'))) entries.push({ sessionId, kind: 'approval' })
+      if (keys.some(id => id.startsWith('question:'))) entries.push({ sessionId, kind: 'question' })
+    }
+    return entries
   }
 
   /** Update the running-session mirror from a session/event frame's turn
@@ -862,6 +855,7 @@ export class MuxClient {
     const event = frame.event as { type?: unknown } | undefined
     const eventType = event?.type
     const sessionId = String(frame.sessionId)
+    if (eventType === 'turn/start' || eventType === 'turn/end') this.runningGeneration++
     this.running.observeFrame(typeof eventType === 'string' ? eventType : undefined, sessionId, this.now())
   }
 
@@ -947,8 +941,11 @@ export class MuxClient {
    *  挂着"进行中"——桌面端早就跑完了。会话列表的 running 字段不能当判据
    *  （它可能来自一份旧快照），宿主这份集合是权威的。 */
   private async resyncRunning(): Promise<void> {
+    if (this.stopped || this.paused) return
+    const generation = this.runningGeneration
     try {
       const sessionIds = await this.runningProbe()
+      if (generation !== this.runningGeneration) return
       await this.syncRunningFromProbe(sessionIds)
       this.runningResyncBackoffMs = this.runningResyncMs
     } catch {
@@ -977,9 +974,11 @@ export class MuxClient {
    * @param sessionIds - 宿主报告的运行集合
    */
   async syncRunningFromProbe(sessionIds: readonly string[]): Promise<void> {
-    if (this.stopped) return
+    if (this.stopped || this.paused) return
+    const generation = ++this.runningGeneration
     const at = this.now()
-    const confirmed = await this.confirmRunning(sessionIds, at)
+    const confirmed = await this.confirmRunning(sessionIds, at, generation)
+    if (generation !== this.runningGeneration) return
     this.running.observeRoster(confirmed, at)
     this.running.prune(at)
   }
@@ -997,7 +996,7 @@ export class MuxClient {
    *  - 证据旧的逐条问，答「没在跑」的当场从镜像里删掉；
    *  - 复核请求本身失败时按「还在跑」处理：弱网下宁可多显示一个，也不悄悄吞。
    */
-  private async confirmRunning(sessionIds: readonly string[], at: number): Promise<string[]> {
+  private async confirmRunning(sessionIds: readonly string[], at: number, generation: number): Promise<string[]> {
     const confirmed: string[] = []
     const unchecked: string[] = []
     for (const sessionId of sessionIds) {
@@ -1014,6 +1013,7 @@ export class MuxClient {
         return { sessionId, running: true }
       }
     }))
+    if (generation !== this.runningGeneration) return []
     for (const answer of answers) {
       if (answer.running) confirmed.push(answer.sessionId)
       else this.running.forget(answer.sessionId)
@@ -1027,7 +1027,7 @@ export class MuxClient {
     this.runningResyncTimer = setTimeout(() => {
       this.runningResyncTimer = undefined
       void this.resyncRunning().then(() => {
-        if (!this.stopped) this.armRunningResync()
+        if (!this.stopped && !this.paused) this.armRunningResync()
       })
     }, this.runningResyncBackoffMs)
   }
@@ -1038,6 +1038,7 @@ export class MuxClient {
   }
 
   private emit(frame: MuxFrame, rpcId?: string): void {
+    if (frame.type === 'session/event') noteChatFrame(frame.sessionId)
     for (const listener of this.listeners) {
       try {
         listener(frame, rpcId)

@@ -1,4 +1,5 @@
 node_modules/
+/.codex-attachments/
 # 构建产物只在包根（src 下的 lib 是源码目录，不能被忽略）
 /lib/
 *.tsbuildinfo
@@ -14,6 +15,7 @@ coverage/
 # local CDP verification artifacts (Chrome user-data dirs, test reports)
 .chrome-*/
 test-report.json
+/.palm-preflight/
 
 # frame scratch directory for scripts/capture-gif.mjs (removed on exit, but a
 # killed run can leave it behind)

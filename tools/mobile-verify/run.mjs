@@ -121,6 +121,7 @@ const skipped = results.filter(item => item.status === 'skip').length
 const failed = results.filter(item => item.status === 'fail')
 const total = results.length
 const durationMs = Date.now() - startedAt
+const verdict = failed.length ? `${failed.length} 条失败` : skipped ? '部分用例未执行' : '全部通过'
 
 // ── 报告 ────────────────────────────────────────────────────
 /** 本地时间戳：`2026-10-29T13-24-05`（UTC 会差 8 小时，容易误读成旧报告）。 */
@@ -169,7 +170,7 @@ for (const item of results) {
 const lines = []
 lines.push(`# 手机端验收报告（${stamp.replace('T', ' ').replace(/-/g, (m, offset) => (offset > 9 ? ':' : '-'))}）`)
 lines.push('')
-lines.push(`**结论：${failed.length === 0 ? '全部通过' : `${failed.length} 条失败`}** · ${passed} 通过 / ${skipped} 跳过 / ${total} 条 · 用时 ${(durationMs / 1000).toFixed(1)}s`)
+lines.push(`**结论：${verdict}** · ${passed} 通过 / ${skipped} 跳过 / ${total} 条 · 用时 ${(durationMs / 1000).toFixed(1)}s`)
 lines.push('')
 lines.push(`宿主 ${base} · 工作区 \`${fixtures.workspaceId}\` · 会话 \`${fixtures.sessionId}\` · 在跑 ${fixtures.running.length} 个`)
 lines.push('')
@@ -200,10 +201,10 @@ lines.push(`原始结果：\`${jsonPath.replace(/\\/g, '/')}\``)
 writeFileSync(join(reportsDir, 'latest.md'), lines.join('\n'), 'utf8')
 
 console.log(`\n${'─'.repeat(60)}`)
-console.log(`${failed.length === 0 ? '全部通过' : `${failed.length} 条失败`}：${passed} 通过 / ${skipped} 跳过 / ${total} 条，用时 ${(durationMs / 1000).toFixed(1)}s`)
+console.log(`${verdict}：${passed} 通过 / ${skipped} 跳过 / ${total} 条，用时 ${(durationMs / 1000).toFixed(1)}s`)
 console.log(`报告：${join(reportsDir, 'latest.md')}`)
 if (failed.length > 0) {
   console.log('\n失败用例：')
   for (const item of failed) console.log(` · ${item.id} — ${item.detail}`)
 }
-process.exit(failed.length === 0 ? 0 : 1)
+process.exit(failed.length || (process.env.PALM_VERIFY_STRICT === '1' && skipped) ? 1 : 0)

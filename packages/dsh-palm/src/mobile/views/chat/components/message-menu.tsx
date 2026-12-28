@@ -5,36 +5,21 @@
  * 真正做事的人（复制 / 分享 / 引用 / 建选区 / 重发）都还在会话层。
  *
  * 几个真机细节原样保留，别"优化"掉：
- * - 背板点击有 400 ms 静默窗：长按抬手后浏览器会补一次 click，打在背板上会把刚
- *   打开的菜单立刻关掉；
+ * - 长按抬手补发的 click 可能落在背板或菜单项上，两处都要拦截；
  * - 「选择文字」要先关菜单再建选区，否则系统的手柄一起被关掉；
  * - 过程行（`row` 存在）与普通气泡（`row` 不存在）的菜单项不同，不能合并。
  */
-import type { MutableRefObject } from 'react'
-import type { RenderMessage } from '../../../render/messages.ts'
-import { PromptDialog } from '../../../components/dialog.tsx'
+import { useRef, useState, type MouseEvent, type MutableRefObject } from 'react'
+import type { MessageCtxMenuState } from '../../../ctx-menu.ts'
+import { Overlay } from '../../../ui/overlay.tsx'
+import { newRequestId } from '../../../data/session.ts'
 import { Button } from '../../../ui/primitives.tsx'
 
-/** 长按落在哪一行、以及那一刻的定位信息。 */
-export interface MessageCtxMenuState {
-  x: number
-  y: number
-  text: string
-  raw?: string
-  /** Message kind drives the message-specific actions (edit for user). */
-  kind?: RenderMessage['kind']
-  messageId?: string
-  /** 长按落在过程行上：这一行的标题/摘要/状态与命令原文，行级操作用。 */
-  row?: { title: string; summary: string; state: string; command?: string }
-  /** 被长按的元素：「选择文字」用它决定在哪一块上建选区。 */
-  target?: Element
-  /** 当前选区里有字（有选区时菜单只留"复制选中内容"）。 */
-  selected?: string
-}
+export type { MessageCtxMenuState } from '../../../ctx-menu.ts'
 
 export interface MessageMenuProps {
   menu: MessageCtxMenuState | undefined
-  /** 菜单打开的时刻：长按抬手后浏览器还会补一次 click，它会打在背板上把菜单立刻关掉。 */
+  /** 菜单打开的时刻，区分连续打开的菜单。 */
   openedAtRef: MutableRefObject<number>
   onClose: () => void
   /** 复制一段文字并弹一句回执。 */
@@ -48,27 +33,38 @@ export interface MessageMenuProps {
   /** 正在编辑的消息（undefined 时面板不渲染）。 */
   edit: { messageId: string; text: string } | undefined
   onCancelEdit: () => void
-  onConfirmEdit: (value: string) => void
+  onConfirmEdit: (value: string, requestId: string) => Promise<void>
 }
 
 export function MessageMenu(props: MessageMenuProps) {
   const { menu, openedAtRef, onClose, onCopy, onShare, onQuote, onSelectText, onEdit, edit, onCancelEdit, onConfirmEdit } = props
+  // 长按从消息行开始，抬手生成的 click 可能直接命中覆盖手指的「复制」等按钮。
+  // 只接受本次菜单打开后开始的手势。键盘与辅助技术触发的 click 没有按下事件。
+  const pressedAt = useRef<number | undefined>(undefined)
+  const gesture = {
+    onPointerDownCapture: () => { pressedAt.current = openedAtRef.current },
+    onPointerCancelCapture: () => { pressedAt.current = undefined },
+    onClickCapture: (event: MouseEvent) => {
+      const startedHere = pressedAt.current === openedAtRef.current
+      pressedAt.current = undefined
+      if (startedHere || event.detail === 0) return
+      event.preventDefault()
+      event.stopPropagation()
+    },
+  }
   return (
     <>
       {menu !== undefined && (
         <>
           <div
             className="ctx-backdrop"
-            onClick={() => {
-              // 长按抬手后浏览器会补一次 click：它打在背板上，会把刚打开的菜单
-              // 立刻关掉（真机/模拟器都复现）。刚打开的这一小段窗口内忽略。
-              if (Date.now() - openedAtRef.current < 400) return
-              onClose()
-            }}
+            {...gesture}
+            onClick={onClose}
             onContextMenu={(event) => { event.preventDefault(); onClose() }}
           />
           <div
             className="ctx-menu"
+            {...gesture}
             role="menu"
             aria-label="消息操作"
             style={{ left: menu.x, top: menu.y }}
@@ -191,14 +187,43 @@ export function MessageMenu(props: MessageMenuProps) {
         </>
       )}
       {edit !== undefined && (
-        <PromptDialog
-          title="编辑并重新发送"
-          initial={edit.text}
-          confirmLabel="发送"
-          onCancel={onCancelEdit}
-          onConfirm={onConfirmEdit}
-        />
+        <RevisionEditor key={edit.messageId} initial={edit.text} cancel={onCancelEdit} send={onConfirmEdit} />
       )}
     </>
+  )
+}
+
+/** Preserve the exact text and one idempotency key until this revision is accepted. */
+function RevisionEditor({ initial, cancel, send }: {
+  initial: string
+  cancel: () => void
+  send: MessageMenuProps['onConfirmEdit']
+}) {
+  const [text, setText] = useState(initial)
+  const [busy, setBusy] = useState(false)
+  const attempt = useRef<{ text: string; id: string; pending: boolean } | undefined>(undefined)
+  const close = () => { if (!attempt.current?.pending) cancel() }
+  const submit = async () => {
+    if (!text.trim() || attempt.current?.pending) return
+    const id = attempt.current?.text === text ? attempt.current.id : newRequestId()
+    attempt.current = { text, id, pending: true }
+    setBusy(true)
+    try { await send(text, id) } finally {
+      attempt.current.pending = false
+      setBusy(false)
+    }
+  }
+  return (
+    <Overlay title="编辑并重新发送" onClose={close} scrimClassName="dialog-backdrop" panelClassName="dialog">
+      <h2 className="dialog-title">编辑并重新发送</h2>
+      <textarea className="dialog-input" aria-label="编辑并重新发送" rows={6} value={text} readOnly={busy}
+        onChange={event => { setText(event.target.value) }} />
+      <div className="dialog-actions">
+        <Button className="dialog-btn" disabled={busy} onClick={close}>取消</Button>
+        <Button className="dialog-btn dialog-btn-primary" disabled={busy || !text.trim()} onClick={() => { void submit() }}>
+          {busy ? '发送中…' : '发送'}
+        </Button>
+      </div>
+    </Overlay>
   )
 }

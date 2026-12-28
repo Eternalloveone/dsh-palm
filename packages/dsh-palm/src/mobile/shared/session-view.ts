@@ -1,11 +1,3 @@
-/**
- * 会话行模型（列表页与聊天页共用的同一份）。
- *
- * S5b 从 `views/App.tsx` 搬出：`list-persist`（缓存层）只需要这个类型，却因为它在
- * App 里而被迫 import App —— 那条边正是「App → 视图 → App」大环的一段。搬进
- * `shared/` 之后，缓存层只依赖 shared，环才断得干净。
- */
-
 /** The session-list row model (list + chat share it). */
 export interface SessionView {
   sessionId: string
@@ -66,4 +58,10 @@ export function toSessionView(item: {
     running: item.running,
     blank: item.blank,
   }
+}
+
+/** Keep real titles and drafts intact. Avoid using private message text for unnamed history. */
+export function displaySessionTitle(row: SessionView, title = row.title): string {
+  if (row.blank || !row.sessionId || (title.trim() && title !== '新会话')) return title
+  return '会话 ' + row.sessionId.replace(/^session-/, '').slice(-8)
 }

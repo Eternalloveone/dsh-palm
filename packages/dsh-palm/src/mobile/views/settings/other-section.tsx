@@ -47,7 +47,7 @@ export function OtherSection({
         <SettingsRow
           icon={<InfoIcon />}
           title="关于"
-          desc={`掌上 DSH · 版本 ${pkg.version}${BUILD_HASH === undefined ? '' : ` · 构建 ${BUILD_HASH}`}`}
+          desc={`本版更新 · 版本 ${pkg.version}${BUILD_HASH === undefined ? '' : ` · 构建 ${BUILD_HASH}`}`}
           action={<RowChevron />}
           onClick={() => { setSheet('about') }}
         />

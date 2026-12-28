@@ -76,8 +76,8 @@ export function togglePinnedWorkspace(key: string): boolean {
   return pinned
 }
 
-/** 测试用：清空两份清单。 */
-export function clearPinsForTest(): void {
+/** 置顶列表包含会话标识和工作区绝对路径，随设备解绑清空。 */
+export function clearPins(): void {
   try {
     localStorage.removeItem(SESSIONS_KEY)
     localStorage.removeItem(WORKSPACES_KEY)

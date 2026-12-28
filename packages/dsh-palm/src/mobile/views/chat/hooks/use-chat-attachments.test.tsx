@@ -43,6 +43,56 @@ afterEach(() => {
 })
 
 describe('useChatAttachments', () => {
+  it('图片还在压缩时也要阻止提前发送', async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof compressImageFile>>>()
+    compressMock.mockReturnValueOnce(pending.promise)
+    render(<Harness />)
+    act(() => api?.addImage(file('p.png')))
+    expect(api?.uploadingFiles).toBe(1)
+    await act(async () => pending.resolve({ image: { dataUrl: 'ok' } as never, failed: false }))
+    expect(api?.uploadingFiles).toBe(0)
+  })
+
+  it('换会话后丢弃旧图片的压缩结果，新会话仍可加图', async () => {
+    const old = Promise.withResolvers<Awaited<ReturnType<typeof compressImageFile>>>()
+    compressMock.mockReturnValueOnce(old.promise)
+    const view = render(<Harness sessionId="a" />)
+    act(() => api?.addImage(file('old.png')))
+    view.rerender(<Harness sessionId="b" />)
+    await act(async () => old.resolve({ image: { dataUrl: 'old' } as never, failed: false }))
+    expect(api?.attachImages).toHaveLength(0)
+    await act(async () => api?.addImage(file('new.png')))
+    expect(api?.attachImages).toHaveLength(1)
+  })
+
+  it('同批压缩完成与同帧多次选文件都不能越过上限', async () => {
+    render(<Harness />)
+    await act(async () => {
+      for (let i = 0; i < 7; i++) api?.addImage(file('photo.png'))
+      for (let i = 0; i < 7; i++) api?.addFiles([file('note.txt')])
+    })
+    expect(api?.attachImages).toHaveLength(4)
+    expect(api?.attachFiles).toHaveLength(MAX_ATTACHED_FILES)
+    expect(uploadMock).toHaveBeenCalledTimes(MAX_ATTACHED_FILES)
+  })
+
+  it('旧上传结束不会放行仍在上传的新附件，离开时中止上传', async () => {
+    const a = Promise.withResolvers<Awaited<ReturnType<typeof uploadAttachment>>>()
+    const b = Promise.withResolvers<Awaited<ReturnType<typeof uploadAttachment>>>()
+    uploadMock.mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise)
+    const view = render(<Harness sessionId="a" />)
+    await act(async () => api?.addFiles([file('a.bin')]))
+    const aSignal = uploadMock.mock.calls[0]![2]
+    view.rerender(<Harness sessionId="b" />)
+    await act(async () => api?.addFiles([file('b.bin')]))
+    await act(async () => a.resolve({ receiptId: 'a', name: 'a.bin', bytes: 3 }))
+    expect(api?.uploadingFiles).toBe(1)
+    expect(aSignal?.aborted).toBe(true)
+    view.unmount()
+    expect(uploadMock.mock.calls[1]![2]?.aborted).toBe(true)
+    b.resolve({ receiptId: 'b', name: 'b.bin', bytes: 3 })
+  })
+
   it('appends a compressed image and refuses past the image cap', async () => {
     render(<Harness />)
     await act(async () => { api?.addImage(file('p.png')) })

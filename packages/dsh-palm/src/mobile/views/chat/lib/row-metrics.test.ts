@@ -5,6 +5,24 @@ const keys = (list: readonly string[]) => (index: number) => list[index]
 const flat = (height: number) => (_index: number) => height
 
 describe('行高账本', () => {
+  it('uses only the certified suffix and the changed height range for a 4000-row stream', () => {
+    let keysRead = 0, estimates = 0
+    const key = (i: number) => { keysRead++; return 'm' + i }
+    const metrics = createRowMetrics(() => () => { estimates++; return 40 })
+    metrics.setRows(4000, key)
+    expect(metrics.totalHeight()).toBe(160000)
+    keysRead = estimates = 0
+    metrics.setRows(4001, key, 3999)
+    expect(metrics.totalHeight()).toBe(160040)
+    metrics.record('m3999', 80)
+    expect(metrics.totalHeight()).toBe(160080)
+    expect(metrics.indexAt(160041)).toBe(4000)
+    expect(keysRead).toBeLessThanOrEqual(2)
+    expect(estimates).toBeLessThanOrEqual(4)
+    metrics.reset()
+    expect(metrics.record('m3999', 80).changed).toBe(false)
+  })
+
   it('没测到就按估值累加', () => {
     const metrics = createRowMetrics(() => flat(100))
     metrics.setRows(3, keys(['a', 'b', 'c']))

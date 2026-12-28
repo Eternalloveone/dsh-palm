@@ -13,7 +13,7 @@
  *   that opens a single model-and-permission panel.
  */
 
-import { APPROVAL_ARGS_LIMIT, TURN_JUMP_MAX_PAGES, JUMP_PAGE_ROWS, MODELS_EXTRAS_GRACE_MS, MIN_CACHE_TAIL_ROWS, SLOW_NETWORK_CACHE_MS, OFFLINE_PROBE_MS, OFFLINE_PROBE_TIMEOUT_MS, CARD_SYNC_COOLDOWN_MS, TURN_CLOCK_THRESHOLD_MS, FOCUS_MAX_PAGES, LOST_ECHO_QUIET_MS } from './chat/lib/chat-constants.ts'
+import { APPROVAL_ARGS_LIMIT, TURN_JUMP_MAX_PAGES, JUMP_PAGE_ROWS, MODELS_EXTRAS_GRACE_MS, MIN_CACHE_TAIL_ROWS, SLOW_NETWORK_CACHE_MS, OFFLINE_PROBE_MS, OFFLINE_PROBE_TIMEOUT_MS, TURN_CLOCK_THRESHOLD_MS, FOCUS_MAX_PAGES } from './chat/lib/chat-constants.ts'
 import { useChatComposerState, useChatReading, useChatSearch, useChatUi } from './chat/state/chat-machine.ts'
 import { useChatSessionLifecycle } from './chat/hooks/use-chat-session-lifecycle.ts'
 import { useNativeSelection } from './chat/hooks/use-chat-subscriptions.ts'
@@ -31,10 +31,14 @@ import { useSearchPrefill } from './chat/hooks/use-search-prefill.ts'
 import { useInboxPoll } from './chat/hooks/use-inbox-poll.ts'
 import { useMessageMenuDismiss } from './chat/hooks/use-message-menu-dismiss.ts'
 import { useCardRecoveryReset } from './chat/hooks/use-card-recovery-reset.ts'
+import { useChatCardRecovery } from './chat/hooks/use-chat-card-recovery.ts'
+import { useChatEntryTrace } from './chat/hooks/use-chat-entry-trace.ts'
+import { useLiveProcess, useTurnClock } from './chat/hooks/use-live-process.ts'
+import { useChatTranscript } from './chat/hooks/use-chat-transcript.ts'
 import { useCardDomProbe } from './chat/hooks/use-card-dom-probe.ts'
 import { ChatOverlays } from './chat/components/chat-overlays.tsx'
 export { OFFLINE_PROBE_MS, OFFLINE_PROBE_TIMEOUT_MS, CARD_SYNC_COOLDOWN_MS, TURN_CLOCK_THRESHOLD_MS, FOCUS_MAX_PAGES } from './chat/lib/chat-constants.ts'
-import { REPORT_FALLBACK_MAX_PAGES, REPORT_FALLBACK_PAGE_MESSAGES, REPORT_RECOVERY_WINDOW_TURNS, loadTurnReportRows, reportCardDiagnostic } from './chat/lib/chat-turn-report.ts'
+import { loadTurnReportRows, reportCardDiagnostic } from './chat/lib/chat-turn-report.ts'
 import { useChatExport } from './chat/hooks/use-chat-export.ts'
 import { useQueueActions } from './chat/hooks/use-queue-actions.ts'
 import { useChatInbox } from './chat/hooks/use-chat-inbox.ts'
@@ -61,49 +65,49 @@ import { useChatSelector, useChatSessionStore } from '../runtime/chat/use-chat-s
 import { useSessionPending } from '../runtime/chat/use-pending-store.ts'
 import { loadChatPage, type ChatPageResult } from '../data/chat-page.ts'
 import { createStreamState } from './chat/state/stream-state.ts'
-import type { SessionView } from '../shared/session-view.ts'
+import { displaySessionTitle, type SessionView } from '../shared/session-view.ts'
 import { removeDraft } from '../session/list-persist.ts'
 import { locateIntentFor, keepLocateIntentAlive } from '../session/locate-intent.ts'
 import { usePageVisible } from '../stream/foreground.ts'
 import { useLiveClock } from '../platform/live-clock.ts'
 import { useHostClock } from './chat/hooks/use-host-clock.ts'
 import { formatDuration, isRowRunning } from '../render/process-rows.ts'
-import { CTX_MENU_WIDTH, placeCtxMenu } from '../ctx-menu.ts'
-import { createScopedStore, recallTurnReports, rememberChatSnapshot, rememberTurnReports } from '../session/chat-snapshot.ts'
-import { noteChatFrame } from '../session/chat-sync-ledger.ts'
-import { normalizeInsertText } from '../session/insert-queue.ts'
-import { isUsableCachedPage, loadCachedHistory, saveCachedHistory } from '../session/history-cache.ts'
+import { placeMessageMenu, type MessageCtxMenuState } from '../ctx-menu.ts'
+import { rememberChatSnapshot, rememberTurnReports } from '../session/chat-snapshot.ts'
+import { saveCachedHistory } from '../session/history-cache.ts'
+import { readCachedTail } from '../session/cached-tail.ts'
+import { disconnectedTail } from '../session/history-continuity.ts'
+import { RpcCallError } from '../platform/rpc.ts'
 import { errorText, staleHostHint } from '../shared/error-text.ts'
-import { cancelSession, history, prompt, sendCommand } from '../data/session.ts'
-import { fetchMobilePreferences, models, selectModel, listCommands } from '../data/settings.ts'
+import { cancelSession, prompt, sendCommand } from '../data/session.ts'
+import { fetchMobilePreferences, models, selectModel } from '../data/settings.ts'
 import type { SessionModels } from '../../api-proxy-types'
-import type { CommandDescriptor, MobileGoalAction, PendingApproval } from '../api.ts'
-import { completedTurns, hasVisibleChatRows, renderRows, missingTurnReports, EventFolder, foldEvents, mergeTurnReports, type RenderMessage, type TodoSnapshot, type WireEvent } from '../render/messages.ts'
+import type { MobileGoalAction, PendingApproval } from '../api.ts'
+import { hasVisibleChatRows, renderRows, EventFolder, type RenderMessage, type TodoSnapshot } from '../render/messages.ts'
 /** renderRows 的实现已移到 messages.ts（会话 hook 共用）；保留导出供既有测试导入。 */
 export { renderRows }
-import { reportError, reportPerf, reportProbe } from '../data/diag.ts'
+import { reportPerf, reportProbe } from '../data/diag.ts'
 import { noteSeqDomain } from '../render/seq-domain.ts'
 import { ledgerSnapshot, recordFrame, resetFrameLedger } from './chat/state/frame-ledger.ts'
 import { FOLLOW_THRESHOLD_PX, mayAutoPin } from '../stream/scroll-machine.ts'
 import { useStickToBottom } from '../ui/hooks/use-stick-to-bottom.ts'
 import { usePendingPoll } from './chat/hooks/use-pending-poll.ts'
-import { initialSnapshotRows, OPEN_HISTORY_MAX_PAGES, OPEN_HISTORY_TARGET_ROWS, useChatHistory } from './chat/hooks/use-chat-history.ts'
+import { initialSnapshotRows, useChatHistory } from './chat/hooks/use-chat-history.ts'
+import { extendChatEntry, readChatEntry, restoreTurnCards } from './chat/lib/chat-entry.ts'
 import { useChatSession } from './chat/hooks/use-chat-session.ts'
-import { newestFoldTurn } from './chat/state/stream-state.ts'
 import { useChatStream } from './chat/hooks/use-chat-stream.ts'
 import { useChatAttachments } from './chat/hooks/use-chat-attachments.ts'
 import { useChatVoice } from './chat/hooks/use-chat-voice.ts'
-import { type MessageCtxMenuState } from './chat/components/message-menu.tsx'
 import { ComposerMeta } from './chat/components/composer-meta.tsx'
-import { OfflineBanner } from './chat/components/offline-banner.tsx'
+import { OfflineBanner, OutboxReview, OtherReviews } from './chat/components/offline-banner.tsx'
 import { ChatHeader, ChatSearchBar } from './chat/components/chat-header.tsx'
 import { ChatEmptyView } from './chat/components/chat-empty.tsx'
 import { alignHitIndex, normalizeSearchHits, rowCoversSeq, rowHasTerm, rowIndexOfHit as searchRowIndexOfHit, rowRendersAnyText, type SearchHit } from './chat/lib/chat-search-match.ts'
-import { localSearchHits, olderHitIndex } from './chat/lib/local-search-hits.ts'
 import { ChatAttentionPanels } from './chat/components/chat-attention-panels.tsx'
 import { JumpControls } from './chat/components/scroll-controls.tsx'
 import type { ModelPickerCatalog } from './chat/lib/tool-labels.ts'
-import { subscribeDraft, useChatDraftController } from './chat/hooks/use-chat-draft.ts'
+import { useCommands } from '../commands/use-commands.ts'
+import { useChatDraftController } from './chat/hooks/use-chat-draft.ts'
 import { ComposerSection } from './chat/components/composer-section.tsx'
 import { useLongPress } from '../ui/hooks/use-long-press.ts'
 import { useKeyboardInset } from '../ui/hooks/use-keyboard-inset.ts'
@@ -114,51 +118,36 @@ import { ChatRows } from './chat/components/chat-rows.tsx'
 
 import { SessionHud } from '../components/session-hud.tsx'
 import { saveChatCache, type CachedRow } from '../session/chat-cache.ts'
-import {
-  barsSignature,
-  createSessionStatus,
-  describeBars,
-  sessionStatusReducer,
-  sweepExpired,
-  type BarsView,
-  type SessionStatus,
-  type StatusEvent,
-} from '../stream/session-status.ts'
+import { useChatStatus } from './chat/hooks/use-chat-status.ts'
 import { perfMark } from '../platform/perf.ts'
 import { answeredQuestionsFor, noteAnsweredQuestion } from '../session/question-batches.ts'
 import { answeredApprovalsFor, noteAnsweredApproval } from '../session/approval-batches.ts'
-import { collectDeliveries, latestDeliveryOf, mergeDeliveries, type DeliveryRecord } from '../session/deliveries.ts'
 
-import { clampAnchorToOwnTurn, lastUserMessageAt, newestTurnAnchor } from './chat/lib/turn-anchor.ts'
 
 import { FinishedElsewhereBar, RunBadge, RunStatusSheet, runBadgeBits } from '../render/run-status.tsx'
 import { copyText, openFilePath, shareText } from '../render/code-actions.ts'
 import { MuxClient } from '../stream/mux.ts'
 import { getAutoScroll, subscribeDisplayPrefs } from '../platform/display-prefs.ts'
 import { QueueCard } from './chat/components/queue-card.tsx'
-import { queueAuthoritative } from '../stream/session-store.ts'
 import { GoalBar } from '../components/goal-bar.tsx'
 import {
   GOAL_CLEAR_COMMAND, GOAL_EDIT_PREFIX, GOAL_PAUSE_COMMAND, GOAL_RESUME_COMMAND, goalEditCommand,
   parseGoalProjection, type MobileGoal,
 } from '../session/goal-projection.ts'
-import { applyQueueItems, claimQueueHead, rebaselineQueueView } from '../stream/session-store.ts'
+import { canResumeQueue, applyQueueItems, claimQueueHead, rebaselineQueueView } from '../stream/session-store.ts'
 import { goalAction, goalOf, searchSessions } from '../data/session.ts'
 import { reportConnectivity } from '../platform/rpc.ts'
 import { voiceSupported } from '../platform/voice-input.ts'
 import { toast } from '../components/toast.tsx'
 import { useToastLift } from '../components/toast-lift.ts'
-import { forgetQueuedEcho, lostQueuedEchoes, markQueuedEchoSeen, normalizeEchoText, readQueuedEchoes } from '../session/queued-echo.ts'
+import { QueuedRecovery } from './chat/components/queued-recovery.tsx'
 import { approvalPreviewText } from '../session/approval-preview.ts'
 import { type TurnDeliveryFacts } from '../render/message-row.tsx'
 import { PermissionConfirmSheet, PlusSheet, type PermissionSelectValue } from '../components/sheets.tsx'
 import { parseProjections, projectionValues, pullProjections } from './chat/state/projections.ts'
 import type { PointerEvent as ReactPointerEvent } from 'react'
-import { deriveStatusFrame, feedStatusFrame } from '../stream/status-feed.ts'
 import { createSearchLocateStore } from './chat/state/search-locate-store.ts'
 import { isRowSettled } from './chat/lib/row-phase.ts'
-import { turnReportsToRecover } from './chat/lib/card-recovery.ts'
-import { projectReading } from './chat/lib/reading-projection.ts'
 import { mergeTurnEntries, parseTurnOutline, localTurnEntries, readingTurnAt, scrubTurnIndex, seqRowIndex, turnPromptRowIndex, turnRowIndex, type TurnEntry } from '../session/turn-outline.ts'
 import { collectArtifacts, type ArtifactTurn } from '../session/artifacts.ts'
 import { TurnScrubber } from '../components/turn-scrubber.tsx'
@@ -174,6 +163,7 @@ import type { HostBridge } from '../kernels/host-bridge.ts'
 
 /** Props for the chat view. */
 export interface ChatViewProps {
+  hostUnavailable?: boolean
   session: SessionView
   /** 空会话首屏：没有会话可开，同一个 ChatView 渲染空态（不跑会话逻辑）。 */
   empty?: boolean
@@ -247,6 +237,7 @@ export interface ChatViewProps {
   /** 更多菜单里的「设置」；不给就不画那一项。*/
   onOpenSettings?: (() => void) | undefined
   /** 空会话首屏发送第一句：App 建会话、投递并切到真正的话页。 */
+  emptyDraftKey?: string | undefined
   onStartSession?: ((text: string) => Promise<void> | void) | undefined
   /** 打开审批详情独立页（P6 ④ 屏）；不给就不显示入口。 */
   onOpenApproval?: ((approval: PendingApproval, preview?: string, argsText?: string) => void) | undefined
@@ -254,35 +245,13 @@ export interface ChatViewProps {
   onOpenSubagent?: ((node: SubagentFlatNode) => void) | undefined
 }
 
-/* ── long sessions：已载入的行全渲染 ────────────────────────────────────
-   这里原来是"行窗格 + 估高 spacer"的虚拟化：超过阈值只渲染滚动位置附近的行，
-   上下用估算高度撑开。落点于是全是估出来的 —— 跳轮次永远差一截（真机「定位
-   不到正确的位置上」）。
-
-   现在照桌面的做法：**已载入的行全部渲染**，不可见行的布局/绘制交给 CSS 的
-   content-visibility（浏览器会记住它自己布局过的真实高度，不是我们的估算）。
-   未载入的更早历史只由一条固定高的「加载更早」按钮代表：它的高度是样式常数，
-   所以"翻页之后目标轮就在顶部"可以直接写成 scrollTop = 0，全程不做高度估算。
+// ChatRows 窗口只挂载正文的一段，定位和历史翻页以稳定的行标识校准视口。
 /** Older pages paged for a focus-locate before giving up (bounded IO). */
 // Search can scan deep history (mobile-api SEARCH_MESSAGES_PAGES). Keep locate
 // paging bounded, but large enough to reach any result that search can return.
 
-/** 刚发出去、还没被宿主回执认领的那条用户消息（幽灵行）。 */
-export interface OutgoingFlight {
-  id: string
-  text: string
-  at: number
-  /** 宿主回执（`session.prompt` ack）的时刻：它是"已接单"的权威事实，与模型何时开始无关。 */
-  acceptedAt?: number
-  /** 幽灵行本身超时（宿主那条用户行迟迟不来）：停画它，但等待态还要继续。 */
-  ghostExpired?: boolean
-  /** 等待态已过防闪阈值（回执后 300ms）——短于它的等待不显示，避免一闪而过。 */
-  awaitingReady?: boolean
-}
-
-import {
-  AWAITING_TTL_MS, OUTGOING_TTL_MS, SEND_ECHO_GRACE_MS, hasModelOutput,
-} from './chat/lib/outgoing-flight.ts'
+import { useOutgoingFlight } from './chat/hooks/use-outgoing-flight.ts'
+export type { OutgoingFlight } from './chat/hooks/use-outgoing-flight.ts'
 
 /**
  * Render one session's chat.
@@ -293,6 +262,7 @@ export function ChatView(props: ChatViewProps) {
   if (props.empty === true) {
     return (
       <ChatEmptyView
+        key={props.emptyDraftKey} draftKey={props.emptyDraftKey}
         title={props.session.title}
         {...(props.workspaceName === undefined ? {} : { workspaceName: props.workspaceName })}
         onOpenDrawer={props.onOpenDrawer === undefined ? undefined : () => { props.onOpenDrawer?.([]) }}
@@ -305,7 +275,7 @@ export function ChatView(props: ChatViewProps) {
 }
 
 function ChatSessionView({
-  session,  workspaceName,
+  session, workspaceName, hostUnavailable = false,
   mux,  bridge,
   onBack,
   showToolCalls,
@@ -357,66 +327,8 @@ function ChatSessionView({
     getOpenTurn: () => openTurnRef.current,
   })
   const messages = chatSession.rows
-  /**
-   * 交付账本（见 `session/deliveries.ts`）：以 **turn 号**为身份、**只追加不回退**。
-   * 渲染期就地合并（不是 state + effect）：卡必须和正文同一次提交落地，否则又是一帧
-   * 「先正文、后卡片」的闪。
-   *
-   * **按会话分槽**（真机 2026-11-14 19:52，新建会话里挂着上一场的卡）：这里是渲染期写
-   * ref，而 React 允许丢掉一次渲染的结果、ref 的写入却留下来 —— 单槽账本于是可能被
-   * "别人的那一场"污染。分槽之后，写入只落在它自己那一场，跨会话串味结构上不成立。
-   */
-  const [ledgers] = useState(() => createScopedStore<DeliveryRecord[]>(8))
-  const deliveries = useMemo(() => {
-    const previous = ledgers.get(session.sessionId) ?? []
-    if (messages.length === 0) return previous
-    const merged = mergeDeliveries(previous, collectDeliveries(session.sessionId, messages))
-    ledgers.set(session.sessionId, merged)
-    return merged
-  }, [messages, session.sessionId, ledgers])
-  /** 账本里最新一条"值得看"的交付（只认本场）；卡只认它，行怎么重排都不影响。 */
-  const delivery = latestDeliveryOf(deliveries, session.sessionId)
-  /**
-   * 实机逐帧诊断（2026-11-13 第二版）：150ms 一帧，10 秒一次上传。
-   *
-   * 带上 bundle 文件名 + 骨架/空态标记 + 视口高度；用来回答"进入会话的头两秒屏幕上
-   * 到底是什么"，而不是靠桌面浏览器推演。
-   */
-  useEffect(() => {
-    const frames: Array<Record<string, unknown>> = []
-    const started = performance.now()
-    // ChatView 是动态 import 的 chunk，不在 <script src> 里：改查 resource timing。
-    const bundle = (performance.getEntriesByType('resource') as PerformanceResourceTiming[])
-      .map(entry => entry.name)
-      .find(name => name.includes('ChatView-')) ?? ''
-    const timer = window.setInterval(() => {
-      const scroll = document.querySelector('.chat-scroll')
-      frames.push({
-        t: Math.round(performance.now() - started),
-        rows: document.querySelectorAll('.chat-scroll > *').length,
-        cards: document.querySelectorAll('.chat-turn-tail').length,
-        bodies: document.querySelectorAll('.chat-md-body').length,
-        skeleton: document.querySelector('[data-skeleton]') !== null,
-        typing: document.querySelector('.chat-typing') !== null,
-        h: scroll === null ? 0 : scroll.scrollHeight,
-        top: scroll === null ? 0 : Math.round(scroll.scrollTop),
-        vh: scroll === null ? 0 : scroll.clientHeight,
-      })
-    }, 150)
-    const stop = window.setTimeout(() => {
-      window.clearInterval(timer)
-      if (frames.length === 0) return
-      void reportPerf({
-        stamps: [{ at: Date.now(), label: 'entry-trace-v2' }],
-        diagnostic: 'entry-trace-v2',
-        sessionId: session.sessionId,
-        bundle,
-        frames,
-      }, 'entry-trace-v2').catch(() => undefined)
-    }, 10_000)
-    return () => { window.clearInterval(timer); window.clearTimeout(stop) }
-  }, [session.sessionId])
-
+  const { cardRecoveryRef, liveClosedTurnsRef } = useCardRecoveryReset(session.sessionId)
+  useChatEntryTrace(session.sessionId, messages)
 
   /**
    * 这个会话"有没有消息"的证据。
@@ -438,53 +350,34 @@ function ChatSessionView({
   // App's observe effect; returning resyncs them).
   const foreground = usePageVisible()
 
-  /** 宿主最近返回的那一页原始行：定位要用它比对，不要用屏幕上合并过的列表。
-   *  合并过的列表把相邻几页的行混在一起，文本匹配会先撞到一段只有几十字的相邻
-   *  行上（真机：跳到一个空白的短行，明明搜索命中的正文就在附近）。
-   *  一次点击会连着翻好几页（auto-extend 链），只存最后那一页会漏掉命中所在的页，
-   *  所以这里攒住最近几页的行。 */
+  /** 定位按宿主原始行比对，保留最近几页。 */
   const rememberRawPage = (rows: readonly RenderMessage[]): void => {
+    if (rows.length >= 400) { rawPageRef.current = rows.slice(0, 400); return }
     const seen = new Set(rows.map(row => row.id))
-    const kept = rawPageRef.current.filter(row => !seen.has(row.id))
-    rawPageRef.current = [...rows, ...kept].slice(0, 400)
+    rawPageRef.current = [...rows, ...rawPageRef.current.filter(row => !seen.has(row.id))].slice(0, 400)
   }
 
-  const applyMessages = (rows: RenderMessage[], options: { allowGuessedTails?: boolean } = {}): void => {
-    // 有行就置位：断言"提交过行"与"这些行"在同一次 React 更新里，
-    // 所以不会出现"已判空、行还在路上"的中间帧。
-    if (rows.length > 0) setEntryAnswered(true)
-    // 存**宿主那一页原始行**（不是渲染后的行）：两套 id 体系一致，恢复后再合并
-    // 不会重复。曾经存渲染行，结果长会话二次进入时同一轮被画两遍（13 处重复 id）。
-    saveChatCache(session.sessionId, rows as unknown as CachedRow[])
-    // 换列表时把已经画出来的「本轮产出」带走：页自己不带报告行，换一次卡片就闪没
-    // 一次（真机：「点进会话，卡片突然又消失了」）。
-    // 页更权威但更穷（参数被剥、不带报告行）：同身份的行取两边并集，别把屏幕上
-    // 更全的那份换成残缺版 —— 真机「拉历史的时候闪一下」就是这一步造成的。
-    rememberRawPage(rows)
-    commitRows(rows, options)
+  // Never renew a disk entry's TTL just because it was viewed. During streaming,
+  // checkpoint at most once per second, then persist the settled response immediately.
+  const lastCheckpoint = useSessionRef<number | undefined>(session.sessionId, undefined)
+  const previewTail = useSessionRef<{ rows: readonly RenderMessage[]; maxSeq: number } | undefined>(session.sessionId, undefined)
+  const applyMessages = (rows: RenderMessage[], options: { allowGuessedTails?: boolean; fromDisk?: boolean; live?: boolean } = {}): void => {
+    if (rows.length > 0 && !entryAnswered) setEntryAnswered(true)
+    const preview = previewTail.current
+    previewTail.current = undefined
+    const replace = preview !== undefined && disconnectedTail(preview.rows, preview.maxSeq, rows)
+    if (replace) rawPageRef.current = []
+    if (!options.fromDisk) {
+      const now = Date.now()
+      const last = lastCheckpoint.current
+      if (!rows.at(-1)?.pending || last === undefined || now < last || now - last >= 1000) {
+        saveChatCache(session.sessionId, rows as unknown as CachedRow[], now)
+        lastCheckpoint.current = now
+      }
+    }
+    if (!options.live) rememberRawPage(rows)
+    commitRows(rows, replace ? { ...options, merge: false } : options)
   }
-
-  /**
-   * 列表的**唯一**提交入口。
-   *
-   * 约定（三条，都是踩过坑换来的）：
-   *  1. 一切内容变化都经过这里，不要各处直接 `setMessages` —— 否则「折叠 → 补卡 → 合并」
-   *     这三步总有地方漏做，真机上就是重复的过程条、凭空的卡片、正文往回缩。
-   *  2. 合并用并集（`preferRicherRows`）：页常常比屏幕上的那份更穷（参数被剥、不带报告行），
-   *     同身份的行取两边更全的那份，绝不把完整版换成残缺版。
-   *  3. 交付卡要先 `keepTurnReports`：新一页里没有上一轮的报告行，但卡不能跟着消失。
-   *
-   * @param rows - 这一拍要展示的行（可以直接给「相对上一份」的函数）。
-   * @param options.merge - 与当前列表做并集（默认 true）；false 表示整份替换。
-   * @param options.allowGuessedTails - 允许按工具行「猜」交付卡（历史页传 false）。
-   */
-  /** 现场调试钩子：地址带 `?debug=1` 时把当前渲染的行挂到 window 上（卡/过程条重复时取原始 rows 看）。 */
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-    if (!new URLSearchParams(window.location.search).has('debug')) return
-    ;(window as unknown as { __palmRows?: unknown }).__palmRows = messages
-  }, [messages])
-
   const commitRows = chatSession.commitRows
   // 分页历史：取页/缓存/在飞合并/链式补页在 use-chat-history 里；折叠与锚点在这里。
   const pager = useChatHistory({
@@ -497,7 +390,8 @@ function ChatSessionView({
     },
     getFirstRow: () => stream.folder?.snapshot()[0] ?? messages[0],
     loadedRowCount: () => stream.folder?.snapshot().length ?? messages.length,
-    preparePage: (page) => prepareOlderPage(page, {
+    preparePage: (page, signal) => prepareOlderPage(page, {
+      signal,
       sessionId: session.sessionId,
       rememberRawPage,
       cardRecovery: cardRecoveryRef.current,
@@ -509,11 +403,7 @@ function ChatSessionView({
       commitRows,
       applyRows: applyMessages,
     }),
-    // `olderLoading` 只驱动"加载更早"的按钮文案。
-    // `setLoading` 是"整页装载"的既有信号，hydrated（状态条/交付卡的结论资格）依赖它 ——
-    // 但**只在屏幕上已经有行时**才让它落定：首屏为了"一次成型"会等铺开链，
-    // 这期间翻页收尾若把 phase 判成 ready，就会画一帧「还没有消息」。
-    // 真机探针实证：phase=ready 且 rows=0 的那一帧（1919ms）就是它。
+    // 历史翻页不能在第一条可见消息前结束全页加载状态。
     onLoading: (loading) => {
       setOlderLoading(loading)
       if (!loading && messagesRef.current.length === 0) return
@@ -529,12 +419,12 @@ function ChatSessionView({
   const [olderLoading, setOlderLoading] = useState(false)
   // 每次列表变了就把"这一场当前画的样子"记进内存快照，供下次进会话第一帧直接铺。
   useEffect(() => {
-    rememberChatSnapshot(session.sessionId, messages, hasOlder)
+    if (!pager.gaps.length) rememberChatSnapshot(session.sessionId, messages, hasOlder)
     // 进会话时列表是**分段长出来**的（缓存 → 尾页 → 自动补页链），而补拍窗口只有 1.5 秒。
     // 后到的补页把高度再拉长一次，落点就停在半路 —— 真机「刚进会话没跳到最末尾」。
     // 只在「进会话 8 秒内」补，且由滚动状态机自己判断读者有没有动手（maySettlePin）。
     if (Date.now() - openedAtRef.current < 8_000) settleBottomRef.current()
-  }, [session.sessionId, messages, hasOlder])
+  }, [session.sessionId, messages, hasOlder, pager.gaps])
   // Latest loadOlder (the tail-load effect's closure is stale by the time the
   // page lands); the auto-extend on open calls through this ref. Assigned
   // after the useCallback below (TDZ).
@@ -592,19 +482,6 @@ function ChatSessionView({
   const autoScroll = useSyncExternalStore(subscribeDisplayPrefs, getAutoScroll)
   const scrollHandle = useStickToBottom(session.sessionId, autoScroll)
   const { scrollRef, scrollTopRef, programmaticScrollRef, programmaticValueRef, programmaticAtRef, programmaticUntilRef, lastTouchAtRef, scrollStateRef, scrollEvent, scrollToTarget, gapPx, noteContentHeight, firstRowIdAbove, pinToRealBottom, scrollToBottom, settleBottomRef, settleBottomAfterCommit, lastScrollHeightRef } = scrollHandle
-  /**
-   * 会话状态机：三根条的**唯一判据**（不再是影子，渲染完全由它决定）。
-   *
-   * 迁移期曾用它做旁路对照（只比较、不改行为）；判据对齐后已接管渲染，
-   * 对照代码随之删除 —— 留着两套判据才是新隐患。
-   */
-  const shadowStatusRef = useSessionRef<SessionStatus>(session.sessionId, createSessionStatus)
-  /** 三根条「该显示什么」的唯一来源（来自 `session-status.ts` 的 `describeBars`）。 */
-  const [bars, setBars] = useSessionState<BarsView>(session.sessionId, () => describeBars(createSessionStatus(), Date.now()), { snapshotKey: 'bars' })
-  const barsSignatureRef = useSessionRef(session.sessionId, '')
-  const shadowEvent = useCallback((event: StatusEvent): void => {
-    shadowStatusRef.current = sessionStatusReducer(shadowStatusRef.current, event)
-  }, [])
   // The bottom gap at the USER's last gesture (recorded on every scroll
   // event). Passive content growth — a pending message finalizing into
   // taller markdown, an appended reply — changes scrollHeight without firing
@@ -650,10 +527,6 @@ function ChatSessionView({
   /** 输入框元素句柄：认领命令后把焦点移到参数区。 */
   const composerRef = useRef<HTMLTextAreaElement | null>(null)
 
-  /** Host slash-command directory (fetched lazily when the + menu opens). */
-  const [commands, setCommands] = useSessionState<CommandDescriptor[] | undefined>(session.sessionId, undefined)
-  /** 上一次拉命令目录的时刻：失败后 3 秒内不重复打宿主。 */
-  const commandFetchAtRef = useSessionRef(session.sessionId, 0)
   /** Quoted message (context bar above the composer; sent as a blockquote preamble). */
   const [quoted, setQuoted] = useSessionState<string | undefined>(session.sessionId, undefined)
   /** True while the chat is mounted; guards async voice callbacks after unmount. */
@@ -663,28 +536,19 @@ function ChatSessionView({
   /** Pinch-zoom state for code blocks (one active gesture at a time). */
   const pinchRef = useRef<{ block: HTMLElement; dist0: number; scale0: number } | undefined>(undefined)
 
-  /**
-   * 缓存 = **屏幕稳定之后的完整画面**（含交付卡）。
-   *
-   * 进会话是两拍：先尾页（29 行），再自动补页合成完整一屏（114 行）。
-   * 只在第一拍写缓存的话，下次进入会先画 29 行再被整份换成 114 行 ——
-   * 用户看到的就是「进去先短后长、卡片又长一遍」。这里等画面稳定再写。
-   *
-   * 读端已归 `chat/use-chat-history.ts`（S3b-3，`initialSnapshotRows`）；TEMP-AB 那次
-   * 「缓存首屏 → 同一轮两行（真机 13 处重复 id）」的教训与决策记在
-   * audit/refactor-plan.md：先修身份合并，再谈扩大缓存读取面。
-   */
+  // Only a live or network-backed cut can refresh the archive.
   useEffect(() => {
-    if (messages.length === 0) return
+    if (pager.gaps.length || messages.length === 0 || lastCheckpoint.current === undefined) return
+    const watermark = stream.folder?.lastSeq ?? 0
     const timer = setTimeout(() => {
-      const maxSeq = messages.reduce((max, row) => (row.seq > max ? row.seq : max), 0)
+      const maxSeq = messages.reduce((max, row) => (row.seq > max ? row.seq : max), watermark)
       // 猜出来的交付卡不进缓存：下次进入先画它、几秒后被真卡替换，
       // 用户看到的就是卡片内容又变了一次。缓存只留真卡（turn/end 或回读写到的）。
       const cacheable = messages.filter(row => row.guessed !== true)
-      void saveCachedHistory(session.sessionId, { rows: cacheable, maxSeq, hasOlder })
+      void saveCachedHistory(session.sessionId, { rows: cacheable, maxSeq, hasMore: hasOlder })
     }, 400)
     return () => { clearTimeout(timer) }
-  }, [messages, hasOlder, session.sessionId])
+  }, [messages, hasOlder, session.sessionId, pager.gaps])
 
   /** Pending-message queue for this session (desktop QueueDock equivalent),
    *  seeded from the mux's retained snapshot so a freshly opened chat shows
@@ -735,7 +599,7 @@ function ChatSessionView({
         ? { ...item, status: 'completed' }
         : item),
     })
-  }, [])
+  }, [setTodo])
   /** 帧回调要对账时立刻问一次宿主：走 ref，免得为它重订阅事件流。*/
   const refreshInboxRef = useRef<(options?: { fresh?: boolean }) => void>(() => {})
   /**
@@ -780,47 +644,6 @@ function ChatSessionView({
    * 免得为了它们把整个回调挪位置、再牵动依赖数组。
    */
 
-  // 队列的订阅已经在 useSessionQueue 里（W3-6）：视图订阅仓的版本号，不再抄一份数组。
-  /** 帧回调里要"立刻问一次宿主"（turn/start 清空队列之后）：走 ref，免得为它重订阅事件流。 */
-  // 排队消息对账：只有证据毫无歧义时才把原文放回输入框。
-  // 「不在队列里」本身不能说明问题 —— 宿主把消息认领成下一轮的那一刻它就离开队列，
-  // 而证明送达的对话帧要晚几秒才到。所以三个条件全满足才算丢：①已经有一阵没在队列
-  // 里出现（20 秒，时间基准用最后一次「看见它在队列里」，不是排队时刻）；②对话里
-  // 始终没有它；③当前没有任何回合在跑。少了第③条，认领中的消息就会被当成丢失，
-  // 明明发出去了又退回到输入框。
-  useEffect(() => {
-    const echoes = readQueuedEchoes()
-    if (echoes.length === 0) return
-    const delivered = new Set(messages.filter(message => message.kind === 'user').map(message => message.text))
-    const queuedTexts = queueItems.map(item => item.text)
-    for (const echo of echoes) {
-      // 已经进了对话：这条排队已经送达，删掉本地底稿。
-      if (delivered.has(echo.text)) { forgetQueuedEcho(echo.sessionId, echo.text); continue }
-      // 还在队列里：记下「这一刻它还在排队」，后面的判据以它为准。
-      if (queuedTexts.some(text => normalizeEchoText(text) === normalizeEchoText(echo.text))) {
-        markQueuedEchoSeen(echo.sessionId, echo.text, Date.now())
-      }
-    }
-    // 有回合在跑：认领、送达、对话帧都在路上，任何一条现在都不能判丢失。
-    // 用 roster 上的 running 兜底：进会话的第一帧里 running 状态还没建起来，只看本地状态会漏。
-    if (running || session.running === true) return
-    // 队列读数此刻可信吗？重连基线生效期间 `queueView()` 会返回空，而那个空不是证据。
-    // 2026-11-10 真机：「消息都排队了，却突然回撤到输入框」——就是重连后这里判丢。
-    // 把原文塞回输入框，等队列快照回来又出现一张排队卡片，同一条消息出现在两个地方。
-    if (!queueAuthoritative(session.sessionId)) return
-    const first = lostQueuedEchoes(
-      readQueuedEchoes(),
-      session.sessionId,
-      queuedTexts,
-      [...delivered],
-      { now: Date.now(), quietMs: LOST_ECHO_QUIET_MS },
-    )[0]
-    if (first === undefined) return
-    forgetQueuedEcho(first.sessionId, first.text)
-    setInput(previous => (previous.trim() === '' ? first.text : previous))
-    toast('这条排队消息没能送达，已放回输入框')
-  }, [queueItems, messages, session.sessionId, running, session.running])
-
   // 收件箱轮询（1.5s / 3s / 8s 按状态变速 + 切回前台补一次）：宿主投递走的是帧以外
   // 的通道，客户端只能问。节奏与理由见 hooks/use-inbox-poll.ts。
   useInboxPoll({ running, hasPendingQueue, refreshInbox })
@@ -861,13 +684,8 @@ function ChatSessionView({
   const { approvals: pendingApprovals, questions: pendingQuestions } = pending
   const setPendingApprovals = pending.setApprovals
   const setPendingQuestions = pending.setQuestions
-  /** Displayed title (renames apply locally right away) — W3-2 起由 Chat Store 持有。 */
   const title = chat.state.title ?? session.title
-  const setTitle = chat.setTitle
-  /** The header 更多 menu (rename / copy session id). */
-  /** F4 export sheet (Markdown / single-file HTML, redacted). */
-  /** The read-only git sheet (branch / changes / commits). */
-  /** Turn-list bottom sheet visibility. */
+  useEffect(() => { chat.setTitle(session.title) }, [session.sessionId, session.title, chat.setTitle])
   // Esc 关弹层：手机上没有这个键，但平板/桌面浏览器/外接键盘上它是第一反应。
   // 实测此前按 Esc 什么都不发生——遮罩拦着，只能去点空白处。
   // 纯界面开关收在一个 reducer 里：11 个 useState → 1 个（S1-A）。
@@ -884,22 +702,15 @@ function ChatSessionView({
   // 注意 offline / mobileEnterToSend 的**真相源在外部**（连通性探测 / 宿主偏好），
   // 这里只记录最近一次已知值，不做判断。
   const [composerState, composerSetters] = useChatComposerState(session.sessionId)
-  const { pickerBusy, composerFocused, mobileEnterToSend, goalBusy, stopArmed, offline } = composerState
+  const { pickerBusy, composerFocused, mobileEnterToSend, goalBusy, stopArmed } = composerState
+  const offline = hostUnavailable || composerState.offline
   const { pickerBusy: setPickerBusy, composerFocused: setComposerFocused, mobileEnterToSend: setMobileEnterToSend, goalBusy: setGoalBusy, stopArmed: setStopArmed, offline: setOffline } = composerSetters
   useChatEscape({ ui: uiState, setters: uiSetters })
   /** The host `turnOutline` projection raw value (parsed into the merged
    *  list below). Absent until the tail projection baseline lands. */
   const [turnOutlineRaw, setTurnOutlineRaw] = useSessionState<unknown>(session.sessionId, undefined, { snapshotKey: 'turnOutline' })
-  /**
-   * 阅读读数**一次算完**（S4-3 投影）：轮表、分母、宿主最新轮、显示轮、本轮、
-   * 最新卡轮、最后一条用户消息的时刻，全部来自 `projectReading` 这一处口径。
-   *
-   * 以前这里是三个 `useMemo` + 两个立即执行的 IIFE，各自把 `messages` 再扫一遍 ——
-   * "最新一轮是第几轮"有三个实现，改一个忘一个就是"跑着的时候冒出交付卡"的来源。
-   */
-  const reading = useMemo(
-    () => projectReading({ messages, turnOutlineRaw, currentTurn }),
-    [messages, turnOutlineRaw, currentTurn],
+  const { delivery, deliveryFailed, newestLoadedTurn, reading, structure, turnAnchor } = useChatTranscript(
+    session.sessionId, messages, turnOutlineRaw, currentTurn,
   )
   const { turnEntries, maxTurn, hostNewestTurn, shownTurn, activeTurn, newestCardTurn } = reading
   const currentTurnRef = useRef(currentTurn)
@@ -943,16 +754,13 @@ function ChatSessionView({
 
   /* ── offline mode ──────────────────────────────────────────────────── */
 
-  // 断线提示只关心「连没连上」；待发队列的界面已下线（恢复后自动重发，见 use-chat-outbox-flush）。
-  useChatConnectivity({ offline, setOffline })
+  useChatConnectivity({ offline: composerState.offline, setOffline })
 
-  // 四个排队动作在 use-queue-actions.ts（失败路径的分支比动作本身多）。
-
-  /* ── F4 export (Markdown / single-file HTML, redacted) ─────────────── */
-
+  const resumeAllowed = !offline && !running && !pendingApprovals.length && !pendingQuestions.length
+    && canResumeQueue(session.sessionId, queueItems.find(item => item.placement === 'queued')?.id)
   /** Transcript rows worth exporting: real talk + commands, no turn cards. */
   const { copyExport, downloadExport, downloadLongImage } = useChatExport(title, messages, toast)
-  const { handleQueueEdit, handleQueueRemove, handleQueueSteer, handleQueueWithdraw } = useQueueActions({
+  const { handleQueueResume, handleQueueEdit, handleQueueRemove, handleQueueSteer, handleQueueWithdraw } = useQueueActions({
     sessionId: session.sessionId,
     queueItems,
     refreshInbox,
@@ -961,31 +769,7 @@ function ChatSessionView({
     applyTurnVerdict,
   })
 
-  // The + menu's command directory loads lazily on first open (weak links
-  // never pay for it up front); a failure degrades to an empty list. The
-  // session id resolves the agent's effective command view (per-agent rows
-  // like /plan and /compact live in agent presets on the Web deployment).
-  useEffect(() => {
-    let cancelled = false
-    const tryFetch = (): void => {
-      if (cancelled) return
-      // 手动敲 / 也要认领成 chip，所以输入框里出现斜杠就开始拉目录。
-      if (!(plusOpen || commandOpen || draftControl.get().startsWith('/'))) return
-      if (commands !== undefined) return
-      // 一次失败不能把整个会话的目录钉死成空：真机上就是这么"有时候"看不见 /goal、
-      // /plan 的（首次拉取撞上宿主忙或弱网）。失败不缓存，1 秒后再试。
-      if (Date.now() - commandFetchAtRef.current < 1000) return
-      commandFetchAtRef.current = Date.now()
-      void listCommands(session.sessionId).then(
-        (items) => { if (!cancelled) setCommands(items) },
-        () => { /* 保持未加载：下一次打开面板或继续输入时重试 */ },
-      )
-    }
-    tryFetch()
-    // 订阅而不是把 `input` 当依赖：本组件已不因打字重渲染，那个依赖永远不会再触发。
-    const unsubscribe = subscribeDraft(session.sessionId, tryFetch)
-    return () => { cancelled = true; unsubscribe() }
-  }, [plusOpen, commandOpen, commands, session.sessionId, draftControl])
+  const { commands, retry: retryCommands } = useCommands(session.sessionId, commandOpen)
 
   // Tail page on open (content loads only when the session is opened).
   useEffect(() => {
@@ -1011,10 +795,7 @@ function ChatSessionView({
     stream.tailLoading = true
     // 宿主时钟是**设备级**的：不随换会话 reset。会话页面响应自带 serverNow（+RTT/2）
     // 到达即校准，所以切会话也不会再有「退回手机墙钟」的窗口。
-  // 秒表的定锚记录也是**本会话**的：不清的话，切过去的会话（或切回来）会沿用
-  // 上一场留下的锚点，读数就变成上一场的时间（真机：不同会话计时一样）。
-  resetElapsedSamples()
-    setTitle(session.title)
+    resetElapsedSamples()
     // A session switch starts a fresh read position: the next fold key change
     // (the new tail page) must follow to the bottom unconditionally.
     // 新会话：滚动状态机整体归零（跟随窗口、手势、定位锁、方向）。
@@ -1028,6 +809,7 @@ function ChatSessionView({
     // 走唯一提交入口：缓存页与网络页可能是两套 id，直接 setMessages 会绕过
     // 身份合并，屏幕上就是「同一段内容两份」。
     commitRows(seeded?.rows ?? [])
+    previewTail.current = seeded?.rows.length ? { rows: seeded.rows, maxSeq: seeded.rows.at(-1)!.seq } : undefined
     setHasOlder(seeded?.hasOlder ?? false)
     // Pending approvals/questions are per-session facts **by construction** now
     // (runtime/chat/pending-store.ts buckets them by session id): a switch just
@@ -1054,77 +836,57 @@ function ChatSessionView({
     let networkLanded = false
     // 模型目录随页面回来时存这里：稍后的补取定时器据此跳过多发的一次往返。
     let extraModels: SessionModels | undefined
-    // True when the cache-first seed painted a cached tail page. On a cache
-    // hit we skip the auto-extend (one less network page + re-render), so a
-    // reopen stays instant; the manual loadOlder button still pages further.
+    let cachedFallback: ChatPageResult | undefined
+    let networkFailed = false
     let cacheHit = false
     /** 把缓存页画上去（只在还没有网络页时有效）。 */
     const paintCache = (cached: ChatPageResult | undefined): void => {
       // 形状守卫：IndexedDB 里可能是上一版代码写的页（旧 schema / 半截写），
       // 直接送进 EventFolder 会在下面抛 TypeError —— 那是没被抓住的 rejection，不是降级。
-      if (cancelled || networkLanded || !isUsableCachedPage(cached) || cacheHit) return
+      if (cancelled || networkLanded || cacheHit || !cached?.rows.length) return
+      if (seeded?.rows.length && seeded.rows.at(-1)!.seq >= cached.maxSeq) return
       cacheHit = true
       const folder = new EventFolder(cached.rows, cached.maxSeq)
       stream.loadedPage = true
       stream.folder = folder
-      applyMessages(folder.fold([]))
+      applyMessages(folder.fold([]), { fromDisk: true })
+      previewTail.current = cached
       noteSeqDomain({ source: 'cache', sessionId: session.sessionId, hostMaxSeq: cached.maxSeq, pageRows: cached.rows, folder, buffered: stream.liveBuffer, report: reportProbe })
-      setHasOlder(cached.hasMore)
+      setHasOlder(cached.hasMore === true)
       setLoading(false)
       reportCardDiagnostic(renderRows(folder.fold([])), [], { pages: 0, whole: false, source: 'cache' })
     }
-    void loadCachedHistory<ChatPageResult>(session.sessionId).then(cached => {
-      // 同一个形状守卫（paintCache 里也有一道）：坏缓存当没有，等网络页。
-      if (cancelled || networkLanded || !isUsableCachedPage(cached)) return
-      // 够一整页的缓存：立刻上屏（快网也就是一闪而过的过渡）。
-      // 半页缓存（上一次只看到开头几行）：先不画 —— 画上去网络页一到就整屏换掉，
-      // 正文/过程条/卡片一起变，就是「进会话闪一下」。
-      // 250ms 还没等到网络页就把手上这份先画出来（原 800ms）：实测冷启铺满 90% 要
-      // 700~1300ms，那段时间屏幕是空的。半页缓存画上去之后网络页照旧合并，
-      // 有位置身份兜着，不会再出现"整屏换掉"的闪。
-      if (cached.rows.length >= MIN_CACHE_TAIL_ROWS) {
+    const cacheReady = readCachedTail(session.sessionId).then(cached => {
+      if (cancelled || networkLanded || !cached) return
+      cachedFallback = cached
+      // Under a slow connection prefer a complete first screen. Offline, every row matters.
+      if (networkFailed || cached.rows.length >= MIN_CACHE_TAIL_ROWS) {
         paintCache(cached)
         return
       }
-      // 但弱网下不能一直白屏：800ms 还没等到网络页，就把这半页先画出来
-      // （可用性优先）。网络页到了照旧合并，不会更差。
       window.setTimeout(() => {
         if (cancelled || networkLanded) return
-        // 半页里只有交付卡、没有一行正文时不画：那是"先说结果、正文随后才来"的
-        // 最刺眼形态，宁可多转一会儿骨架（网络页带着正文一起到）。
-        // 正文不到 3 行就当它是"半页"：画出来就是"先一张交付卡、正文随后才到"
-        // （手机 PWA 上的原话）。网络页会一次给全，这 1 秒里没必要先画半份。
         if (cached.rows.filter(row => row.kind !== 'turn').length < 3) return
         paintCache(cached)
       }, SLOW_NETWORK_CACHE_MS)
     })
-    // 带定位打开时，首屏直接取"目标所在的那一页"（beforeSeq 直指命中 seq+1），
-    // 不再先取尾页、再靠一次跳页去追目标：那次跳页在转场/重挂载里经常落空，
-    // 表现就是「进去了、停在会话开头/尾部，没有高亮」。
+    // An exact locate reads the target page directly. A stale result is preview-only.
     const openLocateSeq = initialFocusSeq ?? locateIntent?.seq
-    void loadChatPage(session.sessionId, openLocateSeq === undefined ? undefined : openLocateSeq + 1, controller.signal, ['models'], (authority) => {
-      // 宿主权威页姗姗来迟（1.5s 后），但带着尾页没有的投影：轮次大纲、以及
-      // 更完整的上下文压力。消息本身不换 —— 那份尾部已经渲染好了，换掉只会
-      // 让用户看到闪烁。
+    let incomplete: ChatPageResult | undefined
+    void readChatEntry(session.sessionId, openLocateSeq, controller.signal, (authority) => {
       if (cancelled) return
       const projections = parseProjections(projectionValues(authority))
       if (projections.present.has('permissions')) setPermissions(projections.permissions)
       if (projections.present.has('contextPressure')) setContextPressure(projections.contextPressure)
       if (projections.present.has('turnOutline')) setTurnOutlineRaw(projections.turnOutline)
       if (projections.present.has('inbox')) applyInbox(projections.inbox)
-    }).then(
+    }, page => { incomplete = page }).then(
       async (page) => {
         stopIntentKeepAlive()
         if (cancelled) return
         if (page.serverNow !== undefined) hostClock.sync(page.serverNow) // 响应带宿主“现在”(+RTT/2)：不等第一帧就校准
         networkLanded = true
-        /**
-         * 权威尾页到了 = 这一场"在不在跑"有据可依了（页里带 turnOpen/锚点）。
-         *
-         * 交付卡在这之前一律不画：换会话首帧画的是内存快照（有卡），`running` 却还是
-         * 默认 false —— 先画、权威结论到了再撤，就是真机看到的"卡闪一下又没了"。
-         * 历史会话（纯静态）也在这一拍放开，所以不误伤"一进就有卡"。
-         */
+        // A fresh host cut is the first point at which a delivery can be shown as settled.
         markVerdictKnown()
         // Buffered live events re-fold on top of the snapshot; the watermark
         // (page.maxSeq — the host window's event floor) drops any the
@@ -1134,61 +896,19 @@ function ChatSessionView({
         stream.tailLoading = false
         const folder = new EventFolder(page.rows, page.maxSeq)
         stream.loadedPage = true
-      stream.folder = folder
-        let foldedRows = folder.fold(buffered)
+        stream.folder = folder
+        const foldedRows = restoreTurnCards(session.sessionId, folder.fold(buffered), cardRecoveryRef.current.confirmed)
         noteSeqDomain({ source: 'entry', sessionId: session.sessionId, hostMaxSeq: page.maxSeq, pageRows: page.rows, folder, buffered, report: reportProbe })
-        // 交付卡跟着正文**同一次提交**落地。
-        //
-        // 以前这里只提交正文，缺卡的轮次交给几秒后的 cardRecovery 去补 —— 用户看到的
-        // 就是「点进会话，卡片一张张动态长出来」，违反稳定渲染原则（I4 一次成型）。
-        // 现在把已收工却缺卡的轮次一次读齐，合并进同一次 setMessages；读不到就照原样
-        // 提交（不猜、不占位），绝不为了"快"先画一半再改。
-        // 交付卡一次性到位：**只用记忆缓存里已解析好的卡**（零延迟、内容不会再变）。
-        //
-        // 不在这里当场读卡：读卡要翻历史，会把首屏从 350ms 拖到 800ms，而且读回来
-        // 常常只是"半轮"的卡，几秒后还要被正式版替换 —— 那正是用户看到的
-        // "点进会话卡片动态加载"。第一次进（没有缓存）就交给 cardRecovery 后台补，
-        // 补到就记住；**第二次起这一场就是一次成型**。
-        const lackingCards = missingTurnReports(foldedRows).slice(-4)
-        if (lackingCards.length > 0) {
-          const remembered = recallTurnReports(session.sessionId, lackingCards)
-          if (remembered.length > 0) {
-            foldedRows = renderRows(mergeTurnReports(foldedRows, remembered))
-            for (const card of remembered) {
-              if (card.turn !== undefined) cardRecoveryRef.current.confirmed.add(card.turn)
-            }
-          }
-        }
-        if (cancelled) return
-        // 进会话**不画猜的交付卡**：猜卡是按工具行重建的，内容可能不全（真机：
-        // 先显示 `·memory`、随后被真卡改成 `PS1restart-dsh`，看着像卡片被改来改去）。
-        // 真卡的 turn/end 与 cardRecovery 从日志读到；没有真卡的回合宁可先不显示卡片，
-        // 也不要在用户眼前改一次。
-        // 首屏快照带着目标一起回来：与正文同一 tick 落地，不用等 mobile.goal 那一次。
-        // 老宿主没有这份字段（undefined），交给 use-chat-goal 的开场刷新兜底。
         if (page.goal !== undefined) applyGoal(page.goal, page.goalActivation)
-        // 还有更早的页要铺开时**先不提交**：尾页常常只有一两轮（一张卡 + 几行正文），
-        // 先画它再一页页补满，用户看到的就是「先进来一张交付卡，正文随后长出来」。
-        // 条件与下面的 auto-extend 完全一致：要么一次画满，要么立刻画尾页，不留半屏。
-        const locatePending = initialFocusSeq !== undefined || initialFocusMessageId !== undefined
-        // 宿主答了但一行都没有：这才是"真空会话"的证据。
-        if (!hasVisibleChatRows(page.rows)) setEntryAnswered(true)
+        const locatePending = openLocateSeq !== undefined || initialFocusMessageId !== undefined
+        // 有内容就先画。静默补页只负责补历史，不能挡住已经收到的正文。
         const willAutoExtend = page.hasMore && !stream.autoExtended && !locatePending
-        if (!willAutoExtend) {
+        const paintNow = !willAutoExtend || hasVisibleChatRows(foldedRows)
+        if (paintNow) {
+          if (!hasVisibleChatRows(foldedRows)) setEntryAnswered(true)
           applyMessages(foldedRows, { allowGuessedTails: false })
           setLoading(false)
         }
-        // 把**首屏完整这一份**（含交付卡）写进缓存。
-        //
-        // 以前缓存里存的是 host 尾页那一小份（29 行、3 张卡），于是再次进入先画 29 行、
-        // 随后被网络页整份换成 114 行 —— 用户看到的就是「进去先短后长、卡片又长一遍」。
-        // 这里把最终上屏的这一份存起来：下一次进入首帧就是完整画面。
-        // 缓存不在这里写：这一刻只有 host 尾页那一小份（29 行），
-        // 真正上屏的完整画面是自动补页之后的 114 行 —— 见下面的 debounce 写入。
-        // 空页**不写** hasOlder：宿主对"刚建出来的空会话"也可能答 `hasMore=true`
-        // （窗口前面还有 session/start 之类的系统事件，但一行正文都没有），
-        // 写下去就是空会话里顶着一个永远点不出东西的「加载更早的消息」（真机 2026-11-14）。
-        // 首屏那条空态由 `entryAnswered` 管，这里只管"更早还有没有内容"。
         if (page.rows.length > 0) setHasOlder(page.hasMore)
         // Seed the plan strip from the page's todo snapshot (newest
         // todo/write in the window; live frames adopt above it by seq).
@@ -1201,66 +921,25 @@ function ChatSessionView({
           setCurrentModel(included.current)
           setModelCatalog(previous => previous.status === 'idle' ? { status: 'ready', data: included } : previous)
         }
-        // 进会话就把上下文铺开：一页 25 行对长会话太短，以前只静默补一页，
-        // 用户还是得反复点「加载更早的消息」。
-        //
-        // 铺开的几页**一次提交**：以前每页单独落地（整份列表换一次 + 滚动校正
-        // 一次），进会话连着跳好几下 —— 真机「一进会话就闪烁几下」。现在先把页
-        // 拉完，攒成一份再画一次；中途失败就停在已经拿到的那部分。
-        // 带搜索定位打开时不铺开：定位自己会一跳到位（beforeSeq 直指目标页）。
         if (willAutoExtend) {
           stream.autoExtended = true
-          void (async (): Promise<void> => {
-            const holder = stream.folder
-            if (holder === undefined) return
-            let older: RenderMessage[] = []
-            // 数**屏幕上真的有几行**：holder 里是宿主行（16 条），折完可能只有 1 行。
-            // 数宿主行会让 1 行的页面被判成「已够 16 行」，整个铺开循环一次都不跑（根因）。
-            let loaded = renderRows(holder.snapshot()).length
-            let pages = 1
-            let hasMore = page.hasMore
-            while (pages <= OPEN_HISTORY_MAX_PAGES && hasMore && loaded < OPEN_HISTORY_TARGET_ROWS) {
-              const first = older[0] ?? holder.snapshot()[0]
-              if (first === undefined) break
-              const beforeSeq = first.startSeq ?? first.seq
-              let olderPage: ChatPageResult
-              try {
-                olderPage = await loadChatPage(session.sessionId, beforeSeq, controller.signal)
-              } catch {
-                break
-              }
-              if (cancelled) return
-              pages += 1
-              // 宿主回了空/畸形页（旧宿主、被网关截断）：按"没有更早的了"收尾，
-              // 不要在铺开链里抛 —— 那会变成一个未捕获的 rejection。
-              if (olderPage === undefined || !Array.isArray(olderPage.rows)) break
-              const rows = renderRows(olderPage.rows)
-              // 空页不结束铺开：压缩过的会话里，更早一页可能折不出行，再往前才有人工提问。
-
-              if (rows.length === 0) {
-                hasMore = olderPage.hasMore
-                continue
-              }
-              older = [...rows, ...older]
-              loaded = renderRows(holder.snapshot()).length + older.length
-              hasMore = olderPage.hasMore
+          const tail = folder.snapshot()
+          void extendChatEntry(session.sessionId, tail, controller.signal).then(({ older, hasMore }) => {
+            if (cancelled || stream.folder !== folder) return
+            // 手动翻页或跳转已经移动了游标时，保留读者选择的窗口和分页状态。
+            if (paintNow && (pendingRef.current || folder.snapshot()[0]?.id !== tail[0]?.id)) return
+            if (older.length) {
+              markFollowAfterPrepend()
+              folder.prepend(older)
             }
-            if (older.length === 0) {
-              // 一页都没补到（弱网 / 本来就没有更早的）：把尾页交出去，别让骨架一直转。
-              if (!cancelled) applyMessages(holder.snapshot())
-              setLoading(false)
-              return
-            }
-            holder.prepend(older)
-            // 铺开的行插在尾部之上：让提交后的贴底逻辑把视野钉回最新一条。
-            markFollowAfterPrepend()
-            applyMessages(holder.snapshot())
-            setHasOlder(hasMore)
+            if (page.rows.length || older.length) setHasOlder(hasMore)
+            if (paintNow && !older.length) return
+            const rows = restoreTurnCards(session.sessionId, folder.snapshot(), cardRecoveryRef.current.confirmed)
+            if (!hasVisibleChatRows(rows)) setEntryAnswered(true)
+            applyMessages(rows, { allowGuessedTails: false })
             setLoading(false)
-          })()
+          })
         }
-        // loading 的落定交给真正提交行的那一方（上面两个分支），这里只管非铺开路径。
-        if (!willAutoExtend) setLoading(false)
         // 回合锚点与「被打断」判定归 use-chat-stream（S7a-4）：它只写回合状态，
         // 不碰这一页的视图状态。
         noteTailPageAnchor({
@@ -1297,17 +976,27 @@ function ChatSessionView({
           refillGap(gap, controller.signal, () => cancelled)
         }
       },
-      (reason: unknown) => {
+      async (reason: unknown) => {
         stopIntentKeepAlive()
-        // 临时诊断（2026-11-16）：入口页为什么被拒。
         if (cancelled) return
+        networkFailed = true
+        // Keep buffering until the bounded cache read settles. A lone later
+        // frame must not replace the offline tail or advance past its rows.
+        await cacheReady
+        if (cancelled) return
+        paintCache(cachedFallback)
+        if (!seeded && !cacheHit && incomplete?.rows.length) {
+          // Preserve the stale text for reading without granting it a durable event cursor.
+          applyMessages(incomplete.rows, { fromDisk: true, allowGuessedTails: false })
+          previewTail.current = incomplete
+        }
         // Load failed: flush the buffer so the live stream still renders.
         const buffered = stream.liveBuffer
         stream.liveBuffer = []
         stream.tailLoading = false
+        stream.folder ??= new EventFolder(seeded?.rows)
         if (buffered.length > 0) {
-          const folder = stream.folder
-          applyMessages(folder === undefined ? foldEvents(buffered) : folder.fold(buffered))
+          applyMessages(stream.folder.fold(buffered))
         }
         setError(errorText(reason))
         // "宿主答不了"也是一种回答：置位后让空态/错误文案能显示出来，
@@ -1347,7 +1036,7 @@ function ChatSessionView({
       window.clearTimeout(modelsFallback)
       controller.abort()
     }
-  }, [session.sessionId, applyInbox])
+  }, [session.sessionId, applyInbox, hostUnavailable])
 
   // Live frames: fold session events for this session in as they arrive.
   //
@@ -1400,10 +1089,6 @@ function ChatSessionView({
       // 台账先记事实（这一段时间到底收到了哪些帧），再分发。出问题时它回答
       // "断在链路还是断在渲染"，而不是再猜一次（见 frame-ledger / send-no-echo）。
       recordFrame(frame)
-      // 记账按**帧自己的会话**归属，且只认会改行的那种帧（`session/event` 是日志事件：
-      // 消息、工具、轮次边界都在这里）。投影/队列/子任务/状态这类帧不改行 ——
-      // 拿它们作废账本只会让"切回来立刻"失效，白白再读一次日志。
-      if (frame.type === 'session/event') noteChatFrame(frame.sessionId)
       dispatchFrame(ctx, frame, frameRpcId)
     })
   }, [mux, bridge, session.sessionId, reconcileRunning, applyInbox])
@@ -1429,204 +1114,21 @@ function ChatSessionView({
     refreshSubagentsRef,
   })
 
-  // 过期轮号的失帧自愈：判据与为什么不能用「更新的用户消息」当判据，见该模块注释。
-  useStaleTurnHeal({ runningTurn, messages, clearActiveTurn })
-
-  /**
-   * 一轮的秒表锚点**只许变早**（真机 2026-11-02 / 11-03 反复出现：过程条从「5分10秒」
-   * 跳回「0秒」再从小往大长）。
-   *
-   * 放到 ChatView 而不是行内：行会在 turn/step 到位时卸载重挂（历史遗留的 key 变化），
-   * 行内的记忆跟着丢，于是又跳一次 —— 这正是"修了还在跳"的原因。
-   * 同一轮里后来的更晚锚点一律不采信：一轮的起点是既成事实，只可能被更准的值纠正。
-   */
-  const anchorMemoryRef = useSessionRef<{ turn: number | undefined; at: number } | undefined>(session.sessionId, undefined)
-  // 本轮不可能早于「最后一条用户消息」：跨轮残留（上一轮的 turnStartAt / 折叠里上一轮的
-  // assistant 行）在这里被一次性挡掉，之后的 min 记忆再早也早不过这个下界。
-  const anchorFloor = lastUserMessageAt(messages)
-  const rawClockAnchor = clampAnchorToOwnTurn(
-    turnStartAt ?? (running ? newestTurnAnchor(messages) : null),
-    anchorFloor,
-  )
-  const clockAnchor = (() => {
-    if (rawClockAnchor === null || rawClockAnchor === undefined) return rawClockAnchor
-    if (!running) {
-      anchorMemoryRef.current = undefined
-      return rawClockAnchor
-    }
-    const memory = anchorMemoryRef.current
-    if (memory === undefined || memory.turn !== runningTurn) {
-      anchorMemoryRef.current = { turn: runningTurn, at: rawClockAnchor }
-      return rawClockAnchor
-    }
-    // 上面已经排掉了 null/undefined，这里再 ?? 一次只是为了让类型收窄（夹下界不会把值变成空）。
-    const kept = clampAnchorToOwnTurn(Math.min(memory.at, rawClockAnchor), anchorFloor) ?? rawClockAnchor
-    anchorMemoryRef.current = { turn: runningTurn, at: kept }
-    return kept
-  })()
-  /**
-   * 当前活跃轮次（没有活跃回合时 undefined）—— 逐层传给 MessageRow → AssistantBody
-   * → ProcessGroup 的 liveTurn，行级"还在跑"判据的第三个分量。
-   *
-   * 门控就是整个「还在跑」的门控：输入区主键（停止 / 发送）、任务头状态条与
-   * 过程条的相位都看 running，所以这里也只能看 running —— 否则会出现
-   * "状态条说结束了、某张卡还在数秒"的自相矛盾。running 为假时任何行都不是
-   * 运行中：turn/end（或 reconcile 探针）一到，活跃轮次立刻消失，按步定格的行
-   * 马上回到 已完成/已中断/失败。
-   *
-   * 轮号优先用 turn/start 帧带回来的（runningTurn）；中途重开这种没有帧的场景
-   * 退回折叠里最新的一轮 assistant 行。
-   */
-  //
-  // 「这一轮还开着吗」跟**锚点**走，不跟 running 这个旗标走。running 是启发式的，
-  // 断一下网、丢掉一帧就会翻假；锚点只在日志里真的写到 turn/end 时才清空。以前行级
-  // 判据挂在 running 上：它一翻假，settled 立刻把所有过程框的头改成「已完成」，而里面
-  // 那条命令的工具行还在「运行中」——同一个框里前后矛盾。
-
-  const cardRecoveryRef = useRef<{ busy: boolean; pending: boolean; cooling: Map<number, number>; confirmed: Set<number> }>({ busy: false, pending: false, cooling: new Map(), confirmed: new Set() })
-  const liveClosedTurnsRef = useRef<Set<number>>(new Set())
+  useStaleTurnHeal({ runningTurn, messages: structure, clearActiveTurn })
+  const { bars, shadowEvent } = useChatStatus({
+    sessionId: session.sessionId, stream, getRunningTurn, running, runningTurn,
+    messages, queueItems, goal, goalBusy, todo, jobs, subagents,
+  })
+  const clockAnchor = useTurnClock(session.sessionId, running, runningTurn,
+    turnStartAt ?? (running ? turnAnchor : undefined), reading.lastUserAt)
+  // A temporarily quiet stream is not a closed turn. Only the host may clear its anchor.
   const turnLive = running || turnStartAt !== null
-  /**
-   * 活跃轮次（帧里没带轮号时的兜底）。
-   *
-   * 兜底是"最后出现的那一轮"，但**已经收工的那一轮不算** —— 收工的证据有两种：
-   * 亲眼见过它的 turn/end，或它的卡是被日志确认过的（补读那一遍）。以前没有这层
-   * 过滤：发送完一条消息、新回合的 turn/start 还没到时，"最后出现的一轮"就是刚刚
-   * 结束的上一轮，于是它的交付物卡被当成"这轮还在跑"藏起来 —— 真机现象就是
-   * 「发送完当前消息，上一条的卡消失」。
-   */
-  const newestLiveTurn = ((): number | undefined => {
-    const newest = newestFoldTurn(messages)
-    if (newest === undefined) return undefined
-    if (liveClosedTurnsRef.current.has(newest)) return undefined
-    if (cardRecoveryRef.current.confirmed.has(newest)) return undefined
-    return newest
-  })()
+  const newestLiveTurn = newestLoadedTurn !== undefined && !liveClosedTurnsRef.current.has(newestLoadedTurn)
+    && !cardRecoveryRef.current.confirmed.has(newestLoadedTurn) ? newestLoadedTurn : undefined
   const liveTurn = turnLive ? (runningTurn ?? newestLiveTurn) : undefined
-
-  /**
-   * 正在跑的那一轮（来自实时流，不靠猜）。
-   *
-   * 渲染期直接赋值而不是放 effect 里：commitRows 常常在本拍更早的位置被调用，
-   * effect 会晚一拍 —— 那一拍 openTurn 还是 undefined，"正在跑的回合"就被当成收工，
-   * 猜出一张卡（真机：一进会话过程条消失 / 卡片乱冒）。
-   */
   const openTurnRef = useRef<number | undefined>(undefined)
-  openTurnRef.current = turnLive ? (runningTurn ?? newestFoldTurn(messages) ?? undefined) : undefined
-
-  // activeTurn / newestCardTurn 由 projectReading 给出（见上）。
-
-  /**
-   * 正在跑的那一轮的**过程快照**：一旦展示过工具/思考/flow，就记住。
-   *
-   * 为什么要它：过程条是画在"行"上的，而行会在（缓存页 → 网络页 → 权威页、窗口截断）
-   * 之间被整份替换。只要某一帧把带过程信息的那一行换掉，屏幕上就只剩正文和时间 ——
-   * 真机反复出现的"过程条消失"。
-   *
-   * 这里做粘性兜底：当前行里找不到过程信息时，用快照合成一行补在末尾。
-   * **展示过的东西不会再消失。**
-   *
-   * 定位（2026-11-01）：这是**二次防线**，不是正确性来源。
-   * 正确性来源是"回合状态单一权威源"（`applyTurnVerdict` + 宿主 `turnState`）与
-   * "交付卡必须有收工证据"（`closedTurnsRef`）。这份快照只在"宿主结论还没到、
-   * 而行又被整份替换"的极短窗口里防止过程条闪断；一旦宿主结论到达，它就不再参与。
-   */
-  const liveProcSnapshotRef = useSessionRef<Map<number, {
-    tools?: RenderMessage['tools']
-    flow?: RenderMessage['flow']
-    reasoning?: string
-  }>>(session.sessionId, () => new Map())
-  /** 粘性过程条：返回新对象，必须 useMemo 固定引用，否则每渲染一次就把列表的 memo 撕掉。 */
-  const stickyProcRow = useMemo((): RenderMessage | undefined => {
-    if (liveTurn === undefined) return undefined
-    const carries = (row: RenderMessage): boolean => (
-      (row.tools?.length ?? 0) > 0 || (row.flow?.length ?? 0) > 0 || (row.reasoning ?? '') !== ''
-    )
-    const withProc = messages.find(row => row.turn === liveTurn && carries(row))
-    if (withProc !== undefined) {
-      liveProcSnapshotRef.current.set(liveTurn, {
-        tools: withProc.tools,
-        flow: withProc.flow,
-        reasoning: withProc.reasoning,
-      })
-      return undefined
-    }
-    const snapshot = liveProcSnapshotRef.current.get(liveTurn)
-    if (snapshot === undefined) return undefined
-    if ((snapshot.tools?.length ?? 0) === 0 && (snapshot.flow?.length ?? 0) === 0 && (snapshot.reasoning ?? '') === '') {
-      return undefined
-    }
-    const lastRow = messages[messages.length - 1]
-    return {
-      id: `live-proc:${liveTurn}`,
-      kind: 'assistant',
-      text: '',
-      turn: liveTurn,
-      seq: (lastRow?.seq ?? 0) + 0.001,
-      pending: true,
-      ...(snapshot.tools === undefined ? {} : { tools: snapshot.tools }),
-      ...(snapshot.flow === undefined ? {} : { flow: snapshot.flow }),
-      ...(snapshot.reasoning === undefined ? {} : { reasoning: snapshot.reasoning }),
-    } as RenderMessage
-  }, [liveTurn, messages])
-
-  /**
-   * 现场取证：**正在跑的那一轮，过程卡却不在屏幕上**（只剩正文/时间）。
-   *
-   * 真机截图（2026-10-31 07:46 → 07:51）：同一轮先有「深度求索中 / 思考中 / 改了 1 个文件」，
-   * 几分钟后只剩时间。100ms 探针没能复现，所以改成**在真机上抓现场**：只要
-   * 「这一轮在跑 且 行里确实有过程内容 且 屏幕上没有过程卡」成立，就把当时的行数据
-   * 写到宿主（每轮最多一次，失败静默），下次再露头就有证据。
-   */
-  const procVanishTurnsRef = useRef<Set<number>>(new Set())
-  useEffect(() => {
-    if (liveTurn === undefined) return
-    if (procVanishTurnsRef.current.has(liveTurn)) return
-    const turnRows = messages.filter(row => row.turn === liveTurn)
-    if (turnRows.length === 0) return
-    const hasProcess = turnRows.some(row => (
-      (row.tools?.length ?? 0) > 0 || (row.flow?.length ?? 0) > 0 || (row.reasoning ?? '') !== ''
-    ))
-    if (!hasProcess) return
-    const timer = setTimeout(() => {
-      if (typeof document === 'undefined') return
-      if (document.querySelector('.chat-proc') !== null) return
-      procVanishTurnsRef.current.add(liveTurn)
-      // 复用重复卡的上报通道：形状一致（kind + rows + pairs），宿主那张错误快照能直接看。
-      void reportError({
-        kind: 'proc-vanish',
-        sessionId: session.sessionId,
-        at: Date.now(),
-        rows: messages.slice(-24).map(row => ({
-          id: row.id,
-          kind: row.kind,
-          turn: row.turn ?? null,
-          step: row.step ?? null,
-          seq: row.seq,
-          startSeq: row.startSeq ?? null,
-          pending: row.pending === true,
-          textLength: (row.text ?? '').length,
-          textHead: (row.text ?? '').slice(0, 40),
-          toolCalls: (row.tools ?? []).map(tool => tool.callId),
-        })),
-        pairs: [],
-      }, 'proc-vanish').catch(() => {})
-    }, 400)
-    return () => { clearTimeout(timer) }
-  }, [messages, liveTurn, session.sessionId])
-  /**
-   * 秒表心跳：只有存在活跃回合、且页面可见时才跑。它每秒变的这个数会作为 prop
-   * 传给"正在跑"的那几行（见 live-clock.ts）—— 于是哪怕那一行自己的定时器被
-   * 浏览器冻住没回来，props 变化也照样把它叫醒，读数（渲染时取墙钟）立刻跟上。
-   * 不跑的行收不到这个 prop，memo 照旧挡住它们。
-   */
-  /** 心跳已下沉到消息行内部（见 MessageRow 的 rowRunning），这里不再起搏。 */
-  /**
-   * 状态位：空闲写「空闲」，运行中写「运行中」。
-   *
-   * **不在这里报秒**：一屏只留一个计时（任务头状态条），运行态另有输入框右侧的
-   * 红色停止键表达；这里再走一个 mm:ss 就是同一件事第三个地方。
-   */
+  openTurnRef.current = turnLive ? (runningTurn ?? newestLoadedTurn) : undefined
+  const stickyProcRow = useLiveProcess(session.sessionId, liveTurn, messages, structure)
   const dockStatus = running ? '运行中' : '空闲'
   /**
    * 目标条上的进度摘要：已跑多久、走到第几步。
@@ -1657,109 +1159,10 @@ function ChatSessionView({
     scrollRef,
     reportPerf,
   })
-  /**
-   * 「本轮产出」卡片的**唯一来源**：日志里那一轮 `tool/result` 的 meta。
-   *
-   * 页（loadChatPage 折出来的行）只用来显示，不参与"产出了哪些文件"的判断 —— 它会被
-   * 投影剥掉参数、有时只剩工具名，窗口还会把一轮里早先的 edit 截掉；真机就是这样一会
-   * 儿有卡、一会儿整轮没卡。这里对列表里每一个"没亲眼看到收尾"的已完成回合回读一次
-   * 日志，翻到它自己的 `turn/start` 才折，拿到的是整轮清单。
-   *
-   * 亲眼看过 turn/end 的回合跳过：它的卡本来就是从同一批实时事件折出来的。
-   */
-  /** 补读跑着的时候列表又变了：跑完再补一轮（否则那一批回合永远轮不到）。 */
-  // 换会话重置「卡片补读」与「实时关闭回合」的记忆：两个记忆都是按会话成立的。
-  useCardRecoveryReset({ sessionId: session.sessionId, cardRecoveryRef, liveClosedTurnsRef })
-  useEffect(() => {
-    const state = cardRecoveryRef.current
-    if (state.busy) { state.pending = true; return }
-    const rows = renderRows(messages)
-    // 两种回合要回读日志：
-    // ① 这一轮现在**没有卡** —— 列表会被整份换掉好几次（缓存页 → 网络页 → 实时重放
-    //    基线、往上补页），卡跟着没了；靠"补过一次就记账"会把它永久丢掉，真机就是
-    //    这样「点进会话，卡片突然又消失」。
-    // ② 卡在，但还没被日志确认过（页里那版是猜的）—— 读一次拿到真清单就不再读。
-    const now = Date.now()
-    // 补不补、补哪几轮：判据收在 chat/lib/card-recovery.ts（T3′），这里只管跑。
-    const wanted = turnReportsToRecover({
-      state,
-      rows,
-      openTurn: openTurnRef.current,
-      liveClosed: liveClosedTurnsRef.current,
-      now,
-      windowTurns: REPORT_RECOVERY_WINDOW_TURNS,
-    })
-    if (wanted.length === 0) return
-    state.busy = true
-    const run = async (): Promise<void> => {
-      const wantedSet = new Set(wanted)
-      let accumulated: WireEvent[] = []
-      let cursor: number | undefined
-      let pages = 0
-      let whole = false
-      for (let index = 0; index < REPORT_FALLBACK_MAX_PAGES; index++) {
-        const raw = await history(session.sessionId, cursor, REPORT_FALLBACK_PAGE_MESSAGES)
-        pages += 1
-        const events = raw.events.map(entry => (entry.view === undefined
-          ? entry.event
-          : { ...entry.event, view: entry.view })) as WireEvent[]
-        if (events.length === 0) break
-        accumulated = [...events, ...accumulated]
-        // 每一轮都要翻到它自己的起点：按条数截断只会拿到回合后半段。
-        const started = new Set<number>()
-        for (const event of accumulated) {
-          if (event.type !== 'turn/start') continue
-          const data = event.data as Record<string, unknown> | undefined
-          const turn = typeof data?.['turn'] === 'number' ? data['turn'] : undefined
-          if (turn !== undefined) started.add(turn)
-        }
-        whole = [...wantedSet].every(turn => started.has(turn))
-        if (whole) break
-        const firstSeq = events[0]?.seq
-        if (!raw.hasMore || firstSeq === undefined || firstSeq === cursor) break
-        cursor = firstSeq
-      }
-      // 只要日志给出了这一轮的任何报告行就采用（页里那版是猜测，同 id 会被替换）。
-      const recovered = foldEvents(accumulated).filter(row => (
-        row.kind === 'turn' && row.turn !== undefined && wantedSet.has(row.turn)
-      ))
-      // 同上：交付卡回读也必须过唯一入口，否则和缓存页各自画一份。
-      if (recovered.length > 0) {
-        // 记住这次读到的真卡：下次进这一场，卡就能和正文同一次提交落地，
-        // 不再出现「点进会话，卡片一张张长出来」。
-        rememberTurnReports(session.sessionId, recovered)
-        commitRows(previous => mergeTurnReports(previous, recovered))
-      }
-      else reportCardDiagnostic(rows, wanted, { pages, whole, source: 'network' })
-      markTried()
-    }
-    /** 这一批冷却一会儿再重读（列表又换掉时冷却过期，卡会自己补回来）。 */
-    const markTried = (): void => {
-      const until = Date.now() + CARD_SYNC_COOLDOWN_MS
-      for (const turn of wanted) state.cooling.set(turn, until)
-    }
-    void run().catch(() => {
-      // 补不到就照原样显示：卡片缺席，聊天本身不受影响；冷却过后再试。
-      markTried()
-    }).finally(() => {
-      state.busy = false
-      // 跑的时候列表又变了（补页落地、实时帧收尾）：再来一轮，别把新回合落下。
-      if (state.pending) {
-        state.pending = false
-        setCardSyncTick(tick => tick + 1)
-      }
-    })
-  }, [messages, session.sessionId, cardSyncTick])
-  /**
-   * 这一行是否已被裁决为「停」（秒表定格、状态词收尾）。
-   *
-   * 判据必须**按轮**，不能只看「这一场有没有回合在跑」：
-   * 以前只要 turnLive 就把所有卡都当成在跑，于是新的一轮开始时，上一轮那张
-   * 已经收工的卡也顶着「深度求索中」和**同一个秒表**（秒表是会话级的），
-   * 屏幕上就是两张长得一样的过程卡（真机 2026-10-29 反复复现）。
-   */
-  const newestLoadedTurn = newestFoldTurn(messages)
-  /** 收工判据在 chat/lib/row-phase.ts（T1 收口）：这一行只做装配。 */
+  useChatCardRecovery({
+    sessionId: session.sessionId, messages: structure, cardRecoveryRef, liveClosedTurnsRef,
+    openTurn: openTurnRef.current, tick: cardSyncTick, schedule: () => setCardSyncTick(tick => tick + 1), commitRows,
+  })
   const settledOf = useCallback((message: RenderMessage): boolean => (
     isRowSettled(message, { turnLive, abandonedTurn, runningTurn, newestLoadedTurn })
   ), [turnLive, abandonedTurn, runningTurn, newestLoadedTurn])
@@ -1836,85 +1239,6 @@ function ChatSessionView({
    * one, so the badge grows at reply pace, not message pace. */
   /** Highest turn the reader has seen; the unread tally counts above it. */
   const lastSeenTurnRef = useSessionRef(session.sessionId, 0)
-
-  /**
-   * 回合在跑时每 5 秒重投一次状态。
-   *
-   * 两个作用：① 租约续期（否则 30 秒没输入就「过期」，状态条会在跑动中消失）；
-   * ② 让「卡住了」的判据有机会被重新算——没有新帧的时候，没人触发重算，
-   * 那句提示就永远不出现。
-   */
-  useEffect(() => {
-    if (!running) return
-    const tick = window.setInterval(() => {
-      const rows = messagesRef.current
-      let lastActivityAt: number | undefined
-      for (let index = Math.max(0, rows.length - 8); index < rows.length; index += 1) {
-        const time = rows[index]?.time
-        if (typeof time === 'number' && (lastActivityAt === undefined || time > lastActivityAt)) lastActivityAt = time
-      }
-      const at = Date.now()
-      const activeTurn = getRunningTurn()
-      shadowEvent({
-        type: 'turn',
-        at,
-        source: 'frame',
-        running: true,
-        ...(activeTurn === undefined ? {} : { turnNo: activeTurn }),
-        ...(lastActivityAt === undefined ? {} : { lastActivityAt }),
-      })
-      // 任务/后台任务/目标也一起续租：它们在跑动期间不会变，但租约会过期 ——
-      // 不续的话「有任务」那一版状态条会在 12 秒后自己消失，看起来像丢了。
-      const current = shadowStatusRef.current
-      if (current.plan !== undefined) {
-        shadowEvent({ type: 'plan', at, source: 'snapshot', todo: current.plan.value })
-      }
-      if (current.jobs !== undefined) {
-        shadowEvent({
-          type: 'jobs',
-          at,
-          source: 'snapshot',
-          jobs: current.jobs.value,
-          subagents: current.subagents?.value ?? [],
-        })
-      }
-      if (current.goal !== undefined) {
-        shadowEvent({ type: 'goal', at, source: 'snapshot', goal: current.goal.value })
-      }
-    }, 5_000)
-    return () => { window.clearInterval(tick) }
-  }, [running, shadowEvent])
-
-  /**
-   * 阶段 0 的影子对照。
-   *
-   * 每根条的输入一变就投一次事件，然后比较「影子机说该显示什么」与
-   * 「现在的 UI 实际显示什么」。差异只记录、不改变任何行为。
-   */
-  useEffect(() => {
-    const now = Date.now()
-    // 快照与喂法都在 stream/status-feed.ts（T2 收口）：这里只做「算一帧 → 喂 → 比签名」。
-    const frame = deriveStatusFrame({
-      running,
-      runningTurn,
-      messages,
-      rawRows: stream.folder?.snapshot() ?? messages,
-      queueItems,
-      goal,
-      goalBusy,
-      todo,
-      jobs,
-      subagents,
-    })
-    shadowStatusRef.current = feedStatusFrame(shadowStatusRef.current, frame, now)
-    const view = describeBars(shadowStatusRef.current, now)
-    // 真值推进（判据唯一来源）：只在签名变化时 setState，避免每拍重渲染。
-    const viewSignature = barsSignature(view)
-    if (viewSignature !== barsSignatureRef.current) {
-      barsSignatureRef.current = viewSignature
-      setBars(view)
-    }
-  }, [running, runningTurn, messages, queueItems, goal, goalBusy, todo, jobs, subagents, stream])
 
   /** Jump back to the newest message and re-arm the auto-follower. */
   const jumpToLatest = useCallback(() => {
@@ -2013,16 +1337,11 @@ function ChatSessionView({
   /** 会话内搜索的当前词：跳过去的那一行按它做词级高亮，并把被折叠的长段展开。 */
   const chatHitQuery = chatSearchOpen ? chatSearchTerm.trim() : ''
 
-  // 会话内搜索的**唯一坐标系**：屏幕上的高亮节点。
-  //
-  // 每一处命中的身份 = (messageId, partId, offsetInPart)，与宿主索引返回的
-  // (messageId, partId, matchIndex) **同构**；本地匹配、索引、DOM 定位三处说的是
-  // 同一件事，不再有"整行第 N 处"这种二次推算（历次错位都来自它）。
-  // 计数 = matches.length；跳转 = 直接滚那一格；过程/思考不产生 mark，所以也不会被算计。
+  // Windowed rows use the same searchable corpus as the index, even before it is ready.
   const [chatMarkTotal, setChatMarkTotal] = useState(0)
 
   const {
-    renderedMatches, gotoRenderedMatch, markOfHit, jumpToRenderedMark, stepRenderedMark, searchView,
+    renderedMatches, gotoRenderedMatch, markOfHit, stepRenderedMark, searchView,
   } = useSearchMarks({
     scrollerRef: scrollRef,
     scrollToTarget,
@@ -2037,7 +1356,7 @@ function ChatSessionView({
     chatSearchHits,
     chatSearchMatched,
     chatSearchComplete,
-    pendingPrevPageRef,
+    pendingPrevPageRef, locateSeq,
   })
 
   // 行匹配判据搬进 `chat-search-match.ts`（W3-3）：这里只保留一个把「宿主原始页」
@@ -2215,55 +1534,14 @@ function ChatSessionView({
     setLocateTick(previous => previous + 1)
   }, [locateSeq])
 
-  /**
-   * 「下一个」：屏幕上的命中之间逐格走，走到末位回绕到第一处。
-   * （末位之外没有"更新的"内容，回绕只在眼前循环，不会跳到别处。）
-   */
-  /**
-   * 「下一个/上一个」：沿**索引序列**（全历史逐处）走一格。
-   *
-   * chatSearchAt 是唯一状态：= 第几处命中（0 起）。计数与跳转都用它，
-   * 不再用「屏幕 mark 下标 + 偏移」拼数字（那套在边界上必然错位：8/34 按上一个会算出 34/34）。
-   * 目标在屏幕上就直接滚，没加载就交给翻页，落地后按身份对齐。
-   */
-  const stepSearchHit = useCallback((direction: 'next' | 'prev'): void => {
-    // 导航口径与计数同源：只在**屏幕上的高亮**之间走（一定动、一定一格）。
-    // 屏幕外的命中不参与上下步进 —— 那要靠翻页把那一页载进来（用户按到边界时）。
-    const matches = renderedMatches()
-    if (matches.length === 0) return
-    const current = Math.min(Math.max(chatSearchAt, 0), matches.length - 1)
-    const next = direction === 'next'
-      ? (current + 1) % matches.length
-      : (current - 1 + matches.length) % matches.length
-    gotoRenderedMatch(matches[next], next)
-  }, [chatSearchAt, gotoRenderedMatch, renderedMatches])
-
-  const stepSearchNext = useCallback((): void => {
-    stepSearchHit('next')
-  }, [stepSearchHit])
-
-  /**
-   * 「上一个」：第 1 处再按一次 = 更早还有历史就翻页（8/34 → 7/34 那一侧）；
-   * 真的到头才回绕到最后一处。
-   */
-  const stepSearchPrev = useCallback((): void => {
-    const matches = renderedMatches()
-    if (matches.length === 0) return
-    const current = Math.min(Math.max(chatSearchAt, 0), matches.length - 1)
-    if (current === 0) {
-      // 屏幕第一处再往回：还有更早的历史就翻一页（有"载入中…"），否则回绕到末处。
-      if (hasOlder) {
-        pendingPrevPageRef.current = true
-        loadOlderRef.current(false)
-        window.setTimeout(() => { pendingPrevPageRef.current = false }, 4_000)
-        return
-      }
-      stepSearchHit('prev')
-      return
-    }
-    stepSearchHit('prev')
-  }, [chatSearchAt, hasOlder, renderedMatches, stepSearchHit])
-
+  const stepSearchNext = useCallback(() => { stepRenderedMark('next') }, [stepRenderedMark])
+  const stepSearchPrev = useCallback(() => {
+    if (searchView.at === 0 && hasOlder) {
+      pendingPrevPageRef.current = true
+      loadOlderRef.current(false)
+      window.setTimeout(() => { pendingPrevPageRef.current = false }, 4_000)
+    } else stepRenderedMark('prev')
+  }, [searchView.at, hasOlder, stepRenderedMark])
   // 预取「下一条命中」那一页。
   //
   // 命中在窗口里时跳转是本地活儿（实测 60~90ms）；不在窗口里就得现场读一页历史：
@@ -2286,7 +1564,7 @@ function ChatSessionView({
       if (pendingRef.current || cache.has(beforeSeq)) return
       void loadChatPage(session.sessionId, beforeSeq, controller.signal, undefined, undefined, JUMP_PAGE_ROWS).then(
         page => {
-          if (!controller.signal.aborted && isCurrentSession() && cache === pageCacheRef.current) cache.set(beforeSeq, page)
+          if (!page.stale && !controller.signal.aborted && isCurrentSession() && cache === pageCacheRef.current) cache.set(beforeSeq, page)
         },
         () => undefined,
       )
@@ -2448,7 +1726,7 @@ function ChatSessionView({
     }
     setScrubIndex(scrubTurnIndex(event.clientX, TURN_SCRUB_TRACK_INSET_PX, scrubTrackRight(), maxTurn))
     event.currentTarget.setPointerCapture(event.pointerId)
-  }, [maxTurn])
+  }, [maxTurn, setScrubIndex])
 
   /** Handle drag: the finger's own position picks the turn, so either screen
    *  edge reaches the oldest/newest turn instead of stopping wherever the press
@@ -2458,7 +1736,7 @@ function ChatSessionView({
     if (gesture === undefined || gesture.pointerId !== event.pointerId) return
     if (Math.abs(event.clientX - gesture.startX) > TURN_SCRUB_MOVE_PX) gesture.moved = true
     setScrubIndex(scrubTurnIndex(event.clientX, TURN_SCRUB_TRACK_INSET_PX, scrubTrackRight(), maxTurn))
-  }, [maxTurn])
+  }, [maxTurn, setScrubIndex])
 
   /** Handle release: travel means a scrub, so the release jumps to the pointed
    *  turn. A press that never moved keeps B's behaviour and opens the list,
@@ -2486,7 +1764,7 @@ function ChatSessionView({
       return
     }
     jumpToTurn(entry)
-  }, [jumpToTurn, jumpToTurnNumber, scrubIndex, turnEntries])
+  }, [jumpToTurn, jumpToTurnNumber, scrubIndex, turnEntries, setScrubIndex, onOpenOutline, shownTurn])
 
   /** The browser stole the pointer (scroll takeover, system gesture): close the
    *  scrubber without jumping. Also fires after our own release, where the
@@ -2496,7 +1774,7 @@ function ChatSessionView({
     if (gesture === undefined || gesture.pointerId !== event.pointerId) return
     scrubGestureRef.current = undefined
     setScrubIndex(undefined)
-  }, [])
+  }, [setScrubIndex])
 
   // Finish a pending out-of-window turn jump: the moment the target turn's row
   // shows up, locate it. Until then keep paging back — a jump across hundreds of
@@ -2770,7 +2048,7 @@ function ChatSessionView({
    * the reference context (first 200 chars are enough for the agent). */
   const quoteIntoComposer = useCallback((text: string): void => {
     setQuoted(text.slice(0, 200))
-  }, [])
+  }, [setQuoted])
 
   /** 发出到轮次开跑之间这段窗口的防连点闸门。 */
   const regenerateInFlightRef = useSessionRef(session.sessionId, false)
@@ -2802,21 +2080,41 @@ function ChatSessionView({
     regenerateWatchdogRef,
   })
 
-  /** 幽灵用户行（2026-11-14）：点发送后、宿主回执前先画"我说的那句话"，且**不进 rows**。 */
-  const [outgoing, setOutgoing] = useSessionState<OutgoingFlight | undefined>(session.sessionId, undefined)
+  const sendView = useOutgoingFlight(session.sessionId, messages, queueItems, (sent, first) => {
+    if (first) {
+      const ledger = ledgerSnapshot()
+      void reportProbe?.('send-no-echo', {
+        sessionId: session.sessionId, textLength: sent.text.length, rows: messagesRef.current.length,
+        localSeq: chatStream.stream.folder?.lastSeq ?? -1, batched: chatStream.stream.eventBatch.length,
+        sseLive: mux?.isSseLive?.() === true, accepted: sent.acceptedAt !== undefined,
+        tailLoading: chatStream.stream.tailLoading,
+        visible: typeof document === 'undefined' || document.visibilityState === 'visible',
+        frames: ledger.frames, framesRotated: ledger.rotated,
+      }).catch(() => {})
+    }
+    reloadTail()
+  })
 
   const {
     send, sendEditedMessage, claimCommand, releaseCommand, flushQueue,
   } = useChatComposer({
     sessionId: session.sessionId, mux, offline, runningRef,
+    deliveryBoundary: () => ({
+      afterSeq: chatStream.stream.folder?.lastSeq ?? Number.POSITIVE_INFINITY,
+      priorQueue: new Set(queueItems.map(item => item.id)),
+    }),
     getInput: draftControl.get, setInput, attachImages, setAttachImages, attachFiles, setAttachFiles,
     uploadingFiles, quoted, setQuoted, claimedCommand, setClaimedCommand, getSending, setSending,
     commands, shadowEvent, refreshInbox, refreshGoal, runCommand, removeDraft,
+    openCommand: which => {
+      if (which === 'file') setHostFileOpen(true)
+      else toggleComposerPanel(which)
+    },
     setError, mountedRef,
     focusComposer: () => { requestAnimationFrame(() => { composerRef.current?.focus() }) },
     clearEditMessage: () => { setEditMessage(undefined) },
     onOutgoing: flight => {
-      setOutgoing(flight)
+      sendView.setOutgoing(flight)
       // 发送 = 明确的「跟最新」意图（2026-11-17）：把跟随锁存打开。不开的话
       // `mayAutoPin`（stream/scroll-machine.ts:175）一直返回 false，新回合的行按读者
       // 上一处历史位置落进行窗口之外，窗口只画 spacer —— 真机表现是「正文没显示 +
@@ -2828,112 +2126,10 @@ function ChatSessionView({
     },
   })
 
-  /**
-   * 发送后的三态（2026-11-14，对齐业界 `submitted` 态）：
-   *
-   * | 态 | 判据 | UI |
-   * |---|---|---|
-   * | 幽灵行 | 已点发送、宿主那条用户行还没到（8 秒内） | 自己那句话 + 「已送出」 |
-   * | **等待输出** | 宿主用户行已到（或已回执），本轮还没有任何输出 | **「已送达 · 等待模型响应…」** |
-   * | 正常 | 本轮出现过程内容/正文 | 过程条接管，占位消失 |
-   *
-   * 第二态就是以前完全空着的那段（实测 13.6 秒）：旧实现的占位在宿主行到达时就被认领撤掉。
-   */
-  const sendView = useMemo((): { ghost?: OutgoingFlight; awaiting?: true } => {
-    if (outgoing === undefined) return {}
-    const wanted = normalizeInsertText(outgoing.text)
-    const landed = messages.slice(-40).some(row => row.kind === 'user' && normalizeInsertText(row.text) === wanted)
-    if (messages.some(hasModelOutput)) return {}
-    const ghost = landed || outgoing.ghostExpired === true ? undefined : outgoing
-    const accepted = landed || outgoing.acceptedAt !== undefined
-    // 防闪：回执后 300ms 内开始的输出不该让占位闪一下（短于感知阈值的等待不值得画）。
-    const ready = landed || outgoing.awaitingReady === true
-    return {
-      ...(ghost === undefined ? {} : { ghost }),
-      ...(accepted && ready ? { awaiting: true as const } : {}),
-    }
-  }, [outgoing, messages])
+  const [otherReviews, setOtherReviews] = useSessionState(session.sessionId, 0)
+  const review = useChatOutboxFlush(offline, flushQueue, session.sessionId, setOtherReviews)
 
-  /** 等待态的防闪阈值：回执后 300ms 才允许显示。 */
-  useEffect(() => {
-    if (outgoing === undefined || outgoing.acceptedAt === undefined || outgoing.awaitingReady === true) return
-    const wait = Math.max(0, 300 - (Date.now() - outgoing.acceptedAt))
-    const timer = window.setTimeout(() => {
-      setOutgoing(previous => (previous === undefined ? undefined : { ...previous, awaitingReady: true }))
-    }, wait)
-    return () => { window.clearTimeout(timer) }
-  }, [outgoing?.id, outgoing?.acceptedAt, outgoing?.awaitingReady, setOutgoing])
-
-  /** 幽灵行 8 秒兜底（**真定时器**：旧实现只依赖 messages 变化，宿主不发帧时永远不到期）。 */
-  useEffect(() => {
-    if (outgoing === undefined || outgoing.acceptedAt !== undefined) return
-    const timer = window.setTimeout(() => {
-      setOutgoing(previous => (previous === undefined ? undefined : { ...previous, ghostExpired: true }))
-    }, OUTGOING_TTL_MS)
-    return () => { window.clearTimeout(timer) }
-  }, [outgoing?.id, outgoing?.acceptedAt, setOutgoing])
-
-  /**
-   * 「发出去了却没回音」看门狗（2026-11-15 受控实验之后加的）。
-   *
-   * 判据只有一件事：6 秒内宿主那条用户行没有落地。到点就记现场（`send-no-echo`，
-   * 内容是整份帧台账 → 一眼看出帧到没到）并 `reloadTail()`：尾页走普通 HTTP，不受
-   * 实时链路（宿主按设备过滤 / 断流 / 闸门）影响，内容当场回来，不用重开 PWA。
-   * 18 秒再补一次（宿主可能刚把这条写进日志）。
-   */
-  useEffect(() => {
-    if (outgoing === undefined) return
-    const sent = outgoing
-    let reported = false
-    const check = (): void => {
-      const wanted = normalizeInsertText(sent.text)
-      if (messagesRef.current.slice(-40).some(row => row.kind === 'user' && normalizeInsertText(row.text) === wanted)) return
-      if (!reported) {
-        reported = true
-        const ledger = ledgerSnapshot()
-        void reportProbe?.('send-no-echo', {
-          sessionId: session.sessionId,
-          textLength: sent.text.length,
-          rows: messagesRef.current.length,
-          localSeq: chatStream.stream.folder?.lastSeq ?? -1,
-          batched: chatStream.stream.eventBatch.length,
-          sseLive: mux?.isSseLive?.() === true,
-          accepted: sent.acceptedAt !== undefined,
-          tailLoading: chatStream.stream.tailLoading,
-          visible: typeof document === 'undefined' || document.visibilityState === 'visible',
-          // 判据：这里有 user/message → 帧到了、问题在渲染；没有 → 帧没到、问题在链路。
-          frames: ledger.frames,
-          framesRotated: ledger.rotated,
-        }).catch(() => { /* 上报尽力而为 */ })
-      }
-      reloadTail()
-    }
-    const first = window.setTimeout(check, SEND_ECHO_GRACE_MS)
-    const second = window.setTimeout(check, SEND_ECHO_GRACE_MS * 3)
-    return () => {
-      window.clearTimeout(first)
-      window.clearTimeout(second)
-    }
-  }, [outgoing?.id, reloadTail])
-
-  /** 等待态兜底：模型排队/长上下文也不能让占位永久赖在屏幕上。 */
-  useEffect(() => {
-    if (outgoing === undefined) return
-    const deadline = (outgoing.acceptedAt ?? outgoing.at) + AWAITING_TTL_MS
-    const timer = window.setTimeout(() => { setOutgoing(undefined) }, Math.max(1_000, deadline - Date.now()))
-    return () => { window.clearTimeout(timer) }
-  }, [outgoing?.id, outgoing?.acceptedAt, setOutgoing])
-
-  useChatOutboxFlush(offline, flushQueue)
-
-  /**
-   * 把条子上按下的动作落到宿主。
-   *
-   * 优先走原生 `mobile.goalAction`：它调宿主目标服务，暂停=撤授权、恢复=重新授权，
-   * 与桌面端那条 暂停/继续 完全一致（命令行的 `/goal pause` 改的是 durable 相位，
-   * 语义不同，所以不能当主路）。宿主没装目标服务（老版本/被裁的宿主）时回退到
-   * `/goal …` 命令通道 —— 退化的只是语义精度，动作仍然生效。
-   */
+  // A timeout can mean the mutation succeeded. Only replay on a known legacy host.
   const runGoalAction = useCallback((action: MobileGoalAction, objective?: string): void => {
     setGoalBusy(true)
     const settle = (value: { goal: unknown; activation?: 'armed' | 'disarmed' } | undefined): void => {
@@ -2943,8 +2139,16 @@ function ChatSessionView({
     }
     void goalAction(session.sessionId, action, objective === undefined ? {} : { objective }).then(
       (value) => { settle(value) },
-      () => {
-        // 老宿主：退回命令通道。
+      (reason: unknown) => {
+        const legacy = reason instanceof RpcCallError
+          ? ['unknown-method', 'method-not-found', 'goal-service-unavailable'].includes(reason.error.code)
+          : reason instanceof Error && reason.message === 'unknown method'
+        if (!legacy) {
+          setGoalBusy(false)
+          toast('目标操作未确认，正在刷新状态')
+          refreshGoal()
+          return
+        }
         const line = action === 'pause' ? GOAL_PAUSE_COMMAND
           : action === 'resume' ? GOAL_RESUME_COMMAND
             : action === 'clear' ? GOAL_CLEAR_COMMAND
@@ -2962,7 +2166,7 @@ function ChatSessionView({
         )
       },
     )
-  }, [runCommand, session.sessionId])
+  }, [runCommand, refreshGoal, session.sessionId])
 
   /** 条子上的 `/goal <verb>` 文本 → 原生动作（老宿主回退时仍用原文）。 */
   const handleGoalCommand = useCallback((line: string): void => {
@@ -2992,7 +2196,7 @@ function ChatSessionView({
    * text comes from the render state (full text, or the full reasoning for
    * thinking-only turns) — not from the DOM, where folded bodies are absent.
    * Returns whether a message bubble was hit (suppresses the native menu). */
-  const openCtxFromTarget = (target: EventTarget | null, x: number, y: number): boolean => {
+  const openCtxFromTarget = (target: EventTarget | null, _x: number, y: number): boolean => {
     // 已有文字选区时让位给系统（局部复制优先），不弹自定义菜单。
     if (window.getSelection()?.toString() !== '') return false
     const element = target instanceof Element ? target : null
@@ -3034,7 +2238,11 @@ function ChatSessionView({
       const anchor = tall
         ? { top: y, bottom: y, left: rect.left, right: rect.right }
         : { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right }
-      openCtxAt(x, y, text, raw, message.kind, message.id, step, anchor, element ?? undefined)
+      ctxMenuOpenedAtRef.current = Date.now()
+      setCtxMenu(placeMessageMenu({
+        text, raw, kind: message.kind, messageId: message.id, target: element ?? undefined,
+        row: step?.title || step?.summary ? step : undefined,
+      }, anchor, { width: window.innerWidth, height: window.innerHeight }))
     }
     return true
   }
@@ -3060,48 +2268,6 @@ function ChatSessionView({
     return selection.toString().trim() !== ''
   }, [])
 
-  const openCtxAt = useCallback((
-    x: number,
-    y: number,
-    text: string,
-    raw?: string,
-    kind?: RenderMessage['kind'],
-    messageId?: string,
-    row?: { title: string; summary: string; state: string; command?: string },
-    anchor?: { top: number; bottom: number; left: number; right: number },
-    target?: Element,
-  ): void => {
-    // 尺寸只用来选边：宽固定，高按动作条数估（每项 44 + 内边距 + 行头）。
-    const itemCount = 2 // 引用 / 取消
-      + (row === undefined ? 0 : 1) // 复制这一行
-      + (row?.command === undefined ? 0 : 1) // 复制命令
-      + (raw === undefined || row !== undefined ? 0 : 1) // 复制原文（行级时并入复制整条回复）
-      + 1 // 复制 / 复制整条回复 —— 无条件渲染的一项，文本为空时它也在（漏算会把底部的取消推出屏幕）
-      + (kind === 'user' && messageId !== undefined ? 1 : 0) // 编辑并重新发送
-      + (row === undefined ? 1 : 0) // 分享（行级不提供）
-      + (target === undefined ? 0 : 1) // 选择文字
-    const menuHeight = itemCount * 44 + 12 + (row === undefined ? 0 : 34)
-    const fallback = { top: y - 22, bottom: y + 22, left: x - 30, right: x + 30 }
-    const placement = placeCtxMenu(
-      anchor ?? fallback,
-      { width: CTX_MENU_WIDTH, height: menuHeight },
-      { width: window.innerWidth, height: window.innerHeight },
-    )
-    ctxMenuOpenedAtRef.current = Date.now()
-    setCtxMenu({
-      x: placement.left,
-      y: placement.top,
-      text,
-      raw,
-      ...(kind !== undefined ? { kind } : {}),
-      ...(messageId !== undefined ? { messageId } : {}),
-      ...(row !== undefined && (row.title !== '' || row.summary !== '') ? { row } : {}),
-      ...(target !== undefined ? { target } : {}),
-    })
-  }, [])
-
-  /** File-path links render inside markdown HTML; delegate the click to the
-   * host file opener (postMessage + window.dshOpenFile). */
   /** File-path links render inside markdown HTML. Where the host injects a
    *  native file opener (desktop embedding), the tap delegates to it; a
    *  standalone phone has no such hook, so the tap opens the in-chat preview
@@ -3136,7 +2302,7 @@ function ChatSessionView({
       return
     }
     setPreviewPath(path)
-  }, [])
+  }, [setLightboxSrc, setPreviewPath])
 
   /* ── code-block pinch zoom (two fingers, transform scale) ──────────── */
 
@@ -3434,14 +2600,7 @@ function ChatSessionView({
     initialFocusMessageId, initialFocusPartId, locateTick,
   })
 
-  /* ── voice input ── 实现见 views/chat/use-chat-voice.ts（S4b 从本文件搬出） ── */
-
-  /**
-   * Stop the active turn (desktop parity: the composer's primary button
-   * becomes a stop button while running). The turn/end frame arriving over
-   * mux flips the button back; a failed request surfaces through the chat
-   * error line.
-   */
+  // session.cancel acknowledges the request. The stream confirms the end of a turn.
   const stopTurn = useCallback(() => {
     if (chat.store.getState().stopping) return
     setStopping(true)
@@ -3450,7 +2609,7 @@ function ChatSessionView({
         setStopping(false)
         // 按了停止要给一句回应：以前只有底部状态行消失，用户不知道是停了还是崩了
         // （2026-11-01 真机：按停止后界面上什么都没发生，只能再看一遍列表）。
-        toast('已停止这一轮')
+        toast('已请求停止本轮')
       },
       (reason: unknown) => {
         setStopping(false)
@@ -3466,7 +2625,8 @@ function ChatSessionView({
   // as "上下文 --".
   const contextUsage = useMemo(() => {
     const window = contextPressure?.contextWindow
-    const pressure = contextPressure?.pressureTokens
+    // 与 DSH 0.4 桌面端一致，压缩后先用最新估算，旧宿主沿用上次请求用量。
+    const pressure = contextPressure?.projectedTokens ?? contextPressure?.pressureTokens
     if (window === undefined || window <= 0 || pressure === undefined || pressure < 0) return undefined
     const pct = Math.min(100, Math.max(0, Math.round(pressure / window * 100)))
     return { pct, window, pressure }
@@ -3474,9 +2634,9 @@ function ChatSessionView({
 
   /** 面板底部的两个详情入口：先关面板，再把宿主页面的数据交出去。 */
   const openContextPage = (): void => {
-    if (onOpenContext === undefined || contextUsage === undefined) return
+    if (onOpenContext === undefined || contextUsage === undefined || contextPressure === undefined) return
     setComposerPanelOpen(false)
-    onOpenContext({ contextWindow: contextUsage.window, pressureTokens: contextUsage.pressure })
+    onOpenContext(contextPressure)
   }
   const openApprovalPage = (): void => {
     if (onOpenApprovalMode === undefined || permissions === undefined) return
@@ -3598,46 +2758,16 @@ function ChatSessionView({
     )
   }, [pickerBusy, permissions, session.sessionId])
 
-  // Quick-command context: the newest SETTLED assistant reply carries a code
-  // fence — that's when the code follow-ups make sense to offer. Scanning
-  // settled rows only also keeps this memo stable across stream frames (a
-  // pending row's text changes every chunk, which would re-run the
-  // includes() scan on the whole accumulated text per frame). 压缩上下文
-  // is context-free and always offered.
-  // 一次性现场探针：把"状态里有几行报告、DOM 里真的画出几个"一起报回去。
-  // 卡片问题只有这个对照能定位（行在状态里、却没画出来 = 渲染丢行）。
+  // Defer the O(n) summary until the one-shot DOM probe actually reads it.
   paintProbeRef.current = {
-    liveTurn,
-    running,
-    anchored: turnStartAt !== null,
-    rows: messages.length,
-    tails: messages
-      .map((message, index) => ({ message, index }))
-      .filter(({ message }) => message.kind === 'turn')
-      .map(({ message, index }) => ({
-        turn: message.turn ?? null,
-        index,
-        produced: message.produced?.length ?? 0,
-        delivered: message.deliverables?.length ?? 0,
-      })),
+    liveTurn, running, anchored: turnStartAt !== null, rows: messages.length,
+    get tails() {
+      return messages.flatMap((message, index) => message.kind === 'turn' ? [{
+        turn: message.turn ?? null, index,
+        produced: message.produced?.length ?? 0, delivered: message.deliverables?.length ?? 0,
+      }] : [])
+    },
   }
-
-  // Re-pin to the tail while the reader is at the bottom and the content
-  // height settles. The opening scrollToBottom lands on an ESTIMATED height
-  // in windowed mode (rows are measured after the first paint), and the
-  // last-message key never changes when the measurement converges, so the
-  // stream follower above would never re-fire. A reader who never scrolled
-  // away follows the settled tail; one who scrolled up through history is
-  // left alone (same gap guard).
-  // A full render (non-windowed) is exact AT the moment it scrolls, but the
-  // list keeps growing afterwards — the page lands after the cache seed, the
-  // recovered report card is merged in, images resolve — and each append drops
-  // the reader that far above the tail. 真机实测：进会话后距底 1135px，最新一轮
-  // 的交付物卡片就在屏幕下方，看起来"卡片没了"。所以两种渲染模式都要补。
-  // The re-pin defers to the next frame: the measurement just landed in
-  // state, and the DOM height only reflects it after React commits —
-  // reading it synchronously would pin to the PREVIOUS (estimated) height
-  // and yank the view away from the real tail.
   /** 上一次补底时的尾行 key 与行数：分辨"列表真的长了"和"只是测量收敛"。 */
   const lastTailKeyRef = useSessionRef<string | undefined>(session.sessionId, undefined)
   const lastRowCountRef = useSessionRef(session.sessionId, 0)
@@ -3648,18 +2778,14 @@ function ChatSessionView({
     // 判据是"读者自己滚走过没有"，不是间距快照：程序化滚动不开火 scroll 事件，
     // 进会话时间距快照还是"未知"（MAX），照它挡就一辈子不补。
     if (showJumpToLatest) return
-    // 全量渲染（非窗口化）只在**列表真的长了**才补：进会话先画缓存、随后落页、
-    // 再并回补出来的报告卡、图片再撑开 —— 每一次都会把"当时贴着底"的读者留在
-    // 上方（真机实测距底 1135px，最新一轮卡片就在屏幕外）。缓存尾页和网络页常常
-    // 结束在同一条消息上，末尾 key 不变，只是前面多出几行 —— 所以行数也算。
+    // 末行标识不变时，补入的历史行也可能改变布局。
     const tail = messages[messages.length - 1]
     const tailKey = tail === undefined ? undefined : messageKey(tail)
     const appended = tailKey !== undefined && tailKey !== lastTailKeyRef.current
     const grew = messages.length > lastRowCountRef.current
     // 读者滚走（手势把 stick 关掉）就不补；只看 showJumpToLatest 有竞态（setState 还没提交时新消息先到）。
     if ((!appended && !grew) || !mayAutoPin(scrollStateRef.current, Date.now())) return
-    // 补到底之后才记账：这一帧的 rAF 可能被下一次渲染清掉，提前记账会把该补的
-    // 那次吃掉。行全渲染 ⇒ commit 后的这一刻 DOM 已经是最终高度，直接补。
+    // 已确认读者处于跟随状态，再更新最后一次贴底的记录。
     lastTailKeyRef.current = tailKey
     lastRowCountRef.current = messages.length
     pinToRealBottom()
@@ -3717,19 +2843,28 @@ function ChatSessionView({
   const moreTurns = moreOpen ? collectArtifacts(messages) : []
   const moreArtifactCount = moreTurns[0]?.files.length ?? 0
 
+  const toggleChatSearch = () => {
+    setChatSearchOpen(open => !open)
+    setChatSearchTerm('')
+  }
   return (
     <div className="chat">
       <ChatHeader
+        onSearch={toggleChatSearch}
         onOpenDrawer={onOpenDrawer === undefined ? undefined : () => { onOpenDrawer(collectArtifacts(messages)) }}
         onBack={onBack}
         {...(workspaceName === undefined ? {} : { workspaceName })}
-        title={title}
+        title={displaySessionTitle(session, title)}
         onMore={() => { setMoreOpen(true) }}
         {...(runBadgeBits(todo, jobs, subagents).length === 0 ? {} : {
           run: <RunBadge todo={todo} jobs={jobs} subagents={subagents} onOpen={() => { setRunStatusOpen(true) }} />,
         })}
       />
-      <OfflineBanner offline={offline} />
+      {!hostUnavailable && <OfflineBanner offline={offline} />}
+      {!offline && !review && otherReviews > 0 && onOpenTasks && <OtherReviews count={otherReviews} open={onOpenTasks} />}
+      {review && <OutboxReview key={review.id} {...review} />}
+      <QueuedRecovery key={session.sessionId} sessionId={session.sessionId} items={queueItems}
+        rows={messages} running={running || session.running === true || offline || loading} setInput={setInput} />
       <ChatSearchBar
         open={chatSearchOpen}
         term={chatSearchTerm}
@@ -3746,7 +2881,7 @@ function ChatSessionView({
         onNext={() => { stepSearchNext() }}
         onClose={() => { setChatSearchOpen(false); setChatSearchTerm('') }}
       />
-      {error !== undefined && <p className="mobile-error mobile-pad">{error}</p>}
+      {!hostUnavailable && error !== undefined && <p className="mobile-error mobile-pad">{error}</p>}
       <div
         className="chat-scroll"
         ref={ref => { scrollRef.current = ref ?? undefined }}
@@ -3763,7 +2898,7 @@ function ChatSessionView({
       >
         <ChatRows scrollRef={scrollRef} onGeometryShift={scrollHandle.scrollBy} onRowsResized={scrollHandle.scheduleResizePin}
           messages={messages}
-          {...(delivery === undefined ? {} : { delivery })}
+          {...(delivery === undefined ? {} : { delivery, deliveryFailed })}
           {...(sendView.ghost === undefined ? {} : { outgoing: sendView.ghost })}
           {...(sendView.awaiting === true ? { awaitingOutput: true } : {})}
           sessionId={session.sessionId}
@@ -3782,12 +2917,14 @@ function ChatSessionView({
           rowOfInterrupted={rowOfInterrupted}
           rowKeyOf={messageKey}
           estimateHeight={estimateMessageHeight}
-          focusMsgId={focusMsgId}
+          focusMsgId={focusMsgId} focusTick={locateTick}
           chatHitQuery={chatHitQuery}
           effectiveFocusQuery={effectiveFocusQuery}
           regenerateFor={regenerateFor}
           stickyProcRow={stickyProcRow}
-          hasOlder={hasOlder}
+          hasOlder={hasOlder && !offline}
+          gaps={pager.gaps}
+          cachedOnly={hostUnavailable}
           loading={loading}
           olderLoading={olderLoading}
           entryAnswered={entryAnswered}
@@ -3858,61 +2995,65 @@ function ChatSessionView({
           onClose={() => { setRunStatusOpen(false) }}
         />
       )}
-      {/* C 案底栏：队列条 → 输入行 → 元信息行。模型与权限面板浮在整块底栏之上。 */}
       <div className="chat-dock">
-        <ComposerSection
-          draft={{ sessionId: session.sessionId, quoted, setQuoted }}
-          attachments={{
-            attachImages,
-            setAttachImages,
-            attachFiles,
-            setAttachFiles,
-            retryStaged,
-            addImage,
-          }}
-          commands={{
-            commands,
-            claimedCommand,
-            claimCommand,
-            releaseCommand,
-            setPlusOpen,
-          }}
-          turn={{
-            running,
-            stopArmed,
-            setStopArmed,
-            store: chat.store,
-            stopTurn,
-            send,
-          }}
-          inputBox={{ composerRef, mobileEnterToSend }}
-          voice={{
-            open: voiceOpen,
-            phase: voicePhase,
-            partial: voicePartial,
-            elapsed: voiceElapsed,
-            statusText: voiceStatus.text,
-            waveRef: voiceWaveRef,
-            start: openVoice,
-            finish: finishVoice,
-            cancel: closeVoice,
-          }}
-          queue={{
-            detail: [
-              <QueueCard
-                key="queue"
-                sessionId={session.sessionId}
-                items={queueItems}
-                running={running}
-                onEdit={handleQueueEdit}
-                onRemove={handleQueueRemove}
-                onSteer={handleQueueSteer}
-                onWithdraw={handleQueueWithdraw}
-              />,
-            ],
-          }}
-        />
         <ComposerMeta
+          renderComposer={(modelButton, renderMeta) => (
+            <ComposerSection
+              meta={{ modelButton, renderMeta }}
+              draft={{ sessionId: session.sessionId, quoted, setQuoted }}
+              attachments={{
+                attachImages,
+                setAttachImages,
+                attachFiles,
+                setAttachFiles,
+                retryStaged,
+                addImage,
+              }}
+              commands={{
+                commands, retry: retryCommands,
+                claimedCommand,
+                claimCommand,
+                releaseCommand,
+                setPlusOpen,
+              }}
+              turn={{
+                running, offline,
+                stopArmed,
+                setStopArmed,
+                store: chat.store,
+                stopTurn,
+                send,
+              }}
+              inputBox={{ composerRef, mobileEnterToSend }}
+              voice={{
+                open: voiceOpen,
+                phase: voicePhase,
+                partial: voicePartial,
+                elapsed: voiceElapsed,
+                statusText: voiceStatus.text,
+                waveRef: voiceWaveRef,
+                start: openVoice,
+                finish: finishVoice,
+                cancel: closeVoice,
+              }}
+              queue={{
+                detail: [
+                  <QueueCard
+                    key="queue"
+                    sessionId={session.sessionId}
+                    items={queueItems}
+                    running={running}
+                    onEdit={handleQueueEdit}
+                    onRemove={handleQueueRemove}
+                    onSteer={handleQueueSteer}
+                    blocked={offline ? '离线，等待连接' : pendingApprovals.length ? '等待审批' : pendingQuestions.length ? '等待回答' : undefined}
+                    onResume={resumeAllowed ? handleQueueResume : undefined}
+                    onWithdraw={handleQueueWithdraw}
+                  />,
+                ],
+              }}
+            />
+          )}
           currentModel={currentModel}
           permissions={permissions}
           modelCatalog={modelCatalog}
@@ -3956,7 +3097,7 @@ function ChatSessionView({
         notify={toast}
         commandOpen={commandOpen}
         closeCommand={() => { setCommandOpen(false) }}
-        commands={commands}
+        commands={commands} retry={retryCommands}
         claimCommand={claimCommand}
         quotePathForReference={quotePathForReference}
       />
@@ -3980,10 +3121,7 @@ function ChatSessionView({
           moreOpen, setMoreOpen, exportOpen, setExportOpen,
           artifactCount: moreArtifactCount,
           onOpenArtifacts: onOpenArtifacts === undefined ? undefined : () => { onOpenArtifacts(moreTurns) },
-          onToggleSearch: () => {
-            setChatSearchOpen(open => !open)
-            setChatSearchTerm('')
-          },
+          onToggleSearch: toggleChatSearch,
           onOpenSettings,
           onOpenTasks,
           onCopyExport: copyExport, onDownloadExport: downloadExport, onDownloadLongImage: downloadLongImage,
@@ -3996,10 +3134,7 @@ function ChatSessionView({
           onQuote: quoteIntoComposer, onSelectText: selectTextBlock,
           onEdit: setEditMessage, edit: editMessage,
           onCancelEdit: () => { setEditMessage(undefined) },
-          onConfirmEdit: (value) => {
-            const target = editMessage
-            if (target !== undefined) sendEditedMessage(target.messageId, value)
-          },
+          onConfirmEdit: sendEditedMessage,
         }}
       />
     </div>

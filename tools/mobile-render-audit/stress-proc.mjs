@@ -9,9 +9,10 @@
  *   B. 静置会话，逐个进 1 次（历史行/交付卡不许减少、不许被改写）
  *   C. 跨会话往返（聊天 → 抽屉 → 换会话 → 抽屉 → 回来）
  *
- * 用法：node tools/mobile-render-audit/stress-proc.mjs
+ * 默认只读 B/C。--running 配合 PALM_TEST_SESSION 还可观察已在运行的回合。
  */
-import pw from 'file:///C:/Users/Administrator/.dsh/skills/feishu-report/node_modules/playwright/index.js'
+import { launchBrowser } from '../lib/mobile-browser.mjs'
+import { verifyEntry } from './session-sample.mjs'
 import { PAIR_DEVICE_ID } from '../lib/pair-cookie.mjs'
 
 const BASE = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
@@ -62,31 +63,24 @@ const sampleOnce = page => page.evaluate(() => {
   }
 })
 
-const browser = await pw.chromium.launch({ channel: 'chrome', headless: true })
+const browser = await launchBrowser()
 const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
-await ctx.addCookies([{ name: 'dsh_pair', value: PAIR, domain: '127.0.0.1', path: '/' }])
+await ctx.addCookies([{ name: 'dsh_pair', value: PAIR, url: BASE }])
 
 let frames = 0
 const violations = []
 const note = (kind, detail) => violations.push({ kind, detail })
 
-// ── A. 在跑会话：**只复用** PALM_TEST_SESSION，绝不新建会话 ────────────────
-//    2026-10-31 用户要求：不要开一堆会话来测。没有测试会话就跳过 A 段，
-//    B/C 两段（静置会话、跨页往返）不需要发消息，照常跑。
-const SID = process.env.PALM_TEST_SESSION
+const running = process.argv.includes('--running')
+const SID = running ? process.env.PALM_TEST_SESSION : undefined
+if (running && (!SID || process.argv.includes('--idle'))) throw new Error('指定 PALM_TEST_SESSION 并单独使用 --running')
 let procEverSeen = 0
 const entryStats = []
 
-if (SID === undefined || SID === '') {
-  console.log('A 段：未提供 PALM_TEST_SESSION，跳过“在跑会话”这一段（不新建会话）')
-} else {
-  console.log(`A 段：复用 ${String(SID).slice(0, 18)}… 起长回合，反复进入 ${ENTRIES} 次`)
-  await rpc('session.prompt', {
-    sessionId: SID,
-    mode: 'queue',
-    content: [{ type: 'text', text: '用 bash 跑 python -c "import time; time.sleep(40)"，完成后说"好了"。' }],
-  })
-  await new Promise(resolve => setTimeout(resolve, 8000))
+if (SID) {
+  const state = await rpc('mobile.sessionState', { sessionId: SID, rows: false })
+  if (!state?.ok || !(state.value?.running || state.value?.turn?.running)) throw new Error('指定会话当前没有运行中的回合')
+  console.log(`A 段：只读观察现有回合，反复进入 ${ENTRIES} 次`)
 }
 for (let entry = 1; SID !== undefined && SID !== '' && entry <= ENTRIES; entry += 1) {
   const page = await ctx.newPage()
@@ -123,7 +117,7 @@ for (let entry = 1; SID !== undefined && SID !== '' && entry <= ENTRIES; entry +
   entryStats.push({ entry, sawProc, framesWithProcessData })
   await page.close()
 }
-console.log(`   出现过程卡的进入次数：${procEverSeen}/${ENTRIES}`)
+if (SID) console.log(`   出现过程卡的进入次数：${procEverSeen}/${ENTRIES}`)
 const missed = entryStats.filter(stat => !stat.sawProc)
 for (const stat of missed) {
   console.log(`   未出卡的进入 #${stat.entry}：该次采样窗口里有过程数据的帧数=${stat.framesWithProcessData}`)
@@ -134,14 +128,15 @@ if (SID !== undefined && SID !== '' && procEverSeen === 0) note('never-showed-pr
 
 // ── B. 静置会话：历史行与交付卡不许减少 ────────────────────────────────
 const list = (await rpc('session.list', { workspaceId: WS }))?.value?.items ?? []
-const idleIds = list.map(row => row.sessionId ?? row.id).filter(id => id !== SID).slice(0, IDLE_SESSIONS)
-console.log(`B 段：静置会话 ${idleIds.length} 个，各进 1 次看是否稳定`)
-for (const id of idleIds) {
+const idleIds = []
+const candidates = list.filter(row => !row.running && (!row.blank || (row.sessionId ?? row.id) === process.env.PALM_VISUAL_COMPOSER))
+  .map(row => row.sessionId ?? row.id).filter(id => id && id !== SID).slice(0, IDLE_SESSIONS)
+if (!candidates.length) note('missing-idle-sessions', {})
+console.log(`B 段：静置会话 ${candidates.length} 个，各进 1 次看是否稳定`)
+for (const id of candidates) {
   const page = await ctx.newPage()
   await page.goto(`${BASE}/m/?debug=1&workspace=${WS}&session=${encodeURIComponent(id)}`, { waitUntil: 'domcontentloaded' })
   let previousRows = 0
-  let previousCards = 0
-  let previousText = ''
   /** 每张卡（按行 id）上一次的文案：只有**同一张卡**被改写才算问题。 */
   const previousCardText = new Map()
   for (let i = 0; i < FRAMES; i += 1) {
@@ -149,6 +144,7 @@ for (const id of idleIds) {
     const snap = await sampleOnce(page)
     frames += 1
     if (snap.rows < previousRows) note('rows-went-backwards', { session: String(id).slice(0, 13), at: `${(i + 1) * 50}ms`, from: previousRows, to: snap.rows })
+    previousRows = Math.max(previousRows, snap.rows)
     // 会话**正在跑**时不判：这一轮还在产出，卡片本来就该跟着变。
     // 判据要的是"收工后同一张卡不再被改写"。
     const busy = await page.evaluate(() => {
@@ -164,18 +160,18 @@ for (const id of idleIds) {
         previousCardText.set(cardId, current)
       }
     }
-    previousRows = Math.max(previousRows, snap.rows)
-    previousCards = Math.max(previousCards, snap.cards ?? previousCards)
-    previousText = snap.firstCardText
   }
+  if (await verifyEntry(id, previousRows, process.env.PALM_VISUAL_COMPOSER, page, rpc)) idleIds.push(id)
+  else console.log('   空会话的宿主历史和页面空态已核对')
   await page.close()
 }
 
 // ── C. 跨会话往返：聊天 → 抽屉 → 换会话 → 抽屉 → 回来 ─────────────────
+if (idleIds.length < 2) throw new Error('跨会话往返至少需要两条有消息的静置会话')
 console.log('C 段：跨会话往返（聊天 → 抽屉 → 换会话 → 回来）')
 {
   const page = await ctx.newPage()
-  await page.goto(`${BASE}/m/?debug=1&workspace=${WS}`, { waitUntil: 'domcontentloaded' })
+  await page.goto(`${BASE}/m/?debug=1&workspace=${WS}&session=${encodeURIComponent(idleIds[0] ?? '')}`, { waitUntil: 'domcontentloaded' })
   // 单一会话页（2026-11-08 起）：`?workspace=` 直接进上次的会话，没有独立列表页。
   // 「返回」这次由会话抽屉承担：打开 → 点另一行 → 再开 → 点回来。
   const waitChatRows = async (maxMs) => {
@@ -199,26 +195,33 @@ console.log('C 段：跨会话往返（聊天 → 抽屉 → 换会话 → 回�
     note('drawer-rows-not-rendered', {})
     return false
   }
+  const active = () => page.evaluate(() => JSON.parse(localStorage.getItem('dsh-palm.last-chat.v1') ?? '{}')?.sessionId)
+  const switchTo = async (from, to) => {
+    const target = page.locator('.palm-drawer-rows li').filter({ has: page.locator('.palm-drawer-row') })
+    const index = await target.evaluateAll((nodes, id) => nodes.findIndex(node => node.dataset.sessionId === id), to)
+    if (index < 0 || from === to) throw new Error('无法定位另一条静置会话')
+    const selector = await page.evaluate(id => '.palm-drawer-rows li[data-session-id="' + CSS.escape(id) + '"] .palm-drawer-row', to)
+    await page.locator(selector).click({ timeout: 15000 })
+    await page.waitForFunction(id => {
+      return JSON.parse(localStorage.getItem('dsh-palm.last-chat.v1') ?? '{}')?.sessionId === id
+        && !document.querySelector('.palm-drawer') && !!document.querySelector('[data-message-id]')
+    }, to, { timeout: 12000 })
+  }
   const inChat = await waitChatRows(12_000)
   if (inChat.rows === 0) note('chat-empty-after-nav', { rows: inChat.rows })
+  const original = await active()
+  if (!original || original !== idleIds[0]) note('unexpected-initial-session', {})
   if (await openDrawer()) {
-    const rows = page.locator('.palm-drawer-rows li')
-    const count = await rows.count()
-    if (count < 2) {
-      note('drawer-too-few-sessions', { rows: count })
+    const current = await page.locator('.palm-drawer-rows li:has(.palm-drawer-row-current)').getAttribute('data-session-id')
+    const next = await page.locator('.palm-drawer-rows li').evaluateAll((nodes, ids) =>
+      nodes.map(node => node.dataset.sessionId).find(id => ids.includes(id)), idleIds.slice(1))
+    if (current !== original || !next) {
+      note('drawer-no-switch-target', { visible: await page.locator('.palm-drawer-row').count() })
     } else {
-      await rows.nth(1).click({ timeout: 15_000 })
-      const switched = await waitChatRows(12_000)
-      if (switched.rows === 0) note('chat-empty-after-switch', { rows: switched.rows })
+      await switchTo(original, next)
       if (await openDrawer()) {
-        const rowsBack = page.locator('.palm-drawer-rows li')
-        if (await rowsBack.count() > 0) {
-          await rowsBack.first().click({ timeout: 15_000 })
-          const back = await waitChatRows(12_000)
-          if (back.rows === 0) note('chat-empty-after-back', { rows: back.rows })
-        } else {
-          note('drawer-rows-not-rendered', { after: 'switch' })
-        }
+        await switchTo(next, original)
+        console.log('   已核对会话标识变化并返回原会话')
       }
     }
   }
@@ -229,6 +232,6 @@ await browser.close()
 
 console.log(`\n采样 ${frames} 帧｜违规 ${violations.length} 条`)
 for (const bad of violations.slice(0, 8)) console.log('  ✗', bad.kind, JSON.stringify(bad.detail).slice(0, 120))
-console.log(violations.length === 0 ? '结论：过程条消失/误报已完成/历史回退 均未复现 ✓' : '结论：仍有问题 ✗')
-console.log(SID === undefined || SID === '' ? '（A 段已跳过：未新建任何会话）' : `复用的测试会话: ${SID}`)
+console.log(violations.length ? '结论：仍有问题 ✗' : SID ? '运行中、历史和往返检查通过' : '静置历史和跨会话往返检查通过')
+if (!SID) console.log('本轮只读静置会话，运行中过程条另用 --running 验证。')
 process.exit(violations.length === 0 ? 0 : 1)

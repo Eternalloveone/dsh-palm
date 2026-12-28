@@ -7,9 +7,7 @@
  * 与正文之间靠留白分开；进度只由过程条的点阵表达，不再有第二种。
  *
  * 三条硬规则：
- * 1. ** whale 是纯内联 SVG**：禁 emoji、禁图片资源。11 种状态共用一枚尾鳍，
- *    识别交给底色（运行靛 / 完成绿 / 失败红 / 等待琥珀 / 未知灰）与文案。
- *    当前是手绘简化尾鳍，拿到官方素材只需替换 `WHALE_TAIL`。
+ * 1. 鲸尾使用逐帧 PNG 蒙版，静态 SVG 用于减弱动效及不支持蒙版的环境。
  * 2. **平铺、不抢注意力**：没有底色块与描边；一屏里最亮的东西应该是正文。
  * 3. **触控 ≥44px**：行本身只有 22px 视觉高度；给了 `onOpen` 时外层由 `ListRow`
  *    撑到 `--palm-hit`。
@@ -114,10 +112,7 @@ function WhaleMark({ kind }: { kind: StatusStripKind }) {
 /**
  * 化灰引擎的时间轴（毫秒）。全部由 canvas 自己推帧，与样式表无关。
  *
- * - 0–220ms：旧词按 y 自下而上剥落（底先碎、顶后走），被风带向画面右后方；
- * - 120–420ms：灰从右后方飘回来补成形（顶先落、由虚变实）。
- *
- * 两段刻意重叠 130ms：先散后聚若完全不重叠，中间会空掉一百多毫秒，看着像卡住。
+ * 旧词先散开，新词从 GATHER_START 开始回流，WORD_WIND_MS 后恢复文本。
  */
 /*
  * 粒子物理参数 —— 用户在调速面板上定稿的 A 组（2026-11-16）。
@@ -509,7 +504,7 @@ export function StatusStrip({ kind, label, detail, right, size = 'main', onOpen,
       <span className="palm-strip-body">
         <WhaleMark kind={kind} />
         <span data-part="main">
-          {label === '' ? null : <b data-part="label">{wind ? <StripWord word={label} /> : label}</b>}
+          {label === '' ? null : <b data-part="label" data-wind={wind || undefined}>{wind ? <StripWord word={label} /> : label}</b>}
           {mini || detail === undefined ? null : <span data-part="detail">{detail}</span>}
         </span>
         {mini || right === undefined ? null : <span data-part="right" data-role="strip-time">{right}</span>}

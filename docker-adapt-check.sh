@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 在容器里评估 dsh-palm 与 DSH SDK 的兼容性（安装 / typecheck / 单测）。
-# 用法：bash docker-adapt-check.sh [目标版本]   （不给就用每包最高发布版）
+# 用法：bash docker-adapt-check.sh [目标版本]   （默认使用工作区固定的 SDK）
 set -uo pipefail
 . /repo/docker-adapt-lib.sh
 
@@ -13,41 +13,26 @@ cd "$WORK"
 # dep-cycles 脚本）。容器里只拷了 package 目录；这里补齐根布局，避免与 SDK 无关的假红。
 mkdir -p /tools /packages
 cp /repo/tools/budget.json /repo/tools/dep-cycles.mjs /tools/
+mkdir -p /tools/mobile-perf /scripts
+cp /repo/tools/mobile-perf/*.mjs /repo/tools/mobile-perf/budget.json /tools/mobile-perf/
+cp /repo/scripts/release.mjs /scripts/
 cp /repo/README.md /README.md
 ln -sfn /w /packages/dsh-palm
 
-echo "=== 目标：${TARGET:-(每包最高发布版)} ==="
+echo "=== 目标：${TARGET:-(工作区 SDK)} ==="
 TARGET="$TARGET" node -e '
 const fs = require("fs");
 const target = process.env.TARGET || "";
 const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-const names = new Set();
+if (target && !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(target)) throw Error("Expected an exact DSH version");
+// 各包随宿主同步发布。缺包时让 npm 明确报错，避免混入别的版本得到假绿结果。
 for (const name of Object.keys(pkg.devDependencies ?? {})) {
-  if (name.startsWith("@deepseek-ai/dsh-")) names.add(name);
+  if (!name.startsWith("@deepseek-ai/dsh-")) continue;
+  if (target) pkg.devDependencies[name] = target;
+  console.log("  " + name.padEnd(46) + pkg.devDependencies[name]);
 }
-const parse = (v) => { const [core, pre] = v.split("-"); return { nums: core.split(".").map(Number), pre: pre ?? "" }; };
-const cmp = (a, b) => {
-  const A = parse(a); const B = parse(b);
-  for (let i = 0; i < 3; i += 1) if ((A.nums[i] ?? 0) !== (B.nums[i] ?? 0)) return (A.nums[i] ?? 0) - (B.nums[i] ?? 0);
-  if (A.pre === B.pre) return 0;
-  if (A.pre === "") return 1;
-  if (B.pre === "") return -1;
-  return A.pre < B.pre ? -1 : 1;
-};
-(async () => {
-  const rows = [];
-  for (const name of names) {
-    const res = await fetch("https://registry.npmjs.org/" + name.replace("/", "%2f"));
-    if (!res.ok) { rows.push([name, "MISSING", "missing"]); continue; }
-    const versions = Object.keys((await res.json()).versions ?? {});
-    const picked = versions.includes(target) ? target : versions.sort(cmp).pop();
-    rows.push([name, picked, versions.includes(target) ? "精确" : (target === "" ? "最高" : "退到最高")]);
-    pkg.devDependencies[name] = picked;
-  }
-  fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
-  for (const [name, picked, note] of rows) console.log("  " + name.padEnd(46) + String(picked).padEnd(18) + note);
-})();
-'
+fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+' || exit 2
 
 echo "=== npm install ==="
 if ! npm install --no-audit --no-fund --legacy-peer-deps >/tmp/adapt-install.log 2>&1; then

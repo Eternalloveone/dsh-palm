@@ -12,16 +12,23 @@
  */
 import type { WorkspaceView } from '../../api-proxy-types'
 
-let cached: { at: number; items: WorkspaceView[] } | undefined
+interface CachedRoster {
+  at: number
+  items: WorkspaceView[]
+  pinnedSessionIds?: string[]
+  canPinSessions?: boolean
+}
+
+let cached: CachedRoster | undefined
 let inFlight: Promise<WorkspaceView[]> | undefined
 
 /** 还没有过期的那份花名册（由调用方比较时间戳，窗口常量在 data/limits.ts）。 */
-export function rosterCached(): { at: number; items: WorkspaceView[] } | undefined {
+export function rosterCached(): CachedRoster | undefined {
   return cached
 }
 
 /** 记下刚取到的花名册（`at` 由调用方给，方便测试注入时钟）。 */
-export function setRosterCached(value: { at: number; items: WorkspaceView[] } | undefined): void {
+export function setRosterCached(value: CachedRoster | undefined): void {
   cached = value
 }
 

@@ -5,7 +5,7 @@
  * 真机现象：会话还没跑完，最下面挂着上一轮的交付卡（账本最新一条是上一轮，
  * 而"上一轮有收工证据"永远成立）。
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { render } from '@testing-library/react'
 import { ChatRows, type ChatRowsView } from './chat-rows.tsx'
 
@@ -154,6 +154,19 @@ describe('画面自洽', () => {
       <ChatRows {...viewOf({ messages: [assistant(1)], delivery: delivery(1), running: false, runningKnown: false })} />,
     )
     expect(container.querySelectorAll('.chat-turn-tail')).toHaveLength(0)
+  })
+
+  it('同一组行在运行态补齐后才挂交付卡时，单独请求滚动所有者核实贴底', () => {
+    const onRowsResized = vi.fn()
+    const view = viewOf({ messages: [assistant(1)], delivery: delivery(1), running: false, runningKnown: false, onRowsResized })
+    const { container, rerender } = render(<ChatRows {...view} />)
+    expect(container.querySelector('.chat-turn-tail-row')).toBeNull()
+    onRowsResized.mockClear()
+    rerender(<ChatRows {...view} runningKnown />)
+    expect(container.querySelector('.chat-turn-tail-row')).not.toBeNull()
+    expect(onRowsResized).toHaveBeenCalledTimes(1)
+    rerender(<ChatRows {...view} runningKnown hostNowMs={AT + 1000} />)
+    expect(onRowsResized).toHaveBeenCalledTimes(1)
   })
 
   it('running 已有结论且已收工：卡照旧画（不误伤正常显示）', () => {

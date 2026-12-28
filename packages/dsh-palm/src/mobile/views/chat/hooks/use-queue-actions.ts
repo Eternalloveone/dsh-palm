@@ -15,25 +15,24 @@
  *
  * @module dsh-palm/mobile/views/chat/use-queue-actions
  */
-import { useCallback } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 
-import { updateQueue } from '../../../data/session.ts'
+import { resumeQueue, updateQueue } from '../../../data/session.ts'
 import {
   applyQueueAck,
+  canResumeQueue,
   applyQueueMutation,
   restoreInsert,
 } from '../../../stream/session-store.ts'
 import { RpcCallError } from '../../../platform/rpc.ts'
 import { forgetQueuedEcho, rememberQueuedEcho } from '../../../session/queued-echo.ts'
-/**
- * 队列项的最小结构。
- *
- * 这里**故意不 import api.ts 的类型**：views 层直接依赖数据层会撞架构预算
- * （`viewDataImports ≤ 20`），而 hook 其实只需要这几个字段。
- */
 export interface QueueItemBase {
   id: string
   text: string
+  requestId?: string
+  editable?: boolean
+  keepParts?: unknown[]
+  receipts?: string[]
 }
 
 /** hook 的外部依赖（都是 ChatView 里的状态与回调）。 */
@@ -57,36 +56,51 @@ export interface QueueActionDeps<Item extends QueueItemBase = QueueItemBase> {
 export function useQueueActions<Item extends QueueItemBase>(
   deps: QueueActionDeps<Item>,
 ): {
+  handleQueueResume: (headId: string) => Promise<void>
   handleQueueEdit: (itemId: string, text: string) => Promise<void>
   handleQueueRemove: (itemId: string) => Promise<void>
   handleQueueWithdraw: (itemId: string) => Promise<void>
   handleQueueSteer: (itemId: string) => Promise<void>
 } {
   const { sessionId, queueItems, refreshInbox, setInput, toast, applyTurnVerdict } = deps
+  const visit = useRef<symbol>()
+  useEffect(() => {
+    visit.current = Symbol(sessionId)
+    return () => { visit.current = undefined }
+  }, [sessionId])
+
+  const handleQueueResume = useCallback(async (headId: string): Promise<void> => {
+    const owner = visit.current
+    if (!owner || !canResumeQueue(sessionId, headId)) return
+    try {
+      const ack = await resumeQueue(sessionId, headId)
+      if (owner !== visit.current) return
+      applyQueueAck(sessionId, ack)
+      toast('宿主已受理，正在核对队列')
+    } catch {
+      if (owner === visit.current) toast('无法确认队列是否继续执行，正在刷新')
+    } finally {
+      if (owner === visit.current) refreshInbox({ fresh: true })
+    }
+  }, [sessionId, refreshInbox, toast])
 
   const handleQueueEdit = useCallback(async (itemId: string, text: string): Promise<void> => {
+    const owner = visit.current
+    if (!owner) return
     const item = queueItems.find(entry => entry.id === itemId)
-    const previous = item?.text
-    // 附件/图片原样带回去：只改正文，不能把排队项里的文件丢掉（宿主那边收据还在）。
-    // keepParts 不在最小结构里（各调用方的形状不同），这里只取需要的两个变体。
-    const rawKeep = (item as { keepParts?: unknown } | undefined)?.keepParts
-    const keep = Array.isArray(rawKeep) ? rawKeep : []
-    const content = [
-      ...(text.trim() === '' ? [] : [{ type: 'text' as const, text }]),
-      ...(keep as Array<{ type: 'file'; receiptId: string } | { type: 'image'; attachmentId: string }>),
-    ]
+    if (!item || item.editable === false || item.keepParts?.length || item.receipts?.length || !text.trim()) return
     try {
-      const ack = await updateQueue(sessionId, itemId, { kind: 'edit', content })
-      if (previous !== undefined) forgetQueuedEcho(sessionId, previous)
-      rememberQueuedEcho({ sessionId, text, at: Date.now() })
+      const ack = await updateQueue(sessionId, itemId, { kind: 'edit', content: [{ type: 'text', text }] })
+      if (owner !== visit.current) return
+      // Merge by item identity to retain the original request and event floor on older hosts.
+      rememberQueuedEcho({ sessionId, text, at: Date.now(), itemId, ...(item.requestId ? { requestId: item.requestId } : {}) })
       // 方案 A：应答里的权威队列就是定论；老宿主没带才退回轮询。
       if (applyQueueAck(sessionId, ack)) return
       // 老宿主没带队列：这次写宿主已经收下，按动作收敛那一条（不是猜）。
       applyQueueMutation(sessionId, itemId, 'edit', text)
       refreshInbox({ fresh: true })
     } catch (reason: unknown) {
-      // 宿主拒绝了这次改动。要分清两种原因：id 在宿主队列里已经找不到（手机那份是旧快照），
-      // 还是请求根本没送到（隧道抖动）。队列以宿主为准，所以不凭空删行 —— 但要立刻现查一次。
+      if (owner !== visit.current) return
       refreshInbox({ fresh: true })
       const code = reason instanceof RpcCallError ? reason.error.code : undefined
       if (code === 'queue-item-not-found') {
@@ -97,51 +111,59 @@ export function useQueueActions<Item extends QueueItemBase>(
     }
   }, [sessionId, refreshInbox, queueItems, toast])
 
-  /** 删除排队消息（宿主侧真删）。 */
-  const handleQueueRemove = useCallback(async (itemId: string): Promise<void> => {
-    const previous = queueItems.find(item => item.id === itemId)?.text
+  const remove = useCallback(async (itemId: string): Promise<boolean> => {
+    const owner = visit.current
+    if (!owner) return false
+    const item = queueItems.find(entry => entry.id === itemId)
     try {
       const ack = await updateQueue(sessionId, itemId, { kind: 'remove' })
-      // 删掉的就是不会发送了：底稿一起清，否则对账会把它「救」回输入框。
-      if (previous !== undefined) forgetQueuedEcho(sessionId, previous)
-      // 删没删掉以应答里的权威队列为准（老宿主没带才轮询）。
-      if (applyQueueAck(sessionId, ack)) return
-      // 老宿主没带队列：这次写宿主已经收下，按动作收敛那一条（不是猜）。
-      applyQueueMutation(sessionId, itemId, 'remove')
-      refreshInbox({ fresh: true })
+      // 离开后保留底稿供原会话核对。旧应答也不能复活已撤销设备的数据。
+      if (owner !== visit.current) return false
+      if (item) forgetQueuedEcho(sessionId, item.text, item)
+      if (!applyQueueAck(sessionId, ack)) {
+        applyQueueMutation(sessionId, itemId, 'remove')
+        refreshInbox({ fresh: true })
+      }
+      return true
     } catch (reason: unknown) {
+      if (owner !== visit.current) return false
       const code = reason instanceof RpcCallError ? reason.error.code : undefined
       refreshInbox({ fresh: true })
       if (code === 'queue-item-not-found') {
         toast('这条已经不在队列里了，已从列表移除')
-        return
+        return false
       }
       // 真失败：插入条的乐观撤回落在这里回滚：宿主还留着它，下一次快照应该重新出现。
       restoreInsert(sessionId, itemId)
       toast(`删除没成功（${code ?? 'network'}），请再试一次`)
+      return false
     }
   }, [sessionId, refreshInbox, queueItems, toast])
 
-  /**
-   * 撤回 ≠ 删除：删除是扔掉，撤回是**放回输入框**让用户改完再发。
-   * 复用删除 RPC（宿主没有 withdraw 动词），然后把原文放回去，并清掉底稿——
-   * 否则丢队列对账会把它"救"进输入框第二次。
-   */
-  const handleQueueWithdraw = useCallback(async (itemId: string): Promise<void> => {
-    const text = queueItems.find(item => item.id === itemId)?.text ?? ''
-    await handleQueueRemove(itemId)
-    if (text === '') return
-    forgetQueuedEcho(sessionId, text)
-    setInput(previous => previous.trim() === '' ? text : `${previous}\n${text}`)
+  const handleQueueRemove = useCallback(async (id: string) => { await remove(id) }, [remove])
+
+  const handleQueueWithdraw = useCallback(async (id: string): Promise<void> => {
+    const owner = visit.current
+    const item = queueItems.find(entry => entry.id === id)
+    // Removal retires upload receipts. A text draft cannot restore those attachments.
+    if (!item?.text || item.editable === false || item.keepParts?.length || item.receipts?.length) {
+      toast('仅纯文本可撤回，附件消息仍在排队')
+      return
+    }
+    if (!owner || !(await remove(id)) || owner !== visit.current) return
+    setInput(previous => previous.trim() === '' ? item.text : previous + '\n' + item.text)
     toast('已放回输入框')
-  }, [queueItems, handleQueueRemove, sessionId, setInput, toast])
+  }, [queueItems, remove, setInput, toast])
 
   /** 插队：把排队消息塞进当前回合（只有运行中才有意义）。 */
   const handleQueueSteer = useCallback(async (itemId: string): Promise<void> => {
-    const previous = queueItems.find(item => item.id === itemId)?.text
+    const owner = visit.current
+    if (!owner) return
+    const item = queueItems.find(entry => entry.id === itemId)
     try {
       const ack = await updateQueue(sessionId, itemId, { kind: 'steer' })
-      if (previous !== undefined) forgetQueuedEcho(sessionId, previous)
+      if (owner !== visit.current) return
+      if (item) forgetQueuedEcho(sessionId, item.text, item)
       // 插队后队列变成什么样，以应答里的权威队列为准。
       if (!applyQueueAck(sessionId, ack)) {
         // 老宿主没带队列：这次写宿主已经收下，按动作收敛那一条（不是猜）。
@@ -150,6 +172,7 @@ export function useQueueActions<Item extends QueueItemBase>(
       }
       toast('已插入当前回合')
     } catch (reason: unknown) {
+      if (owner !== visit.current) return
       const code = reason instanceof RpcCallError ? reason.error.code : undefined
       if (code === 'steer-unavailable') {
         // 宿主说这一轮不再接受插话——它结束了，但 turn/end 帧可能丢掉（信道降级）。
@@ -167,5 +190,5 @@ export function useQueueActions<Item extends QueueItemBase>(
     }
   }, [sessionId, refreshInbox, queueItems, toast, applyTurnVerdict])
 
-  return { handleQueueEdit, handleQueueRemove, handleQueueWithdraw, handleQueueSteer }
+  return { handleQueueResume, handleQueueEdit, handleQueueRemove, handleQueueWithdraw, handleQueueSteer }
 }

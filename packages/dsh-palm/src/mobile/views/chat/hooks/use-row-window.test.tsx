@@ -1,14 +1,8 @@
 // @vitest-environment jsdom
 /**
- * 虚拟窗口（`useRowWindow`）的契约 —— 2026-11-18「整屏空白」之后的形状。
+ * 短会话渐进铺开，长会话的上下占位都必须能重新换回真实行。
  *
- * 旧形状是"窗口停在历史中段 + 上下两个估值占位"，于是滚动条总高是算出来的，读者能
- * 滚进一段没有行元素的虚空；判据又靠这份估值，一错就永远出不来。新形状只有一条铁律：
- *
- *   **下方永远是真实内容**（`end === total`、`bottomSpacer === 0`），没挂载的历史只在
- *   上方；挂载按"一屏一次"补齐，并按**浏览器算出的真实高差**补偿滚动条。
- *
- * 这里的假滚动条据此建模：`scrollHeight = 已挂载行数 × 真实行高 + 上方占位`，且真实
+ * 这里的假滚动条据此建模：`scrollHeight = 已挂载行数 × 真实行高 + 上下占位`，且真实
  * 行高(120)与估值(100)故意不同 —— 估值与实测有差，补偿才测得出来。
  */
 import { act, renderHook } from '@testing-library/react'
@@ -31,6 +25,7 @@ function fakeScroller(): FakeScroller {
   element.__derive = () => ({ rows: 0, spacer: 0 })
   Object.defineProperty(element, 'clientHeight', { get: () => VIEWPORT })
   Object.defineProperty(element, 'scrollHeight', {
+    configurable: true,
     get: () => {
       const { rows, spacer } = element.__derive()
       return rows * ROW_REAL + spacer
@@ -45,6 +40,7 @@ interface Props {
   scroller: HTMLElement | null
   focusIndex?: number
   sessionKey?: string
+  first?: number
 }
 
 const renderWindow = (initial: Props) =>
@@ -56,7 +52,7 @@ const renderWindow = (initial: Props) =>
         sessionKey: props.sessionKey ?? 'session-a',
         estimate: () => ROW_ESTIMATE,
         scroller: props.scroller,
-        keyOf: index => `row-${index}`,
+        keyOf: index => `row-${index + (props.first ?? 0)}`,
         // 与线上一致：补偿交给滚动所有者（`scrollHandle.scrollBy`）。
         onGeometryShift: delta => {
           if (props.scroller !== null) props.scroller.scrollTop += delta
@@ -66,7 +62,7 @@ const renderWindow = (initial: Props) =>
       if (props.scroller !== null) {
         ;(props.scroller as FakeScroller).__derive = () => ({
           rows: value.end - value.start,
-          spacer: value.topSpacer,
+          spacer: value.topSpacer + value.bottomSpacer,
         })
       }
       return value
@@ -77,7 +73,89 @@ const renderWindow = (initial: Props) =>
 beforeEach(() => { vi.useFakeTimers() })
 afterEach(() => { vi.useRealTimers() })
 
-describe('虚拟窗口：下方永远是真实内容', () => {
+describe('长会话双向窗口', () => {
+  it('从历史区直接回底时补上末屏真实高度和下方占位之差', () => {
+    const scroller = fakeScroller()
+    const { result } = renderWindow({ total: 500, scroller, focusIndex: 120 })
+    expect(result.current.bottomSpacer).toBeGreaterThan(0)
+    const estimatedBottom = scroller.scrollHeight - VIEWPORT - 500
+    const readHeight = Object.getOwnPropertyDescriptor(scroller, 'scrollHeight')!.get!
+    let inserting = true
+    Object.defineProperty(scroller, 'scrollHeight', { get: () => readHeight.call(scroller) - (inserting ? 500 : 0) })
+    scroller.scrollTop = estimatedBottom
+    act(() => {
+      scroller.dispatchEvent(new Event('scroll'))
+      inserting = false
+    })
+    expect(scroller.scrollTop).toBe(scroller.scrollHeight - VIEWPORT)
+  })
+
+  it('滚到顶部后翻页即使没有第二个 scroll 事件也不能停在空白占位', () => {
+    const scroller = fakeScroller()
+    const { result, rerender } = renderWindow({ total: 116, scroller })
+    act(() => { scroller.dispatchEvent(new Event('scroll')) })
+    expect(result.current.start).toBe(0)
+    rerender({ total: 141, first: -25, scroller })
+    expect(result.current.start).toBe(0)
+    // Both old and new first rows are mounted for the history owner's anchor restoration.
+    expect(result.current.end).toBeGreaterThan(25)
+    expect(result.current.topSpacer).toBe(0)
+  })
+
+  it('空闲后仍然有界，连续流式追加不会把全部行重新挂进 DOM', () => {
+    const scroller = fakeScroller()
+    const { result, rerender } = renderWindow({ total: 600, scroller })
+    act(() => { vi.advanceTimersByTime(12_000) })
+    expect(result.current.end).toBe(600)
+    expect(result.current.end - result.current.start).toBeLessThanOrEqual(96)
+    for (let total = 601; total <= 730; total++) rerender({ total, scroller })
+    expect(result.current.end).toBe(730)
+    expect(result.current.end - result.current.start).toBeLessThanOrEqual(96)
+    expect(result.current.bottomSpacer).toBe(0)
+  })
+
+  it('跳转到早期目标不挂载整篇，随后滚到底部能离开旧焦点', () => {
+    const scroller = fakeScroller()
+    const { result, rerender } = renderWindow({ total: 600, scroller, focusIndex: 108 })
+    expect(result.current.start).toBeLessThanOrEqual(108)
+    expect(result.current.end).toBeGreaterThan(108)
+    expect(result.current.end - result.current.start).toBeLessThanOrEqual(96)
+    expect(result.current.bottomSpacer).toBeGreaterThan(0)
+    scroller.scrollTop = scroller.scrollHeight - VIEWPORT
+    act(() => { scroller.dispatchEvent(new Event('scroll')) })
+    expect(result.current.end).toBe(600)
+    expect(result.current.bottomSpacer).toBe(0)
+    rerender({ total: 601, scroller, focusIndex: 108 })
+    expect(result.current.end).toBe(601)
+  })
+
+  it('拖动滚动条跳到上下占位区都能恢复真实行，中段追加和前插保留原行', () => {
+    const scroller = fakeScroller()
+    const { result, rerender } = renderWindow({ total: 900, scroller })
+    const move = (y: number): void => {
+      scroller.scrollTop = y
+      act(() => { scroller.dispatchEvent(new Event('scroll')) })
+    }
+    move(0)
+    expect(result.current.start).toBe(0)
+    expect(result.current.end).toBeLessThanOrEqual(96)
+    move(ROW_ESTIMATE * 400)
+    const { start, end } = result.current
+    expect(start).toBeLessThan(400)
+    expect(end).toBeGreaterThan(400)
+    rerender({ total: 901, scroller })
+    expect(result.current.start).toBe(start)
+    rerender({ total: 921, scroller, first: -20 })
+    expect(result.current.start).toBe(start + 20)
+    move(scroller.scrollHeight - VIEWPORT)
+    expect(result.current.bottomSpacer).toBe(0)
+    expect(result.current.end).toBe(921)
+    rerender({ total: 300, scroller, sessionKey: 'b' })
+    expect(result.current.start).toBe(300 - WINDOW_MIN_ROWS)
+  })
+})
+
+describe('虚拟窗口：短会话从尾部渐进铺开', () => {
   it('短会话整份渲染，不留任何占位', () => {
     const scroller = fakeScroller()
     const { result } = renderWindow({ total: 10, scroller })

@@ -39,7 +39,7 @@ describe('工作区花名册缓存', () => {
     expect(rosterInFlight()).toBeUndefined()
   })
 
-  it('失效出口只清缓存，不打断在飞的请求（它回来会写一份带新时间戳的）', () => {
+  it('失效后旧请求仍可完成，但后来的读取不会复用它', async () => {
     const pending = Promise.resolve(fakeItems)
     setRosterCached({ at: 1000, items: fakeItems })
     setRosterInFlight(pending)
@@ -47,6 +47,7 @@ describe('工作区花名册缓存', () => {
     invalidateWorkspaceRoster()
 
     expect(rosterCached()).toBeUndefined()
-    expect(rosterInFlight()).toBe(pending)
+    expect(rosterInFlight()).toBeUndefined()
+    await expect(pending).resolves.toBe(fakeItems)
   })
 })

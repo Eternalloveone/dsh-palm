@@ -33,7 +33,7 @@ export interface ChatInputSheetsProps {
   commandOpen: boolean
   /** 关掉命令面板。 */
   closeCommand: () => void
-  /** 可用命令。 */
+  retry?: (() => void) | undefined
   commands: Parameters<typeof CommandSheet>[0]['commands']
   /** 选中命令：只填空不执行。 */
   claimCommand: (line: string) => void
@@ -62,7 +62,7 @@ export function ChatInputSheets(props: ChatInputSheetsProps): ReactElement {
       )}
       {commandOpen && (
         <CommandSheet
-          commands={commands}
+          commands={commands} retry={props.retry}
           onPickCommand={(line) => {
             closeCommand()
             // 只填空不执行：原来直接执行，带参命令在手机上一次填参数的机会都没有。

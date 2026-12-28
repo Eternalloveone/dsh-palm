@@ -1,4 +1,4 @@
-/* ── 女仆工坊 · 蕾丝 + 立绘层（622）──────────────────────────────────────
+/* ── 女仆工坊 · 立绘层（622）──────────────────────────────────────
  * 桌面这套的素材是 **CC BY-NC-SA 4.0**（NOTICE 里写明还是"三级衍生"），而 dsh-palm
  * 本体是 Apache-2.0 的 npm 包 —— 把 NC/SA 素材打进包会污染整包许可，所以一张都不用它。
  *
@@ -6,8 +6,6 @@
  *   assets/skins/maid-atelier/maid-stand.jpg  673×1200 / 65 KB  全身立绘（右站、左留白）
  *   assets/skins/maid-atelier/maid-chibi.jpg  256×256   / 21 KB  Q 版头像（空状态徽章）
  * 合计 86 KB，远低于每套 300 KB 的上限。
- *
- * 蕾丝边用 repeating radial 画扇贝，颜色全走令牌。
  */
 
 /* 立绘铺页面背景：人物在画面右侧，左半边留白正好放正文；
@@ -47,30 +45,6 @@ html[data-skin='maid-atelier'] .empty-state::before {
     0 0 0 2px var(--palm-sur-1),
     0 0 0 3px color-mix(in srgb, var(--palm-accent) 45%, transparent);
   pointer-events: none;
-}
-
-html[data-skin='maid-atelier'] .chat-dock {
-  border-block-start: 1px solid var(--palm-line);
-}
-
-/* 底栏顶沿一排扇贝（蕾丝花边）：直接画在底栏自己的背景层上，不依赖定位伪元素
- * （伪元素在个别容器里会被裁掉/被背景盖住，2026-11-14 踩过一次）。 */
-html[data-skin='maid-atelier'] .chat-dock {
-  background-image: radial-gradient(
-    circle at 7px 0,
-    color-mix(in srgb, var(--palm-accent) 78%, var(--palm-sur-1)) 6.5px,
-    transparent 7px
-  );
-  background-size: 14px 14px;
-  background-repeat: repeat-x;
-  background-position: top left;
-}
-
-/* 输入区：内外双线，像包了缎带 */
-html[data-skin='maid-atelier'] .chat-composer {
-  box-shadow:
-    inset 0 0 0 1px var(--palm-line),
-    0 0 0 1px color-mix(in srgb, var(--palm-accent) 35%, transparent);
 }
 
 /* 顶栏下方一条更淡的同色细线，收住画面上沿 */

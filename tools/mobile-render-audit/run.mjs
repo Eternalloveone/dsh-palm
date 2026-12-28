@@ -9,7 +9,7 @@
  *
  * 用法：node tools/mobile-render-audit/run.mjs [--json]
  */
-import pw from 'file:///C:/Users/Administrator/.dsh/skills/feishu-report/node_modules/playwright/index.js'
+import { launchBrowser } from '../lib/mobile-browser.mjs'
 import { PAIR_DEVICE_ID } from '../lib/pair-cookie.mjs'
 
 const BASE = process.env.PALM_BASE ?? 'http://127.0.0.1:3080'
@@ -98,9 +98,9 @@ async function sample(page, spec) {
   }, { unit: spec.unit, identity: spec.identity })
 }
 
-const browser = await pw.chromium.launch({ channel: 'chrome', headless: true })
+const browser = await launchBrowser()
 const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
-await ctx.addCookies([{ name: 'dsh_pair', value: PAIR, domain: '127.0.0.1', path: '/' }])
+await ctx.addCookies([{ name: 'dsh_pair', value: PAIR, url: BASE }])
 
 const report = []
 for (const spec of PAGES) {
@@ -170,13 +170,14 @@ for (const spec of PAGES) {
     entry.pass = (spec.allowShrink === true || !lateShrink) && maxDuplicates === 0 && (spec.list ? (stable?.gap ?? 0) <= 2 : true)
     // 2026-12-15：量到 0 个单元不是「稳定」而是没测到——旧首页/会话列表删掉后这一直假绿。
     if ((stable?.units ?? 0) === 0) entry.pass = false
+    if (spec.id === 'tasks' && await page.getByText('读取任务失败', { exact: false }).count()) {
+      entry.pass = false
+      entry.error = '任务读取异常'
+    }
   } catch (error) {
     const message = String(error?.message ?? error)
-    // 入口没找到（选择器/文案变了）不算渲染不达标：如实记 SKIP 并写清原因，
-    // 免得把「进不去这个页面」误报成「这个页面渲染不稳」。
     if (message.includes('Timeout') || message.includes('waiting for locator')) {
-      entry.skipped = true
-      entry.reason = message.split('\n')[0].slice(0, 100)
+      entry.error = '未找到验收目标 ' + (spec.waitFor ?? spec.unit) + '，' + message.split('\n')[0].slice(0, 100)
     } else {
       entry.error = message.slice(0, 120)
     }
@@ -192,7 +193,11 @@ if (JSON_OUT) {
   console.log(JSON.stringify(report, null, 2))
 } else {
   for (const row of report) {
-    const verdict = row.skipped === true ? 'SKIP' : row.pass ? 'PASS' : 'FAIL'
+    const verdict = row.pass ? 'PASS' : 'FAIL'
+    if (row.unitsStable === undefined) {
+      console.log(`${verdict}  ${row.title}  ${row.error ?? '未采集到样本'}`)
+      continue
+    }
     console.log(
       `${verdict}  ${row.title.padEnd(10, ' ')} 单元 ${String(row.unitsFirstFrame).padStart(3)}→${String(row.unitsStable).padStart(3)}` +
       ` 首帧完整率 ${(row.firstFrameRate * 100).toFixed(0)}%` +
@@ -201,11 +206,10 @@ if (JSON_OUT) {
         : `（再进一次 ${row.warmFirstFrame}/${row.warmUnitsStable}，${row.warmTtft90}ms 铺满 90%）`) +
       ` 铺满90%用时 ${row.ttft90 ?? '-'}ms 行数回退 ${row.shrank ? '是' : '否'}` +
       ` 身份重复 ${row.duplicateIdentity} 离底 ${row.gap}px` +
-      (row.error === undefined ? '' : ` 错误 ${row.error}`) +
-      (row.reason === undefined ? '' : ` 跳过原因 ${row.reason}`),
+      (row.error === undefined ? '' : ` 错误 ${row.error}`),
     )
   }
   const failed = report.filter(row => !row.pass)
   console.log(failed.length === 0 ? '\n全部通过' : `\n${failed.length} 个页面未达标`)
 }
-process.exit(report.every(row => row.pass) ? 0 : 1)
+process.exit(report.length && report.every(row => row.pass) ? 0 : 1)

@@ -8,7 +8,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   cancelPersistedWrites,
   clearPairingCaches,
+  saveLastChat,
+  loadLastChat,
   dropSessionFromCaches,
+  renameSessionInCaches,
+  sessionListCache,
   flushPersistedWrites,
   loadDraft,
   loadPersistedList,
@@ -18,8 +22,27 @@ import {
   removeDraft,
   saveDraft,
   savePersistedList,
+  loadWorkspaceName,
+  saveWorkspaceName,
 } from './list-persist.ts'
 import type { SessionView } from '../shared/session-view.ts'
+
+it('上次阅读的定位信息不跨指定工作区，归档、过期和换配对都失效', () => {
+  saveLastChat('wa', 'read-a')
+  expect(loadLastChat('wb')).toBeUndefined()
+  expect(loadLastChat('wa')).toMatchObject({ sessionId: 'read-a', workspaceId: 'wa' })
+  dropSessionFromCaches('read-a')
+  expect(loadLastChat()).toBeUndefined()
+  saveLastChat('wa', 'read-b')
+  clearPairingCaches()
+  expect(loadLastChat()).toBeUndefined()
+  vi.useFakeTimers()
+  try {
+    saveLastChat('wa', 'read-c')
+    vi.setSystemTime(Date.now() + 8 * 24 * 3600 * 1000)
+    expect(loadLastChat()).toBeUndefined()
+  } finally { vi.useRealTimers() }
+})
 
 const row = (sessionId: string): SessionView => ({
   sessionId,
@@ -29,15 +52,75 @@ const row = (sessionId: string): SessionView => ({
   blank: false,
 })
 
+it('离线工作区名按 id 隔离，过期、损坏和解除配对时不可用', () => {
+  saveWorkspaceName('a', '原工作区')
+  expect(loadWorkspaceName('a')).toBe('原工作区')
+  expect(loadWorkspaceName('b')).toBeUndefined()
+  const now = Date.now()
+  vi.spyOn(Date, 'now').mockReturnValue(now + 25 * 3600_000)
+  expect(loadWorkspaceName('a')).toBeUndefined()
+  localStorage.setItem('dsh-palm.workspace-name.v1.a', '{"name":{},"savedAt":' + Date.now() + '}')
+  expect(loadWorkspaceName('a')).toBeUndefined()
+  saveWorkspaceName('a', '新版')
+  expect(loadWorkspaceName('a')).toBe('新版')
+  clearPairingCaches()
+  expect(loadWorkspaceName('a')).toBeUndefined()
+  vi.restoreAllMocks()
+})
+
 beforeEach(() => {
   // The deferred-write queue outlives a test (module scope): drop anything a
   // previous test left armed, or its flush would resurrect data here.
   cancelPersistedWrites()
+  sessionListCache.clear()
   localStorage.clear()
   vi.restoreAllMocks()
 })
 
 describe('list-persist', () => {
+  it('does not resurrect a removed session when a newer list was waiting to be written', () => {
+    savePersistedList('w', { rows: [row('remove'), row('old')], hasMore: true })
+    queuePersistedList('w', { rows: [row('keep'), row('remove')], hasMore: false })
+    queuePersistedList('new', { rows: [row('remove')], hasMore: false })
+    dropSessionFromCaches('remove')
+    flushPersistedWrites()
+    expect(loadPersistedList('w')?.rows).toEqual([row('keep')])
+    expect(loadPersistedList('new')?.rows).toEqual([])
+  })
+
+  it('updates titles even if the latest roster write has not flushed yet', () => {
+    const entry = { rows: [row('target'), row('other')], cursor: 'c1', hasMore: true }
+    sessionListCache.set('w', { ...entry, at: 0 })
+    queuePersistedList('w', entry)
+    renameSessionInCaches('target', '新标题')
+    flushPersistedWrites()
+    expect(loadPersistedList('w')).toMatchObject({ rows: [{ title: '新标题' }, row('other')], cursor: 'c1' })
+    expect(sessionListCache.get('w')?.rows[0]?.title).toBe('新标题')
+  })
+
+  it('handles null or malformed state, inaccessible storage and a lost registry on unpair', () => {
+    localStorage.setItem('dsh-palm.list.v1.w', 'null')
+    localStorage.setItem('dsh-palm.draft.v1.s', 'null')
+    localStorage.setItem('dsh-palm.cache-index.v1', '{}')
+    expect(loadPersistedList('w')).toBeUndefined()
+    expect(loadDraft('s')).toBe('')
+    saveDraft('x', 'personal')
+    savePersistedList('w', { rows: [row('s')], hasMore: true })
+    localStorage.removeItem('dsh-palm.cache-index.v1')
+    sessionListCache.set('w', { rows: [row('s')], hasMore: false, at: 0 })
+    clearPairingCaches()
+    expect(loadPersistedList('w')).toBeUndefined()
+    expect(sessionListCache.size).toBe(0)
+    expect(loadDraft('x')).toBe('')
+    const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')!
+    try {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('denied') } })
+      expect(loadPersistedList('w')).toBeUndefined()
+      expect(loadDraft('x')).toBe('')
+      expect(() => saveDraft('x', 'works')).not.toThrow()
+      expect(() => clearPairingCaches()).not.toThrow()
+    } finally { Object.defineProperty(globalThis, 'localStorage', storage) }
+  })
   it('round-trips a list page per workspace', () => {
     savePersistedList('w-1', { rows: [row('s-1')], cursor: 'c1', hasMore: true })
     const loaded = loadPersistedList('w-1')

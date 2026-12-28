@@ -5,11 +5,10 @@
  * **投影**：把桌面侧的注册表与目标状态压成手机能画的小对象。规则（谁可见、怎么排序、
  * 动作怎么落到宿主）原来埋在 5,000 行的分发文件里。
  *
- * 语义没变：命令目录按 cwd 缓存（`resetCommandDirectoryCache` 是写后失效的唯一出口）；
- * 目标动作只接受白名单里的四种，其余一律拒绝。
- *
+ * 命令与技能按请求解析，不能复用另一会话的预设。
  * @module dsh-palm/host/commands-goals
  */
+import { resolveSessionAgent, type SessionAgentDeps, type AgentLookup } from './session-agent.ts'
 import type { ApiProxy } from '../api-proxy-types'
 
 export interface CommandRegistry {
@@ -28,10 +27,7 @@ export interface CommandRegistry {
   ): Promise<{ commandId: string; result: { kind: string; text?: string } } | undefined>
 }
 
-/** Minimal live-agent lookup (`ctx.agents.get(sessionId)`). */
-export interface AgentLookup {
-  get(sessionId: string): unknown
-}
+export type { AgentLookup } from './session-agent.ts'
 
 /**
  * 宿主附件服务里手机端用得到的那一件事：把一段 base64 落盘并暂存成一个 receipt。
@@ -71,43 +67,14 @@ export interface GoalLookup {
   clear(agent: unknown, ref: { id: string; revision: number }): unknown
 }
 
-/**
- * Resolve the command directory the phone's + menu shows for one session.
- *
- * The host `CommandRuntime.list(agent)` resolves the effective view for one
- * agent — the same catalog the desktop composer's `/` popup lists. The Web
- * deployment moves per-agent rows (plan-mode, command-compact) into agent
- * presets, so the plain-context view (`list(undefined)`) would silently miss
- * `/plan` and `/compact`; the session's agent view is the correct directory.
- * A session that resolves no agent (unknown id, or the agent service is not
- * composed) falls back to the plain-context view.
- *
- * @param registry - the host command registry (absent when not composed).
- * @param agents - the live agent lookup (absent when not composed).
- * @param sessionId - the session whose agent view to resolve.
- * @returns the name-sorted effective command descriptors.
- */
-/** 一份命令目录条目（宿主注册表返回的形状）。 */
 export interface CommandDescriptorView {
   name: string
   description: string
   input?: { hint?: string }
 }
 
-/**
- * 最近一次从"活的会话 agent"拿到的完整命令目录。
- *
- * 为什么需要它：命令目录是**按会话 agent 解析**的，而手机上打开的历史会话多半没有
- * 活的 agent（宿主的 ctx.agents.get 是空的），目录就只剩全局那几条 —— 真机表现就是
- * "这个会话有 /goal、/plan，换个会话就没了"。命令目录本身不随会话变化（除了 plan
- * mode 这种状态），所以把最后见到的完整一份留在这里，冷会话拿它补齐。
- */
-let fullDirectoryCache: readonly CommandDescriptorView[] = []
-
-/** 清空上面那份缓存（只给用例用）。 */
-export function resetCommandDirectoryCache(): void {
-  fullDirectoryCache = []
-}
+/** @deprecated Kept for API compatibility. No directory survives a request. */
+export function resetCommandDirectoryCache(): void {}
 
 export function resolveCommandDirectory(
   registry: CommandRegistry | undefined,
@@ -118,12 +85,6 @@ export function resolveCommandDirectory(
   const agent = sessionId === undefined || agents === undefined
     ? undefined
     : agents.get(sessionId)
-  // 两份目录取并集，而不是"agent 解析不到就只剩全局那几条"。
-  //
-  // 真机 2026-10-22：斜杠面板里 /goal、/plan 有时整条消失，只剩 export/feedback/
-  // mnemon/permission —— 那一次恰好是会话的 agent 还没建起来（新会话、刚重启、
-  // 或手机上先点开了 + 再进会话），于是退回了 plain-context 视角。命令目录不该
-  // 因为"此刻没有 agent"就少给命令：agent 视角有的优先，全局视角里其余的也留着。
   const collected = new Map<string, CommandDescriptorView>()
   const absorb = (list: readonly CommandDescriptorView[]): void => {
     for (const command of list) {
@@ -135,15 +96,7 @@ export function resolveCommandDirectory(
     }
   }
   absorb(registry.list(undefined))
-  if (agent !== undefined && agent !== null) {
-    const view = registry.list(agent)
-    // 记下这份"完整视角"：没活的 agent 的会话（历史会话、刚打开还没发过言的会话）
-    // 就靠它补齐 /plan、/compact 这些挂在 agent 预设上的行。
-    fullDirectoryCache = view
-    absorb(view)
-  } else {
-    absorb(fullDirectoryCache)
-  }
+  if (agent != null) absorb(registry.list(agent))
   return [...collected.values()].sort((left, right) => left.name.localeCompare(right.name))
 }
 
@@ -238,6 +191,21 @@ export type GoalActionResultLike =
  * @param objective - edit 的新目标文本（其余动作忽略）。
  * @returns 结局；调用方只负责把 ok:false 翻成 HTTP 答复。
  */
+export async function applySessionGoalAction(
+  deps: SessionAgentDeps & { goals?: GoalLookup | undefined },
+  sessionId: string,
+  action: Parameters<typeof applyGoalAction>[2],
+  objective: string,
+): Promise<GoalActionResultLike> {
+  if (!deps.goals) return { ok: false, code: 'goal-service-unavailable', message: '宿主没有目标服务' }
+  try {
+    const agent = await resolveSessionAgent(deps, sessionId)
+    return applyGoalAction({ goals: deps.goals, agents: { get: () => agent } }, sessionId, action, objective)
+  } catch {
+    return { ok: false, code: 'session-cold', message: '当前会话尚未就绪，请稍后再试' }
+  }
+}
+
 export function applyGoalAction(
   deps: { agents?: AgentLookup | undefined; goals?: GoalLookup | undefined },
   sessionId: string,

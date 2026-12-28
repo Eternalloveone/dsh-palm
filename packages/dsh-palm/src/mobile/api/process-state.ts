@@ -11,11 +11,13 @@
  * @module dsh-palm/mobile/api/process-state
  */
 import type { ApiProxy } from '../../api-proxy-types.ts'
+import type { RosterItem } from '../../host/session-list.ts'
 import type { SearchIndexer } from '../../search-indexer.ts'
 import type { UsageView } from '../../usage/usage-check.ts'
 
 /** 一条搜索命中的会话（普通搜索路径的中间形状）。 */
 export interface OrdinarySearchSession {
+  asOfSeq?: number
   sessionId: string
   updatedAt: number
   title?: string
@@ -55,41 +57,25 @@ export const processState: {
     string,
     { at: number; block: { asOfSeq?: number; values?: Record<string, unknown> } }
   >
-  /** 「这条会话在哪个工作区」的定位缓存。 */
-  locateSessionCache:
-    | {
-      at: number
-      workspace: Map<string, string>
-      title: Map<string, string>
-      workspaceTitle: Map<string, string>
-    }
-    | undefined
   /** 普通搜索结果快照缓存。 */
   ordinarySearchSnapshotCache:
-    | { at: number; proxy: ApiProxy; value: OrdinarySearchSnapshot }
+    | { at: number; proxy: ApiProxy; revision?: number; value: OrdinarySearchSnapshot }
     | undefined
-  /** 会话列表排序结果缓存（key 变化即失效）。 */
+  /** 快照及过滤集合采用不可变引用，标题投影和归档变化都使排序结果失效。 */
   sessionListSortedCache:
-    | { key: string; items: Array<{ updatedAt: number; sessionId: string }> }
-    | undefined
-  /**
-   * `session.list` 的 contentKey 记忆。
-   *
-   * 3395 个会话时 key 是 ~100 KB 的字符串；旧实现每一页都重拼一遍。
-   * 花名册刷新会换掉 `roster` 数组引用，用它当版本号即可 O(1) 判「没变」。
-   */
-  sessionListKeyCache:
     | {
-      roster: readonly unknown[]
+      roster: readonly RosterItem[]
       workspaceId: string | undefined
       owned: ReadonlySet<string> | undefined
-      key: string
+      archived: ReadonlySet<string>
+      items: RosterItem[]
     }
     | undefined
   /** 会话列表里「运行中」行的短 TTL 核对缓存（2 秒，见 session-list-handler）。 */
   sessionListRunningCache: Map<string, { at: number; running: boolean }>
   /** workspace.list 的 TTL 缓存。 */
   workspaceListTtlCache: TtlResponse | undefined
+  workspaceListInFlight: { proxy: ApiProxy; task: Promise<TtlResponse['response']> } | undefined
   /** agentPreset.list 的 TTL 缓存。 */
   agentPresetTtlCache: TtlResponse | undefined
   /** 搜索索引同步的防抖计时器。 */
@@ -97,23 +83,29 @@ export const processState: {
   /** 影子模式下已启动的索引器实例。 */
   activeSearchIndexer: SearchIndexer | undefined
   /** 普通搜索结果快照的刷新 promise（并发去重）。 */
-  ordinarySearchSnapshotRefresh: Promise<unknown> | undefined
+  ordinarySearchSnapshotRefresh: { proxy: ApiProxy; revision?: number; task: Promise<OrdinarySearchSnapshot> } | undefined
   /** 花名册刷新中的 promise（并发去重）。 */
-  sessionRosterInFlight: Promise<{ failure?: unknown }> | undefined
+  sessionRosterInFlight: { proxy: ApiProxy; task: Promise<{ failure?: unknown; globalOnly?: RosterItem[] }> } | undefined
 } = {
   finishedRunsFile: undefined,
   usageCache: undefined,
   usageRefreshing: false,
   sessionProjectionSnapshots: new Map(),
-  locateSessionCache: undefined,
   ordinarySearchSnapshotCache: undefined,
   sessionListSortedCache: undefined,
-  sessionListKeyCache: undefined,
   sessionListRunningCache: new Map(),
   workspaceListTtlCache: undefined,
+  workspaceListInFlight: undefined,
   agentPresetTtlCache: undefined,
   searchSyncTimer: undefined,
   activeSearchIndexer: undefined,
   ordinarySearchSnapshotRefresh: undefined,
   sessionRosterInFlight: undefined,
+}
+
+export function detachRosterReads(): void {
+  processState.sessionRosterInFlight = undefined
+  processState.sessionListSortedCache = undefined
+  processState.workspaceListTtlCache = undefined
+  processState.workspaceListInFlight = undefined
 }

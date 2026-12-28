@@ -1,19 +1,5 @@
-/**
- * 状态条投影：把「这一拍该给状态机喂什么」与「喂完它说该显示什么」分成两步纯计算。
- *
- * 为什么（T2）：`ChatView` 里原来是一个 50 行的 effect —— 先在闭包里算 `activeTurn` /
- * `turnStep` / `lastActivityAt`，再连发 5 次 `shadowEvent(...)` 喂同一个 ref，最后
- * `sweepExpired` + `describeBars` + 签名比对落状态。判据、喂法、落状态三件事混在一起，
- * 出问题时（真机「有任务那条状态条 12 秒后自己消失」）没法单独验。
- *
- * 拆成：
- * 1. {@link deriveStatusFrame} —— 纯函数，从行与实时值算出这一帧的快照；
- * 2. {@link feedStatusFrame} —— 纯函数，把同一帧按固定顺序喂给状态机并扫过期。
- *
- * 顺序就是语义（租约、优先级都在 `session-status.ts` 里），所以顺序写在这里，不再散在视图里。
- *
- * @module dsh-palm/mobile/stream/status-feed
- */
+/** Derive one status frame, then feed the state machine in lease priority order. */
+import { changedFrom } from '../render/row-change.ts'
 import type { TodoSnapshot } from '../render/messages.ts'
 import type { JobView } from '../../api-proxy-types.ts'
 import type { QueueItemView } from '../api.ts'
@@ -61,13 +47,31 @@ export interface StatusFrameInput {
   subagents: readonly unknown[]
 }
 
-/**
- * 算这一帧的快照。纯函数：同样的输入永远同样的输出。
- *
- * @param input - 见 {@link StatusFrameInput}
- * @returns 见 {@link StatusFrame}
- */
-export function deriveStatusFrame(input: StatusFrameInput): StatusFrame {
+function maxStep(previous: number | undefined, row: StatusRow, turn: number): number | undefined {
+  if (row.turn !== turn || row.step === undefined) return previous
+  return previous === undefined ? row.step : Math.max(previous, row.step)
+}
+
+/** The last step may be rewritten or removed. Save both it and the preceding maximum. */
+export function createStepReader() {
+  let last: { rows: readonly StatusRow[]; turn: number; prefix?: number; max?: number } | undefined
+  return (rows: readonly StatusRow[], turn: number): number | undefined => {
+    const from = last?.turn === turn ? changedFrom(last.rows, rows) : undefined
+    let prefix: number | undefined
+    let start = 0
+    if (last && from !== undefined && from >= last.rows.length - 1 && rows.length >= last.rows.length) {
+      if (rows === last.rows) return last.max
+      start = Math.min(from, Math.max(0, rows.length - 1))
+      prefix = start === last.rows.length ? last.max : last.prefix
+    }
+    for (let i = start; i < rows.length - 1; i++) prefix = maxStep(prefix, rows[i]!, turn)
+    const max = rows.length ? maxStep(prefix, rows.at(-1)!, turn) : undefined
+    last = { rows, turn, prefix, max }
+    return max
+  }
+}
+
+export function deriveStatusFrame(input: StatusFrameInput, readStep = createStepReader()): StatusFrame {
   const { running, runningTurn, messages, rawRows, queueItems, goal, goalBusy, todo, jobs, subagents } = input
 
   // 轮号不一定拿得到（有的宿主只给行的状态），此时用「最靠后那一行所在的轮」兜底 ——
@@ -80,13 +84,7 @@ export function deriveStatusFrame(input: StatusFrameInput): StatusFrame {
     }
   }
 
-  let turnStep: number | undefined
-  if (activeTurn !== undefined) {
-    for (const row of rawRows) {
-      if (row.turn !== activeTurn || row.step === undefined) continue
-      if (turnStep === undefined || row.step > turnStep) turnStep = row.step
-    }
-  }
+  const turnStep = activeTurn === undefined ? undefined : readStep(rawRows, activeTurn)
 
   let lastActivityAt: number | undefined
   for (let index = Math.max(0, messages.length - 8); index < messages.length; index += 1) {

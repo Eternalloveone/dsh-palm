@@ -94,7 +94,7 @@ describe('鲸尾后面的文案：逐状态清点', () => {
  * 这里只盯两件事：**会动的那几族真的在动**、**不该动的那几档一动不动**。
  */
 describe('状态词池：轮播与稳定档', () => {
-  it('进行中每 8 秒换一个词（同族内前进一格）', () => {
+  it('进行中每 16 秒换一个词（同族内前进一格）', () => {
     vi.useFakeTimers()
     try {
       const view = render(<TurnHeader kind="think" steps={{ done: 0, total: 5 }} />)

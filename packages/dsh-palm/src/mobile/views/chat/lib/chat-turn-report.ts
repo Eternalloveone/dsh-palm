@@ -1,67 +1,48 @@
-/**
- * **轮次报告的回读与缺卡诊断**（W3：从 `ChatView.tsx` 抽出的第三批）。
- *
- * 「回读」有个反直觉的点：**按条数截断拿不到回合起点**。一个跑了 40 步的回合，翻一页
- * 25 条只拿到后半段，报告卡就永远缺前半。所以每一轮都要翻到 `turn/start` 为止。
- *
- * 「缺卡诊断」是手机端唯一能把真实载荷送出来的通道（真机上没有 console）：只写不带路径，
- * 由宿主命名落盘。
- *
- * @module dsh-palm/mobile/views/chat/chat-turn-report
- */
+/** Read report cards from a bounded, consistent cut of the session history. */
 import { reportPerf } from '../../../data/diag.ts'
 import { history } from '../../../data/session.ts'
 import { foldEvents, type RenderMessage, type WireEvent } from '../../../render/messages.ts'
 
-/**
- * Rows → rendered list: dedupe the same turn's step rows into one process card,
- * then rebuild the 「本轮产出」 card for any turn whose report row did not come
- * with the page (a folded host page / a cached page carries rows, not the
- * `turn/end` that normally creates it — see `ensureTurnTails`).
- */
-/**
- * 按轮号把交付卡从日志里读出来（翻页与补读共用）。
- *
- * 一轮的卡要 `turn/end`（以及它前面的 `deliverables/presented`）。页是按行切的，
- * 长回合的 `turn/end` 常常落在**下一页**里，于是那一页自己没有卡。
- *
- * 这里往回读到每一轮的起点为止，折出这些轮的卡。页数有上限（`REPORT_FALLBACK_MAX_PAGES`），
- * 拿不到就返回空数组 —— 调用方按「确实没有」处理，不许拿猜的顶上。
- *
- * @param wanted - 需要的轮号集合。
- * @returns 这些轮的 turn 行（可能为空）。
- */
 export async function loadTurnReportRows(
-  sessionId: string,
-  wanted: readonly number[],
+  sessionId: string, wanted: readonly number[], signal?: AbortSignal, throughSeq?: number,
 ): Promise<RenderMessage[]> {
-  if (wanted.length === 0) return []
-  const wantedSet = new Set(wanted)
-  let accumulated: WireEvent[] = []
+  return (await readTurnReports(sessionId, wanted, signal, throughSeq)).rows
+}
+
+export async function readTurnReports(
+  sessionId: string, wanted: readonly number[], signal?: AbortSignal, throughSeq?: number,
+): Promise<{ rows: RenderMessage[]; pages: number; whole: boolean }> {
+  let pages = 0
+  const incomplete = () => ({ rows: [], pages, whole: false })
+  if (!wanted.length || signal?.aborted) return incomplete()
+  const remaining = new Set(wanted)
+  const chunks: WireEvent[][] = []
   let cursor: number | undefined
-  for (let index = 0; index < REPORT_FALLBACK_MAX_PAGES; index++) {
-    const raw = await history(sessionId, cursor, REPORT_FALLBACK_PAGE_MESSAGES)
-    const events = raw.events.map(entry => (entry.view === undefined
-      ? entry.event
-      : { ...entry.event, view: entry.view })) as WireEvent[]
-    if (events.length === 0) break
-    accumulated = [...events, ...accumulated]
-    // 每一轮都要翻到它自己的起点：按条数截断只会拿到回合后半段。
-    const started = new Set<number>()
-    for (const event of accumulated) {
+  let source: string | undefined
+  for (; pages < REPORT_FALLBACK_MAX_PAGES;) {
+    const raw = await history(sessionId, cursor, REPORT_FALLBACK_PAGE_MESSAGES, signal, undefined, throughSeq)
+    pages++
+    if (signal?.aborted || raw.stale || (source && raw.source !== source)
+      || (throughSeq !== undefined && raw.throughSeq !== throughSeq)) return incomplete()
+    source = raw.source
+    throughSeq = raw.throughSeq
+    const events = raw.events.map(entry => entry.view === undefined
+      ? entry.event : { ...entry.event, view: entry.view }) as WireEvent[]
+    const first = events[0]?.seq
+    if (first === undefined) break
+    if (cursor !== undefined && first >= cursor) return incomplete()
+    chunks.push(events)
+    for (const event of events) {
       if (event.type !== 'turn/start') continue
-      const data = event.data as Record<string, unknown> | undefined
-      const turn = typeof data?.['turn'] === 'number' ? data['turn'] : undefined
-      if (turn !== undefined) started.add(turn)
+      const turn = (event.data as { turn?: unknown } | undefined)?.turn
+      if (typeof turn === 'number') remaining.delete(turn)
     }
-    if ([...wantedSet].every(turn => started.has(turn))) break
-    const firstSeq = events[0]?.seq
-    if (!raw.hasMore || firstSeq === undefined || firstSeq === cursor) break
-    cursor = firstSeq
+    if (!remaining.size || !raw.hasMore) break
+    cursor = first
   }
-  return foldEvents(accumulated).filter((row: RenderMessage) => (
-    row.kind === 'turn' && row.turn !== undefined && wantedSet.has(row.turn)
-  ))
+  const rows = foldEvents(chunks.reverse().flat()).filter(row =>
+    row.kind === 'turn' && !row.guessed && row.turn !== undefined && wanted.includes(row.turn))
+  return { rows, pages, whole: !remaining.size }
 }
 
 /**
@@ -88,7 +69,7 @@ export function reportCardDiagnostic(
       view: tool.view !== undefined,
     })),
     deliverables: row.deliverables?.length ?? 0,
-    produced: (row.produced ?? []).slice(0, 6),
+    produced: row.produced?.length ?? 0,
   }))
   try {
     void reportPerf({

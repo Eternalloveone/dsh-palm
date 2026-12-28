@@ -12,7 +12,7 @@
 | [UPGRADING](../UPGRADING.md) | 从 1.x 升到 2.0 要注意什么 |
 | [notifications](notifications.md) | 通知三通道（应用内 / Web Push / 微信等）怎么配 |
 | [remote-access](remote-access.md) | 手机怎么访问到这台机器：局域网、Tailscale、frp |
-| [capabilities](capabilities.md) | 完整能力清单（README 里只放 6 条） |
+| [capabilities](capabilities.md) | 按场景查手机端功能、操作入口、宿主条件及离线限制 |
 | [COMPATIBILITY](../COMPATIBILITY.md) | dsh-palm × DSH 版本矩阵 |
 
 ## 二、设计契约（改代码前先看）
@@ -31,6 +31,8 @@
 | 文档 | 讲什么 |
 |---|---|
 | [MOBILE-TEST-MODEL](MOBILE-TEST-MODEL.md) | 测试分层：单测 / 场景 / 真机各管什么 |
+| [MOBILE-DATA-REGRESSION](MOBILE-DATA-REGRESSION.md) | 数据与渲染回归，含离线首访、跨会话、流式消息和滚动的本机端到端验证方法 |
+| [MOBILE-DSH-04-REVIEW](MOBILE-DSH-04-REVIEW.md) | DSH 0.4 手机端架构审查、功能清单、复现条件与迁移验收 |
 | [MOBILE-VISUAL-GATE](MOBILE-VISUAL-GATE.md) | 视觉门禁怎么跑、判据是什么 |
 | [MOBILE-DEVICE-SOP](MOBILE-DEVICE-SOP.md) | 真机取证 SOP（抓 LoAF、留证据） |
 | [visual-acceptance](visual-acceptance.md) | 视觉验收清单 |

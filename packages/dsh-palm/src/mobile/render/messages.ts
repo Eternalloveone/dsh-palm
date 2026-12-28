@@ -1,50 +1,15 @@
 /**
- * Message fold: collapse a session event stream into a renderable, ordered
- * message list for the mobile surface.
+ * Fold ordered session events into immutable rows for chat and search.
  *
- * The mobile page is an independent, self-contained bundle, so this module has
- * no value imports: it re-declares a local `WireEvent` (a loose envelope with a
- * typed `type` and a wide `data`) and folds it into {@link RenderMessage} rows.
- * It is a pure, side-effect-free fold — callers hold the rendered list and feed
- * the next batch of events in to get the next list. Caller-supplied `existing`
- * messages are never mutated: every change builds a fresh message object.
- *
- * The data shapes follow the host session protocol (see the dsh session
- * `types.ts` / `surface.ts` and the llm `types.ts` sources the reference audit
- * read):
- *
- * - `user/message`      data = `{ id, role, content: ContentBlock[], source }`
- * - `assistant/message` data = `{ turn, step, message: { id, content }, usage? }`
- * - `assistant/chunk`   data = `{ turn, step, chunk: { type: 'text-delta' | 'reasoning-delta', text } }`
- * - `turn/start`        data = `{ turn }`
- * - `turn/end`          data = `{ turn, reason: { kind: 'error' | ... } }`
- * - `tool/call`         data = `{ turn, step, callId, name, arguments }`
- * - `session/end-seed`  empty data (skipped)
- *
- * Assistant content blocks (`text` vs `reasoning`) fold into two separate
- * fields — `text` and `reasoning` — so the surface can show reasoning behind
- * a collapsed disclosure instead of dumping it into the message body. Tool
- * calls accumulate ordered details (`tools`) in addition to the plain
- * `toolSummary` name list.
- *
- * The mobile message-level aliases `message/chunk`, `message/update` and
- * `message/delete` are also accepted (assumed shapes documented below).
- *
- * Design notes:
- * - Events are applied in ascending `seq` order.
- * - A `seq` watermark is derived from `existing` (the max already-rendered
- *   message seq). Events whose seq is already at or below the watermark are
- *   skipped, which makes re-applying the same batch idempotent without
- *   double-folding streamed chunk text.
- * - Create events additionally dedupe by message id, so a repeated
- *   `user/message` / `assistant/message` replaces in place instead of duplicating.
- * - A pending assistant message (alive while `assistant/chunk`-style deltas
- *   keep arriving, `pending: true`) is finalized by the matching
- *   `assistant/message` (same id or `(turn, step)`) or closed by `turn/end`.
+ * - The event watermark covers silent frames too. Skip prior batches by seq,
+ *   deduplicate creates by id, and finalize chunks by id or (turn, step).
+ * - A step may contain several tool calls. Keep the pagination cursor on the
+ *   first event even as the display seq moves to the most recent result.
+ * - Keep text and reasoning separate. The ordered flow interleaves them with
+ *   tools, and only the authoritative result may replace a call's diff.
+ * - Accept mobile message/chunk, message/update and message/delete alongside
+ *   the host's native events. Wire shapes are in projections/types.ts.
  */
-
-// 身份规则搬进 Identity 内核（W2-1）。这是本模块**唯一**的 import，且只依赖
-// src/mobile 内部：不引入任何外部包，页面依旧是自洽的一坨。
 import { mayHaveDuplicates, normalizeTurnNumbers, rowKey as rowIdentity, type IdentifiableRow } from '../kernels/identity.ts'
 // 投影层（W3-3）：正文/附件解析搬去 projections/content.ts，这里只转手。
 import { isRecord, pickNumber, pickString } from '../projections/json.ts'
@@ -57,12 +22,21 @@ export function normalizeTranscriptRows<T extends IdentifiableRow>(rows: readonl
 
 // 类型与 todo 折线搬进投影层（W3-3）：实现见 projections/types.ts 与 projections/todo.ts。
 // 这里只转手，调用点全部保持原样；本模块内部也要用它们，所以先 import 再 export。
+import { recordRowChange } from './row-change.ts'
 import type { FlowPart, RenderMessage, TodoItem, ToolCallInfo, ToolDiffView, TurnDeliverable, WireEvent } from '../projections/types.ts'
 export type { RenderMessage, TodoItem, ToolCallInfo, ToolDiffView, TurnDeliverable, WireEvent }
 import { foldTodoEvent, foldTodoSnapshot, latestTodoSnapshot, parseTodoList } from '../projections/todo.ts'
 export { foldTodoEvent, foldTodoSnapshot, latestTodoSnapshot, parseTodoList }
 import type { TodoSnapshot } from '../projections/todo.ts'
 export type { TodoSnapshot }
+
+/** Exclusive cursor for older history. Search and focus still use the step's display sequence. */
+export function historyCursor(row: RenderMessage): number {
+  const first = row.startSeq ?? row.seq
+  const seq = row.historySeq
+  return seq !== undefined && Number.isSafeInteger(seq) && seq >= 0 && seq <= first ? seq : first
+}
+
 /** Fallback message id for events without a stable wire id. */
 function syntheticId(prefix: string, seq: number): string {
   return `${prefix}#${String(seq)}`
@@ -143,6 +117,8 @@ function chunkTarget(data: unknown): { text: string; kind: 'text' | 'reasoning';
 /** Mutable fold state; message objects are immutable and swapped on change. */
 interface FoldState {
   messages: RenderMessage[]
+  changed: number
+  ordered: boolean
   byId: Map<string, RenderMessage>
   /** Pending assistant message per `${turn}.${step}`, awaiting finalization. */
   pendingByTurnStep: Map<string, RenderMessage>
@@ -225,6 +201,8 @@ function createState(existing: readonly RenderMessage[] | undefined, eventMaxSeq
   const messages = seedDiffViews(existing)
   const state: FoldState = {
     messages,
+    changed: 0,
+    ordered: false,
     byId: new Map(),
     pendingByTurnStep: new Map(),
     turnStepMessage: new Map(),
@@ -319,13 +297,7 @@ function replaceMessage(state: FoldState, oldMessage: RenderMessage, next: Rende
   const tail = state.messages.length - 1
   let index = state.messages[tail] === oldMessage ? tail : state.messages.indexOf(oldMessage)
   if (index === -1) {
-    // The (turn, step) index can outlive the row OBJECT it points at: an
-    // earlier rewrite swapped that object for a fresh one. Dropping the
-    // rewrite here is what silently swallowed a step's later tool calls
-    // (the row was still indexed, so every following call bound to the
-    // orphan and its update vanished). Land it on the row that actually
-    // carries the replaced row's id, else on the same turn's last
-    // assistant row, else append: an update is never thrown away.
+    // A stale turn/step index can still reference a replaced object. Recover its resident slot.
     index = state.messages.findIndex(message => message.id === oldMessage.id)
     if (index === -1 && oldMessage.turn !== undefined) {
       for (let i = state.messages.length - 1; i >= 0; i -= 1) {
@@ -338,7 +310,10 @@ function replaceMessage(state: FoldState, oldMessage: RenderMessage, next: Rende
     }
   }
   if (index === -1) state.messages.push(next)
-  else state.messages[index] = next
+  else {
+    state.changed = Math.min(state.changed, index)
+    state.messages[index] = next
+  }
   state.byId.delete(oldMessage.id)
   state.byId.set(next.id, next)
 }
@@ -430,12 +405,14 @@ function applyUserMessage(state: FoldState, event: WireEvent): void {
   const files = filesFromContent(data['content'])
   const source = isRecord(data['source']) ? data['source'] : {}
   const sourceKind = pickString(source['kind'])
+  const requestId = pickString(source['rpcId']) ?? pickString(source['requestId'])
   const existing = state.byId.get(id)
   if (existing !== undefined) {
     // Idempotent replace (replayed events update in place, never duplicate).
     replaceMessage(state, existing, {
       ...existing,
       ...(sourceKind !== undefined ? { sourceKind } : {}),
+      ...(requestId ? { requestId } : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(files.length > 0 ? { files } : {}),
       text,
@@ -459,6 +436,7 @@ function applyUserMessage(state: FoldState, event: WireEvent): void {
     ...(images.length > 0 ? { images } : {}),
     ...(files.length > 0 ? { files } : {}),
     ...(sourceKind !== undefined ? { sourceKind } : {}),
+    ...(requestId ? { requestId } : {}),
     seq: event.seq,
     time: event.time,
   }
@@ -511,6 +489,7 @@ function applyAssistantMessage(state: FoldState, event: WireEvent): void {
       // keeps the interleaved flow; different, it collapses to one text run.
       flow: finalizeFlow(target.flow, target.text, finalText, event.seq),
       ...(usage !== undefined ? { usage } : {}),
+      historySeq: historyCursor(target),
       seq: event.seq,
       time: event.time,
       pending: false,
@@ -717,9 +696,10 @@ function applyChunk(state: FoldState, event: WireEvent): void {
   }
 
   if (message !== undefined && message.kind === 'assistant') {
+    const historySeq = historyCursor(message)
     const next: RenderMessage = target.kind === 'reasoning'
-      ? { ...message, reasoning: (message.reasoning ?? '') + target.text, seq: event.seq, time: event.time, flow: appendReasoningFlow(message.flow, target.text) }
-      : { ...message, text: message.text + target.text, seq: event.seq, time: event.time, flow: appendTextFlow(message.flow, target.text) }
+      ? { ...message, historySeq, reasoning: (message.reasoning ?? '') + target.text, seq: event.seq, time: event.time, flow: appendReasoningFlow(message.flow, target.text) }
+      : { ...message, historySeq, text: message.text + target.text, seq: event.seq, time: event.time, flow: appendTextFlow(message.flow, target.text) }
     replaceMessage(state, message, next)
     retargetTurnStep(state, key, message, next)
     return
@@ -772,7 +752,10 @@ function applyUpdate(state: FoldState, event: WireEvent): void {
 
 function removeMessage(state: FoldState, message: RenderMessage): void {
   const index = state.messages.indexOf(message)
-  if (index !== -1) state.messages.splice(index, 1)
+  if (index !== -1) {
+    state.changed = Math.min(state.changed, index)
+    state.messages.splice(index, 1)
+  }
   state.byId.delete(message.id)
   state.messageTurn.delete(message.id)
   state.toolNames.delete(message.id)
@@ -872,6 +855,7 @@ function applyToolCall(state: FoldState, event: WireEvent): void {
     ...(isNewName ? { toolSummary: `使用 ${[...names].join(' / ')}` } : {}),
     ...(isNewCall || args !== undefined ? { tools: nextTools } : {}),
     ...(isNewCall ? { flow: appendToolFlow(target.flow, callId) } : {}),
+    historySeq: historyCursor(target),
     seq: event.seq,
     time: event.time,
   }
@@ -904,12 +888,16 @@ function outputTextOf(content: unknown): string | undefined {
   return clipped.length > 20_000 ? `${clipped.slice(0, 20_000)}…` : clipped
 }
 
-/**
- * Attach the result-time presentation view from `tool/result` (data =
- * `{ turn, step, message: { source: { callId } } }`), replacing the
- * call-time view on the matching tool entry — the applied hunk diff wins
- * over the args-derived call diff (desktop parity).
- */
+/** DSH gives a compacted tool result a new event number, but replaces one
+ * earlier result in the visible transcript. Never treat ranges as one step. */
+export function replacedToolSeq(event: WireEvent): number | undefined {
+  const op = event.surfaceOp
+  if (event.type !== 'tool/result' || !isRecord(op) || op['op'] !== 'replace') return undefined
+  const seq = op['startSeq']
+  return typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 && seq === op['endSeq']
+    && seq < event.seq ? seq : undefined
+}
+
 function applyToolResult(state: FoldState, event: WireEvent): void {
   const data = isRecord(event.data) ? event.data : {}
   const message = isRecord(data['message']) ? data['message'] : {}
@@ -928,32 +916,31 @@ function applyToolResult(state: FoldState, event: WireEvent): void {
   const images = imagesFromContent(message['content'])
   // 输出正文（桌面端详情面板能看到「这条命令印了什么」；手机端以前在 fold 阶段就丢了）。
   const output = outputTextOf(message['content']) ?? outputTextOf(data['output'])
+  // DSH compaction re-emits a result with a new event seq but replaces an
+  // earlier result in place. Only the stream watermark advances in that case.
+  const replaces = replacedToolSeq(event) !== undefined
   for (const row of state.messages) {
     if (row.kind !== 'assistant' || row.tools === undefined) continue
+    if (replaces && row.turn !== undefined && typeof data['turn'] === 'number' && data['turn'] !== row.turn) continue
     const index = row.tools.findIndex(tool => tool.callId === callId)
     if (index === -1) continue
-    const nextTools = row.tools.map((tool, i) => i === index
-      ? {
-          ...tool,
-          state: settled,
-          endedAt: event.time,
-          ...(output === undefined ? {} : { output }),
-          ...(images.length === 0 ? {} : { images }),
-          ...(view !== undefined ? { view } : {}),
-          ...(meta === undefined ? {} : (() => {
-            const paths = metaPathsOf(tool.name, meta)
-            return paths.length > 0 ? { metaPaths: paths } : {}
-          })()),
-        }
-      : tool)
-    // A replayed tool/result (context compaction re-emits old results with a
-    // fresh high seq) can hit a page-seeded, already-coalesced turn row whose
-    // seq range is startSeq..seq. Do not move its seq to the replay seq: that
-    // would stretch one old turn's range over every later turn, and
-    // collapseDuplicateRows would then drop them all as "overlapping-seq" —
-    // the screen becomes user bubbles only. Single-step rows still advance.
-    const next: RenderMessage = row.startSeq === undefined
-      ? { ...row, tools: nextTools, seq: event.seq, time: event.time }
+    const nextTools = row.tools.map((tool, i) => {
+      if (i !== index) return tool
+      const updated = { ...tool, state: settled }
+      if (!replaces) updated.endedAt = event.time
+      if (output !== undefined) updated.output = output
+      else if (replaces) delete updated.output
+      if (images.length) updated.images = images
+      else if (replaces) delete updated.images
+      if (view !== undefined) updated.view = view
+      const paths = meta === undefined ? [] : metaPathsOf(tool.name, meta)
+      if (paths.length) updated.metaPaths = paths
+      return updated
+    })
+    // Extending a coalesced range over later turns makes them look like
+    // duplicates. Only a fresh result on a single step moves the row.
+    const next: RenderMessage = row.startSeq === undefined && !replaces
+      ? { ...row, tools: nextTools, historySeq: historyCursor(row), seq: event.seq, time: event.time }
       : { ...row, tools: nextTools }
     replaceMessage(state, row, next)
     // The diff lands while the step may still be streaming: keep the index on
@@ -1722,18 +1709,7 @@ export function preferRicherRows(
   const keptOlder = previous
     .filter(row => (row.startSeq ?? row.seq) < firstNextSeq)
     .slice(-MAX_KEPT_OLDER_ROWS)
-  /*
-   * **页是"这一轮的部分视图"还是"整轮替换"**（2026-12-04 根治）。
-   *
-   * 旧判据只看位置：比页首更早的行保留，**页覆盖范围内**、页里却没有的行一律丢掉。
-   * 于是页只要比屏幕略旧（宿主窗口缓存没被 push 最后一帧刷新、或窗口在轮边界截断），
-   * 屏幕上那一轮的最后一段正文就被静默抹掉 —— 真机表现是"过程卡还在，正文没了"，
-   * 而所有折叠/去重都正常（回放实测：单帧折叠链路一路留着它）。
-   *
-   * 判据换成覆盖关系：页里没有任何一行**覆盖**它的 seq（行的 `startSeq..seq` 就是它
-   * 覆盖的事件区间），说明这一段事件页根本没表达出来 → 它是漏帧，保留；反过来，页里有
-   * 一行覆盖它（同一轮已被并成一行，或同一行换了个身份），页已经表达过 → 不重复保留。
-   */
+  // 缺失行只有被新页的 seq 区间覆盖时才可收起。较旧快照不能抹掉已经显示的回复。
   const pageTailSeq = next[next.length - 1]!.seq
   const nextKeys = new Set(next.map(row => rowIdentity(row)))
   // Most stream frames just replace a row. Only index coverage for actual gaps.
@@ -1777,21 +1753,12 @@ export function preferRicherRows(
       merged.push(row)
       return
     }
-    // 已经在数组里（来自 keptOlder 的更早那份，或者页里先到的同一行）：就地合并，
-    // 而不是丢掉或再推一份。以前 turn 行（交付卡）走「页说啥就是啥」的快捷路径：
-    // ①页里没有这张卡、它又被 keptOlder 留着时，页再推一遍 → 同一行两份，屏幕上就是
-    // 多条过程条 + 闪一下；②页那份是「瘦版」（没有 plan / 交付物 / 用时），直接把更全的
-    // 那份顶掉 → 计划和交付卡消失。现在所有行走同一条合并路径。
-    // 内容等价时**复用旧对象**：React 拿到同一个引用就跳过这次渲染，
-    // 交付卡/工具卡不会在"网络页到达"那一拍被重画一遍（真机："卡片重新渲染显示"）。
+    // Merge by identity so a partial page never discards a richer report or remounts its row.
     merged[at] = mergeRows(merged[at]!, row)
   }
   for (const older of seeded) pushOrMerge(older)
   for (const row of next) {
-    // 真机（2026-10-29）：尾页每步一行（turn 98 step 3），实时流折出来的那段还没经历
-    // `turn/start`、轮号是 undefined，id 又是另一套 —— 只按 id 找不到同一行，于是两行
-    // 都留着，同一轮被画成两张过程卡（时间还对得上，最容易误认为「跑了两遍」）。
-    // 来行缺轮号但带着 step 时，用 step 找回屏幕上那一行就地合并。
+    // A partial live step may not have its turn number yet.
     const byId = previousById.get(rowIdentity(row))
     const byStep = byId === undefined && row.turn === undefined && row.step !== undefined
       ? previousByStep.get(row.step)
@@ -1799,11 +1766,7 @@ export function preferRicherRows(
     const before = byId ?? byStep
     pushOrMerge(before === undefined ? row : mergeRows(before, row))
   }
-  // 同一个 message id 只能留一份：页切会把一个回合切成「半截行」（只有第一步）和
-  // 「整回合行」（startSeq..最后一步）两个版本，两版都进列表就是两张同 id 的卡；而
-  // 半截行一旦胜出，这一回合后面几步的正文就再也渲染不出来 —— 索引收过那些正文，
-  // 搜索于是指到一段屏幕上不存在的文字（真机：命中 seq=1165 落在一张只画到 1136
-  // 的卡上，一个高亮都没有）。这里按「跨度大、正文全」的那份收敛。
+  // Coalesce a partial first step and its completed row by id, keeping the full range.
   const deduped: RenderMessage[] = []
   const seenAt = new Map<string, number>()
   for (const row of merged) {
@@ -2270,6 +2233,19 @@ export function hasVisibleChatRows(rows: readonly RenderMessage[]): boolean {
   return rows.some(row => row.kind !== 'turn' && !isInvisibleUserRow(row))
 }
 
+/** Keep the virtual window and MessageRow in agreement about zero-height rows. */
+export function canPaintMessage(row: RenderMessage, showToolCalls: boolean, showSystem: boolean, canShowImages = true): boolean {
+  if (row.kind === 'turn') return false
+  if (row.kind === 'command') return true
+  if (row.kind === 'user' && row.sourceKind && row.sourceKind !== 'user') {
+    if (isTriggerSourceKind(row.sourceKind)) return true
+    if (!showSystem) return false
+  }
+  return row.text !== '' || row.failed === true || !!row.files?.length || (canShowImages && !!row.images?.length)
+    || (row.kind === 'assistant' && (!!row.reasoning || (showToolCalls && !!row.tools?.length)))
+    || !!row.flow?.some(part => part.kind === 'text' && part.text !== '')
+}
+
 /**
  * 宿主唤醒消息的来源类型。与桌面端 ui-chat 的 turn-trigger.ts 同一张表：
  * 这些消息在手机端要出折叠卡（message-row.tsx），并且必须打断 assistant 折叠链。
@@ -2442,8 +2418,10 @@ export function coalesceTurnMessages(
         // turn (see RenderMessage.startSeq).
         startSeq: previous.startSeq ?? previous.seq,
         seq: message.seq,
-        stepSeqs: [...(previous.stepSeqs ?? [previous.startSeq ?? previous.seq]), message.seq],
-        stepTexts: [...(previous.stepTexts ?? [previous.text]), message.text],
+        // Either side can already be a folded page. Do not collapse the
+        // right-hand steps to one search and navigation target.
+        stepSeqs: [...(previous.stepSeqs ?? [previous.startSeq ?? previous.seq]), ...(message.stepSeqs ?? [message.seq])],
+        stepTexts: [...(previous.stepTexts ?? [previous.text]), ...(message.stepTexts ?? [message.text])],
         // 合并行也要合并「搜索索引里那份正文」：只保留 previous 那段，命中片段落在
         // 后一步时会匹配不上，定位就退到按 seq 撞行（真机表现：跳到空白段）。
         ...(previous.searchText !== undefined || message.searchText !== undefined
@@ -2609,16 +2587,7 @@ export function mergeProcessCardsByTurn(
   })
 }
 
-/**
- * Incremental folder for one message stream. Live chat folds one event at a
- * time; rebuilding the five index maps by scanning every message per event
- * made that path O(n) per event (O(n * events) per turn). A folder keeps the
- * indexes alive across folds, applies each event in O(1) map operations, and
- * returns the previous snapshot identity unchanged when nothing applied, so
- * React skips the re-render entirely. Replayed events are no-ops: the maxSeq
- * watermark advanced by the first application skips them, which also makes a
- * double-invoked React state updater harmless.
- */
+/** Keep indexes and immutable snapshots across batches. Replayed frames do not cause new renders. */
 export class EventFolder {
   private state: FoldState
   private snapshotList: RenderMessage[] | undefined
@@ -2630,12 +2599,7 @@ export class EventFolder {
    */
   lastFoldSkipped = 0
 
-  /**
-   * @param initial - seed rows (history tail load); omit for an empty stream.
-   * @param watermark - explicit event-seq watermark: every event at or below
-   * it is skipped as already applied. Restoring a window from host-folded
-   * rows passes the window's event watermark (see createState) so a replayed
-   * live frame can never double-apply below it.
+  /** Host-folded seeds use the event watermark, including events without visible rows.
    */
   constructor(initial?: readonly RenderMessage[], watermark?: number) {
     this.state = createState(initial, watermark)
@@ -2650,13 +2614,7 @@ export class EventFolder {
   /** Fold one batch incrementally; returns the current snapshot list. */
   fold(events: readonly WireEvent[]): RenderMessage[] {
     const sorted = [...events].sort((a, b) => a.seq - b.seq)
-    // Watermark snapshot taken BEFORE this batch: everything at or below it
-    // was already applied by an earlier fold (replay from the poll fallback
-    // or a double-invoked React updater). Events above it all apply — even
-    // several sharing one seq within the batch — so a merged frame that
-    // legally carries multiple events of the same seq loses none of them
-    // (the old check read the live maxSeq, so the batch's second same-seq
-    // event was skipped as if it were a replay).
+    // Use the pre-batch floor. Different events in a single batch can share a sequence.
     const floor = this.state.maxSeq
     let applied = false
     let skipped = 0
@@ -2670,7 +2628,7 @@ export class EventFolder {
     }
     this.lastFoldSkipped = skipped
     if (!applied && this.snapshotList !== undefined) return this.snapshotList
-    this.snapshotList = snapshotOf(this.state)
+    this.snapshotList = snapshotOf(this.state, this.snapshotList)
     return this.snapshotList
   }
 
@@ -2682,10 +2640,10 @@ export class EventFolder {
    * `seed` is also how a row-cap trim rewrites the window, which happens mid-turn
    * on a long session — anchors are a couple of numbers, keeping them is free.
    */
-  seed(messages: readonly RenderMessage[]): void {
+  seed(messages: readonly RenderMessage[], watermark?: number): void {
     const anchors = this.state.turnStarts
     const openStart = this.state.openTurnStart
-    this.state = createState(messages)
+    this.state = createState(messages, watermark)
     for (const [turn, startedAt] of anchors) {
       if (!this.state.turnStarts.has(turn)) this.state.turnStarts.set(turn, startedAt)
     }
@@ -2726,7 +2684,7 @@ export class EventFolder {
     const anchors = this.state.turnStarts
     const ends = this.state.turnEnds
     const openStart = this.state.openTurnStart
-    this.state = createState([...settled, ...this.state.messages])
+    this.state = createState([...settled, ...this.state.messages], this.state.maxSeq)
     for (const [turn, startedAt] of anchors) {
       if (!this.state.turnStarts.has(turn)) this.state.turnStarts.set(turn, startedAt)
     }
@@ -2805,20 +2763,21 @@ export class EventFolder {
   }
 }
 
-/** Copy the folder's rows and keep them seq-ordered (skips re-sorting the common ordered case). */
-function snapshotOf(state: FoldState): RenderMessage[] {
-  const out = [...state.messages]
-  let ordered = true
-  for (let index = 1; index < out.length; index += 1) {
-    const prev = out[index - 1]!
-    const current = out[index]!
-    if (prev.seq > current.seq) {
-      ordered = false
-      break
+/** Revalidate order from the first touched slot. A sort invalidates the relation to insertion order. */
+function snapshotOf(state: FoldState, previous?: RenderMessage[]): RenderMessage[] {
+  const rows = state.messages
+  const from = previous && state.ordered ? Math.min(previous.length, state.changed, rows.length) : 0
+  state.changed = Infinity
+  if (previous && from === previous.length && rows.length === from) return previous
+  for (let i = Math.max(1, from); i < rows.length; i++) {
+    if (rows[i - 1]!.seq > rows[i]!.seq) {
+      state.ordered = false
+      return rows.slice().sort((a, b) => a.seq - b.seq)
     }
   }
-  // Array.sort is stable: equal-seq rows keep their event insertion order.
-  return ordered ? out : out.sort((a, b) => a.seq - b.seq)
+  state.ordered = true
+  const snapshot = rows.slice()
+  return previous && from > 0 ? recordRowChange(previous, snapshot, from) : snapshot
 }
 
 /**

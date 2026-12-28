@@ -30,6 +30,11 @@ interface CacheException {
 
 const CACHE_EXCEPTIONS: readonly CacheException[] = [
   {
+    module: 'session/cached-tail.ts',
+    why: '首屏只读适配器只组合 history-cache 和 chat-cache 的结果，不再存一份聊天内容。',
+    freshnessFrom: '由两个来源各自检查有效期和内容，首屏结果仍需与宿主事件序号对账。',
+  },
+  {
     module: 'history-cache.ts',
     why:
       '落盘在 **IndexedDB**（大页、异步、几十 KB/会话），内核是内存 Map；' +
@@ -83,6 +88,13 @@ describe('缓存采纳门禁', () => {
 
   it('找得到缓存模块（否则这条断言会变成空跑）', () => {
     expect(modules.length).toBeGreaterThan(2)
+  })
+
+  it('首屏适配器通过现有缓存读取，不直接访问存储或另建内存缓存', () => {
+    const source = readFileSync(join(ROOT, 'session/cached-tail.ts'), 'utf8')
+    expect(source).toContain('loadCachedHistory')
+    expect(source).toContain('loadChatCache')
+    expect(source).not.toMatch(/\b(?:indexedDB|localStorage|sessionStorage)\s*(?:\.|\[)|\bnew\s+(?:Map|WeakMap)\b/)
   })
 
   it('每个缓存模块要么用内核，要么在例外清单里登记', () => {

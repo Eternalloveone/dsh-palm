@@ -13,7 +13,7 @@
  * 只读约定：这里只点「更多 → 复制会话 ID」这种无副作用动作，不发消息、不改设置。
  */
 
-import { dragContent, longPressDrawerRow, openDrawer, toastViaCopy } from '../lib/harness.mjs'
+import { longPressVisibleMessage, longPressDrawerRow, openDrawer, toastViaCopy } from '../lib/harness.mjs'
 
 /** 两个矩形是否相交。 */
 function intersects(a, b) {
@@ -327,36 +327,7 @@ export default [
     title: '长按菜单可点、关闭后无残留（上下文菜单层）',
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
-      // 进入会话默认贴底，长正文可能整块在视口之外；像 cards.long-press-menu 一样
-      // 用真手势往上滚再找，直到某条正文落进可点区域。
-      let spot = null
-      for (let attempt = 0; attempt < 6 && spot === null; attempt += 1) {
-        spot = await page.evaluate(() => {
-          const all = [...document.querySelectorAll('.chat-msg .chat-md-body')]
-          const bodies = all.filter(el => el.closest('.chat-proc') === null)
-          const pool = (bodies.length > 0 ? bodies : all)
-            .map(el => ({ el, rect: el.getBoundingClientRect() }))
-            .filter(item => item.rect.height > 24 && item.rect.width > 80)
-            .filter(item => item.rect.top < window.innerHeight - 120 && item.rect.bottom > 160)
-          const target = pool[pool.length - 1]
-          if (target === undefined) return null
-          return {
-            x: Math.round(target.rect.left + 30),
-            y: Math.round(Math.max(160, Math.min(window.innerHeight - 160, target.rect.top + 40))),
-          }
-        })
-        if (spot === null) await dragContent(page, 320)
-      }
-      if (spot === null) return '视口里没有可长按的正文（该组合这次不构成）'
-      // 真机手势：CDP touch，和 cards.long-press-menu 保持同一套输入路径。
-      const session = await page.context().newCDPSession(page)
-      await session.send('Input.dispatchTouchEvent', {
-        type: 'touchStart',
-        touchPoints: [{ x: spot.x, y: spot.y, id: 1, radiusX: 2, radiusY: 2, force: 1 }],
-      })
-      await page.waitForTimeout(800)
-      await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-      await page.waitForTimeout(700)
+      ctx.assert(await longPressVisibleMessage(page), '视口里没有可长按的正文')
 
       const menu = await page.evaluate(() => {
         const element = document.querySelector('.ctx-menu')
@@ -523,7 +494,7 @@ export default [
     title: '图片灯箱在最上层、关闭按钮可点、Esc 后无残留',
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
-      const spot = await page.evaluate(() => {
+      const found = await page.evaluate(() => {
         const images = [...document.querySelectorAll('.chat-msg img')]
           .filter(img => img.getBoundingClientRect().height > 12)
           .filter(img => !(img.getAttribute('src') ?? '').startsWith('data:image/svg'))
@@ -532,19 +503,23 @@ export default [
           // 没有图片的会话：注入一张 1x1 图当作探针（真实点击路径仍是聊天页
           // 委托的 click handler → setLightboxSrc），用完随页面一起丢弃。
           const host = document.querySelector('.chat-msg') ?? document.querySelector('.chat-scroll')
-          if (host === null) return null
+          if (host === null) return false
           image = document.createElement('img')
           image.id = '__overlay_probe_img'
           image.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
           image.style.cssText = 'width:80px;height:80px;display:block;margin:8px'
           host.appendChild(image)
         }
+        // 窗口重新测高有时会在 scrollIntoView 和下一次输入之间移动消息。
+        // 留下目标元素，交给 Playwright 等待稳定并确认没有遮挡，再发送真实点击。
+        image.setAttribute('data-qa-lightbox', '')
         image.scrollIntoView({ block: 'center' })
-        const rect = image.getBoundingClientRect()
-        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+        return true
       })
-      await page.mouse.click(spot.x, spot.y)
-      await page.waitForTimeout(500)
+      ctx.assert(found, '当前会话没有可点击的图片容器')
+      const image = page.locator('.chat-scroll img[data-qa-lightbox]')
+      await image.click({ timeout: 4000 })
+      await page.locator('.lightbox-backdrop').waitFor({ state: 'visible', timeout: 3000 })
       const state = await page.evaluate(() => {
         const backdrop = document.querySelector('.lightbox-backdrop')
         if (backdrop === null) return { found: false }
@@ -565,7 +540,7 @@ export default [
       ctx.assert(state.z === '200', `灯箱 z-index 是 ${state.z}，不是层级表的 200`)
       ctx.assert(state.closeHit === true, '灯箱关闭按钮被别的浮层压住')
       await page.keyboard.press('Escape')
-      await page.waitForTimeout(350)
+      await page.locator('.lightbox-backdrop').waitFor({ state: 'detached', timeout: 3000 })
       const residue = await page.evaluate(() => document.querySelectorAll('.lightbox-backdrop').length)
       ctx.assert(residue === 0, `Esc 关闭后仍残留 ${residue} 个灯箱`)
       return `lightbox z=${state.z} close ok`

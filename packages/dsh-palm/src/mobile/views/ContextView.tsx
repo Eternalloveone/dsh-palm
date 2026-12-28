@@ -38,7 +38,7 @@ function formatTokens(value: number): string {
  * @returns 占用页
  */
 export function ContextView({ contextWindow, pressureTokens, projectedTokens, onBack }: ContextViewProps) {
-  const used = pressureTokens ?? projectedTokens
+  const used = projectedTokens ?? pressureTokens
   const ratio = contextWindow !== undefined && contextWindow > 0 && used !== undefined
     ? Math.min(1, used / contextWindow)
     : undefined
@@ -70,7 +70,7 @@ export function ContextView({ contextWindow, pressureTokens, projectedTokens, on
                 {used === undefined ? null : (
                   <p className="context-page-figure">
                     <span className="context-page-figure-value">{formatTokens(used)}</span>
-                    <span className="context-page-figure-unit">已占用</span>
+                    <span className="context-page-figure-unit">{projectedTokens === undefined ? '已占用' : '预计占用'}</span>
                     {/* 百分比直接写出来（2026-11-10 实拍）：数字和窗口总量分两行摆，
                         占用条又没有刻度，用户得自己心算；aria-label 里本来就有这个数，
                         但只有读屏能拿到。aria-hidden 是因为占用条已经报过同一句。 */}
@@ -108,10 +108,10 @@ export function ContextView({ contextWindow, pressureTokens, projectedTokens, on
                       <dd>{formatTokens(Math.max(0, contextWindow - used))}</dd>
                     </>
                   )}
-                  {projectedTokens === undefined ? null : (
+                  {projectedTokens === undefined || pressureTokens === undefined ? null : (
                     <>
-                      <dt>压缩前预计</dt>
-                      <dd>{formatTokens(projectedTokens)}</dd>
+                      <dt>上次请求用量</dt>
+                      <dd>{formatTokens(pressureTokens)}</dd>
                     </>
                   )}
                 </dl>

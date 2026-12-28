@@ -4,7 +4,7 @@
  * page prepend, bounds (LRU + row cap), and the mux-frame router.
  */
 import { describe, expect, it, vi } from 'vitest'
-import { ChatWindowService, TURN_ANCHOR_PEEK_MESSAGES, withLogTurnBoundaries, WINDOW_LIMIT, WINDOW_REVALIDATE_MS, WINDOW_ROW_LIMIT } from './chat-window.ts'
+import { ChatWindowService, fetchAlignedHistory, TURN_ANCHOR_PEEK_MESSAGES, withLogTurnBoundaries, WINDOW_LIMIT, WINDOW_REVALIDATE_MS, WINDOW_ROW_LIMIT } from './chat-window.ts'
 import type { ChatHistoryFetcher, ChatHistoryPage } from './chat-window.ts'
 import { EventFolder } from './mobile/render/messages.ts'
 import type { SessionProjectionsBlock } from './api-proxy-types'
@@ -15,6 +15,239 @@ function entry(type: string, data: unknown, seq: number, view?: unknown): { even
   const e = { event: { type, seq, time: seq * 1_000, data } }
   return view === undefined ? e : { ...e, view }
 }
+
+describe('不同大小的尾页共用窗口', () => {
+  const user = (seq: number) => entry('user/message', {
+    id: 'user-' + seq, role: 'user', content: [{ type: 'text', text: String(seq) }],
+  }, seq)
+  const page = (count: number): ChatHistoryPage => ({
+    source: 'events', throughSeq: 6, hasMore: count < 6,
+    events: [1, 2, 3, 4, 5, 6].slice(-count).map(user),
+  })
+
+  it('先打开小页后请求大页，补齐一次后继续命中内存', async () => {
+    const fetch = vi.fn<ChatHistoryFetcher>(async (_id, _before, n) => page(n))
+    const service = new ChatWindowService(fetch)
+    expect((await service.tail('long', 2)).rows.map(r => r.seq)).toEqual([5, 6])
+    const expanded = await service.tail('long', 5)
+    expect(expanded.rows.map(r => r.seq)).toEqual([2, 3, 4, 5, 6])
+    expect(expanded.throughSeq).toBe(6)
+    expect(await service.tail('long', 5)).toEqual(expanded)
+    expect((await service.tail('long', 1)).rows.map(r => r.seq)).toEqual([6])
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('并发小页和两个大页，首个读取不能钉死另外两份请求的上限', async () => {
+    const fetch = vi.fn<ChatHistoryFetcher>(async (_id, _before, n) => page(n))
+    const service = new ChatWindowService(fetch)
+    const pages = await Promise.all([2, 6, 6].map(n => service.tail('long', n)))
+    expect(pages.map(p => p.rows.length)).toEqual([2, 6, 6])
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('放大页失败时保留可信行，下一次请求仍能补齐', async () => {
+    const fetch = vi.fn<ChatHistoryFetcher>()
+      .mockResolvedValueOnce(page(2)).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(page(6))
+    const service = new ChatWindowService(fetch)
+    await service.tail('long', 2)
+    expect((await service.tail('long', 6)).rows.map(r => r.seq)).toEqual([5, 6])
+    expect((await service.tail('long', 6)).rows.map(r => r.seq)).toEqual([1, 2, 3, 4, 5, 6])
+  })
+
+  it('扩页中实时事件和投影到达，历史读不能覆盖更高的游标', async () => {
+    let service: ChatWindowService
+    const fetch = vi.fn<ChatHistoryFetcher>(async (_id, _before, n) => {
+      if (n > 2) {
+        service.handleEvent('long', user(7).event)
+        service.handleProjection('long', 'todo', ['live'], 7)
+      }
+      return page(n)
+    })
+    service = new ChatWindowService(fetch)
+    await service.tail('long', 2)
+    const expanded = await service.tail('long', 5)
+    expect(expanded.maxSeq).toBe(7)
+    expect(expanded.rows.at(-1)?.seq).toBe(7)
+    expect(expanded.projections?.asOfSeq).toBe(7)
+  })
+})
+
+describe('SDK 回合边界', () => {
+  it.each([1, 53, 500])('补页遇到第 %i 步回复时，用当前快照里原始回合起点计算用时', async firstStep => {
+    const fetch = vi.fn<ChatHistoryFetcher>(async (_id, before, size) => {
+      if (before === 103) return { source: 'events', throughSeq: 120, hasMore: true, events: [
+        entry('user/message', { id: 'q', source: { kind: 'user' } }, 100),
+        entry('assistant/message', { turn: 4, step: firstStep, message: { id: 'a', content: 'done' } }, 101),
+        entry('turn/end', { turn: 4 }, 102),
+      ] }
+      const enough = size >= Math.min(firstStep, 200)
+      return { source: 'events', throughSeq: 120, hasMore: true, events: [
+        ...(enough ? [entry('turn/start', { turn: 4 }, 98)] : []),
+        entry('step/start', { turn: 4, step: firstStep }, 99),
+      ] }
+    })
+    const page = await new ChatWindowService(fetch).before('s', 103, 25)
+    expect(page.rows.find(r => r.kind === 'assistant')).toMatchObject({ turnStartAt: 98000, durationMs: 4000 })
+    expect(page.rows.filter(r => r.kind === 'assistant')).toHaveLength(1)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch.mock.calls[1]?.[4]).toBe(120)
+    expect(fetch.mock.calls[1]?.[2]).toBeLessThanOrEqual(200)
+    if (firstStep === 1) expect(fetch.mock.calls[1]?.[2]).toBe(TURN_ANCHOR_PEEK_MESSAGES)
+  })
+
+  it.each(['future', 'stale', 'disjoint', 'different-turn'])('不能从不相干的补读取得回合时间 %s', async kind => {
+    const fetch = vi.fn<ChatHistoryFetcher>()
+      .mockResolvedValueOnce({ source: 'events', throughSeq: 12, hasMore: true, events: [
+        entry('user/message', { id: 'q' }, 10),
+        entry('assistant/message', { turn: 4, step: 1, message: { id: 'a', content: 'done' } }, 11),
+        entry('turn/end', { turn: 4 }, 12),
+      ] })
+      .mockResolvedValueOnce({ source: 'events', throughSeq: kind === 'future' ? 14 : 12,
+        hasMore: true, stale: kind === 'stale', events: [
+          entry('turn/start', { turn: kind === 'different-turn' ? 3 : 4 }, kind === 'disjoint' ? 5 : 9),
+        ] })
+    const page = await new ChatWindowService(fetch).before('s', 13, 25)
+    expect(page.rows.find(r => r.kind === 'assistant')?.durationMs).toBe(1000)
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  const step = [
+    entry('turn/start', { turn: 7 }, 0),
+    entry('assistant/message', { turn: 7, step: 2, message: { id: 'a', content: [{ type: 'text', text: 'done' }] } }, 1),
+    entry('tool/call', { turn: 7, step: 2, callId: 'c', name: 'bash' }, 2),
+    entry('tool/result', {
+      turn: 7, step: 2, message: { source: { callId: 'c' }, content: [{ type: 'text', text: 'original' }] },
+    }, 3),
+  ]
+  const replacement = {
+    ...entry('tool/result', {
+      turn: 7, step: 2, message: { source: { callId: 'c' }, content: [{ type: 'text', text: 'pruned' }] },
+    }, 6).event,
+    surfaceOp: { op: 'replace', startSeq: 3, endSeq: 3 },
+  }
+  const editsPage = (event: WireEvent): ChatHistoryPage => ({
+    source: 'events', hasMore: true, throughSeq: 6, events: [
+      entry('turn/start', { turn: 8 }, 4), entry('compaction/prune', { shadowedSeqs: [3] }, 5), { event },
+    ],
+  })
+  const originalPage = (throughSeq = 6): ChatHistoryPage => ({
+    source: 'events', hasMore: false, throughSeq, events: step,
+  })
+
+  it('分页游标从步骤的第一条记录开始，避开同一工具调用的重复半段', async () => {
+    const service = new ChatWindowService(async () => originalPage(3))
+    const page = await service.tail('s', 1)
+    expect(page.rows[0]).toMatchObject({ id: 'a', seq: 3, historySeq: 1 })
+  })
+
+  it('跨页应用工具压缩，不改原记录的时间、序号或其他会话', async () => {
+    const fetch = vi.fn<ChatHistoryFetcher>(async (_id, before) => before === undefined
+      ? editsPage(replacement) : originalPage())
+    const service = new ChatWindowService(fetch)
+    await service.tail('s', 25)
+    const older = await service.before('s', 4, 25)
+    expect(older.rows[0]?.tools?.[0]).toMatchObject({ output: 'pruned', endedAt: 3000 })
+    expect(older.rows[0]?.seq).toBe(3)
+    expect((await service.before('other', 4, 25)).rows[0]?.tools?.[0]?.output).toBe('original')
+    service.clear()
+    expect((await service.before('s', 4, 25)).rows[0]?.tools?.[0]?.output).toBe('original')
+  })
+
+  it('只读补页也保留有效替换，旧快照仍看到原结果', async () => {
+    const fetch = vi.fn<ChatHistoryFetcher>()
+      .mockResolvedValueOnce(editsPage(replacement)).mockResolvedValueOnce(originalPage(3)).mockResolvedValueOnce(originalPage())
+    const service = new ChatWindowService(fetch)
+    await service.before('s', 7, 25)
+    expect((await service.before('s', 4, 25)).rows[0]?.tools?.[0]?.output).toBe('original')
+    expect((await service.before('s', 4, 25)).rows[0]?.tools?.[0]?.output).toBe('pruned')
+  })
+
+  it('实时压缩到达时工具还没翻出来，下一页仍使用替换后的内容', async () => {
+    const fetch = vi.fn<ChatHistoryFetcher>()
+      .mockResolvedValueOnce({ source: 'events', throughSeq: 5, hasMore: true, events: [
+        entry('turn/start', { turn: 8 }, 4), entry('user/message', { id: 'new' }, 5),
+      ] }).mockResolvedValueOnce(originalPage())
+    const service = new ChatWindowService(fetch)
+    await service.tail('s', 25)
+    service.handleEvent('s', replacement)
+    const page = await service.before('s', 4, 25)
+    expect(page.rows[0]?.tools?.[0]?.output).toBe('pruned')
+    expect(fetch.mock.calls.at(-1)?.[4]).toBe(6)
+  })
+
+  it('补页的合并显示行不能替换尾页缓存中的多步骤原始行', async () => {
+    const rows = [2, 3].map(seq => entry('assistant/message', {
+      turn: 7, step: seq, message: { id: 'a' + seq, content: [{ type: 'text', text: 'part ' + seq }] },
+    }, seq))
+    const fetch = vi.fn<ChatHistoryFetcher>()
+      .mockResolvedValueOnce({ source: 'events', throughSeq: 4, hasMore: true, events: [
+        entry('user/message', { id: 'new' }, 4),
+      ] }).mockResolvedValueOnce({ source: 'events', throughSeq: 4, hasMore: false, events: [
+        entry('turn/start', { turn: 7 }, 1), ...rows,
+      ] })
+    const service = new ChatWindowService(fetch)
+    await service.tail('s', 1)
+    expect((await service.before('s', 4, 25)).rows).toHaveLength(1)
+    const tail = await service.tail('s', 3)
+    expect(tail.rows.map(row => row.id)).toEqual(['a2', 'a3', 'new'])
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['turn', 'step', 'call', 'range'])('不套用其他对象或不明确的替换 %s', async kind => {
+    const data = { turn: kind === 'turn' ? 9 : 7, step: kind === 'step' ? 3 : 2,
+      message: { source: { callId: kind === 'call' ? 'another' : 'c' }, content: [] } }
+    const event = { ...replacement, data, surfaceOp: { ...replacement.surfaceOp, endSeq: kind === 'range' ? 4 : 3 } }
+    const service = new ChatWindowService(async (_id, before) => before === undefined ? editsPage(event) : originalPage())
+    await service.tail('s', 25)
+    expect((await service.before('s', 4, 25)).rows[0]?.tools?.[0]?.output).toBe('original')
+  })
+
+  it('回合中间的上下文注入不是用户提问，不能提前结束对齐', async () => {
+    const fetch = vi.fn<ChatHistoryFetcher>()
+      .mockResolvedValueOnce({ source: 'events', throughSeq: 6, hasMore: true, events: [
+        entry('user/message', { role: 'user', source: { kind: 'runtime-context' } }, 5),
+        entry('assistant/message', { turn: 2, step: 2 }, 6),
+      ] })
+      .mockResolvedValueOnce({ source: 'events', throughSeq: 6, hasMore: true, events: [
+        entry('turn/start', { turn: 2 }, 2), entry('user/message', { role: 'user', source: { kind: 'user' } }, 3),
+        entry('assistant/message', { turn: 2, step: 1 }, 4),
+      ] })
+    const page = await fetchAlignedHistory(fetch, 's', undefined, 25)
+    expect(page.events.map(item => item.event.seq)).toEqual([2, 3, 4, 5, 6])
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('前页中间已经找到本轮起点，不再追读更早的半轮或遗漏原页', async () => {
+    const fetch = vi.fn<ChatHistoryFetcher>()
+      .mockResolvedValueOnce({ source: 'events', throughSeq: 6, hasMore: true, events: [
+        entry('assistant/message', { turn: 2, step: 1 }, 6),
+      ] })
+      .mockResolvedValueOnce({ source: 'events', throughSeq: 6, hasMore: true, events: [
+        entry('step/end', { turn: 1 }, 2), entry('turn/end', { turn: 1 }, 3),
+        entry('turn/start', { turn: 2 }, 4), entry('user/message', {}, 5),
+      ] })
+    const aligned = await fetchAlignedHistory(fetch, 's', undefined, 25, true, undefined, 'index')
+    expect(aligned.events.map(item => item.event.seq)).toEqual([4, 5, 6])
+    expect(aligned.hasMore).toBe(true)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch.mock.calls[1]?.[4]).toBe(6)
+  })
+
+  it('超长回合在有限次数内扩大回看，拿到同一游标下的原始起点', async () => {
+    const fetch = vi.fn<ChatHistoryFetcher>(async (_session, before = 90, n) => {
+      const start = Math.max(0, before - n)
+      return {
+        source: 'events', throughSeq: 89, hasMore: start > 0,
+        events: Array.from({ length: before - start }, (_, i) =>
+          entry(i + start === 0 ? 'turn/start' : 'step/end', { turn: 1 }, i + start)),
+      }
+    })
+    const aligned = await fetchAlignedHistory(fetch, 's', undefined, 2)
+    expect(aligned.events.map(item => item.event.seq)).toEqual(Array.from({ length: 90 }, (_, i) => i))
+    expect(fetch.mock.calls.length).toBeLessThanOrEqual(4)
+    expect(fetch.mock.calls.slice(1).every(args => args[2] <= 200 && args[4] === 89)).toBe(true)
+  })
+})
 
 /** A user→assistant turn: one of each message kind plus a tool call. */
 function turnEvents(offset = 0): Array<{ event: WireEvent; view?: unknown }> {
@@ -195,6 +428,61 @@ describe('ChatWindowService', () => {
     expect(texts).toContain('第二段的正文')
   })
 
+  it('uses a single SDK cut for alignment and paging and never splices newer disk boundaries into it', async () => {
+    const fetch = vi.fn<ChatHistoryFetcher>(async (_id, before) => {
+      const events = turnEvents(1)
+      return { events: before === undefined ? events.slice(1) : events.slice(0, 1), source: 'events', throughSeq: 104, hasMore: before === undefined }
+    })
+    const disk = vi.fn(async () => ({ lines: [{ event: { type: 'turn/end', seq: 120 } }] }))
+    const service = new ChatWindowService(withLogTurnBoundaries(fetch, disk))
+    const page = await service.tail('pin', 25)
+    expect(page).toMatchObject({ throughSeq: 104, source: 'events', maxSeq: 104, turnOpen: true })
+    expect(disk).not.toHaveBeenCalled()
+    expect(fetch.mock.calls[1]?.[4]).toBe(104)
+    await service.before('pin', 99, 25)
+    expect(fetch.mock.calls.at(-1)?.[4]).toBe(104)
+  })
+
+  it('keeps the persistent pagination cut integer while transient chunks advance presentation', async () => {
+    const fetch = vi.fn<ChatHistoryFetcher>(async () => ({
+      events: turnEvents(1), source: 'events', throughSeq: 104, hasMore: false,
+    }))
+    const service = new ChatWindowService(fetch)
+    await service.tail('stream', 25)
+    service.handleEvent('stream', entry('assistant/chunk', { turn: 0, step: 0, chunk: { type: 'text-delta', text: '临时' } }, 104.5).event)
+    expect(await service.tail('stream', 25)).toMatchObject({ maxSeq: 104.5, throughSeq: 104 })
+    await service.before('stream', 99, 25)
+    expect(fetch.mock.calls.at(-1)?.[4]).toBe(104)
+  })
+
+  it('repairs a missing live event from a contiguous SDK page before advancing the watermark', async () => {
+    const first = turnEvents(1)
+    const missing = entry('user/message', { id: 'lost', content: [{ type: 'text', text: '补读' }] }, 105)
+    const last = entry('turn/end', { turn: 0 }, 106)
+    const fetch = vi.fn<ChatHistoryFetcher>()
+      .mockResolvedValueOnce({ events: first, source: 'events', throughSeq: 104, hasMore: false })
+      .mockResolvedValueOnce({ events: [...first, missing, last], source: 'events', throughSeq: 106, hasMore: false })
+    const service = new ChatWindowService(fetch)
+    await service.tail('gap', 25)
+    service.handleEvent('gap', last.event)
+    const repaired = await service.tail('gap', 25)
+    expect(repaired.rows.at(-1)?.id).toBe('lost')
+    expect(repaired).toMatchObject({ maxSeq: 106, throughSeq: 106, turnOpen: false })
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a failed repair visibly stale and retries without dropping good rows', async () => {
+    const fetch = vi.fn<ChatHistoryFetcher>()
+      .mockResolvedValueOnce({ events: turnEvents(1), source: 'events', throughSeq: 104, hasMore: true })
+      .mockRejectedValueOnce(new Error('fail'))
+    const service = new ChatWindowService(fetch)
+    await service.tail('gap', 25)
+    service.handleEvent('gap', entry('turn/end', {}, 107).event)
+    const page = await service.tail('gap', 25)
+    expect(page).toMatchObject({ maxSeq: 104, stale: true, hasMore: true })
+    expect(page.rows.at(-1)?.id).toBe('a-100')
+  })
+
   it('installs a window from one cold tail read and folds the page into rows', async () => {
     const { fetcher, calls } = fakeFetcher([{ hasMore: true, projections: projectionBlock({ permissions: { currentValue: 'readonly' } }) }])
     const service = new ChatWindowService(fetcher)
@@ -265,9 +553,9 @@ describe('ChatWindowService', () => {
     const service = new ChatWindowService(fetcher)
     await service.tail('s-1', 25)
 
-    const older = await service.before('s-1', 0, 25)
+    const older = await service.before('s-1', 200, 25)
     expect(calls).toHaveLength(2)
-    expect(calls[1]).toEqual({ sessionId: 's-1', beforeSeq: 0, maxMessages: 25 })
+    expect(calls[1]).toEqual({ sessionId: 's-1', beforeSeq: 200, maxMessages: 25 })
     expect(older.hasMore).toBe(false)
     // The window now spans two pages; the tail still serves the newest slice.
     const page = await service.tail('s-1', 25)
@@ -421,6 +709,88 @@ describe('ChatWindowService', () => {
     await service.tail('s-1', 25)
     expect(calls).toHaveLength(2)
     expect(calls[1]?.beforeSeq).toBeUndefined()
+  })
+
+  it('shares a cold read, including events and projections that arrive before installation', async () => {
+    const open = Promise.withResolvers<ChatHistoryPage>()
+    const fetch = vi.fn(async () => open.promise)
+    const service = new ChatWindowService(fetch)
+    const first = service.tail('cold', 25)
+    const second = service.tail('cold', 25)
+    service.handleEvent('cold', entry('user/message', { id: 'm', content: [{ type: 'text', text: 'later' }] }, 5).event)
+    service.handleProjection('cold', 'title', 'now', 6)
+    open.resolve({ events: turnEvents(), hasMore: false })
+    for (const result of await Promise.all([first, second])) {
+      expect(result.maxSeq).toBe(5)
+      expect(result.rows.at(-1)?.text).toBe('later')
+      expect(result.projections?.values.title).toBe('now')
+    }
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('never reinstalls a stale window if clear or rotation overtakes a read', async () => {
+    const open = Promise.withResolvers<ChatHistoryPage>()
+    const service = new ChatWindowService(vi.fn<ChatHistoryFetcher>().mockReturnValueOnce(open.promise)
+      .mockResolvedValue({ events: turnEvents(2), hasMore: false }))
+    const previous = service.tail('s', 25)
+    service.clear()
+    await service.tail('s', 25)
+    open.resolve({ events: turnEvents(), hasMore: false })
+    await previous
+    expect((await service.tail('s', 25)).maxSeq).toBe(204)
+  })
+
+  it('exposes sliced and trimmed history without splicing a disjoint search page into the tail', async () => {
+    const { fetcher } = fakeFetcher([{ hasMore: true, events: turnEvents(5) }, { hasMore: false, events: turnEvents(1) }])
+    const service = new ChatWindowService(fetcher)
+    await service.tail('s', 25)
+    expect((await service.before('s', 200, 25)).rows).toHaveLength(2)
+    const tail = await service.tail('s', 25)
+    expect(tail.hasMore).toBe(true)
+    expect(tail.rows.map(row => row.seq)).toEqual([500, 504])
+    const fresh = new ChatWindowService(fakeFetcher().fetcher)
+    expect((await fresh.tail('slice', 1)).hasMore).toBe(true)
+    for (let i = 1; i <= WINDOW_ROW_LIMIT; i++) {
+      fresh.handleEvent('slice', entry('user/message', { id: 'm' + i, content: [] }, 4 + i).event)
+    }
+    expect((await fresh.tail('slice', WINDOW_ROW_LIMIT)).hasMore).toBe(true)
+  })
+
+  it('a replay below the event floor cannot reopen the timer or undo a newer projection', async () => {
+    const { fetcher } = fakeFetcher()
+    const service = new ChatWindowService(fetcher)
+    await service.tail('s', 25)
+    service.handleEvent('s', entry('turn/start', { turn: 1 }, 5).event)
+    service.handleEvent('s', entry('turn/end', { turn: 1 }, 6).event)
+    service.handleEvent('s', entry('turn/start', { turn: 1 }, 5).event)
+    expect(await service.tail('s', 25)).toMatchObject({ turnOpen: false, maxSeq: 6 })
+  })
+
+  it('keeps invisible event progress through prepend and trimming', () => {
+    const folder = new EventFolder()
+    folder.fold([entry('user/message', { id: 'u', content: [] }, 3).event, entry('status', {}, 11).event])
+    const older = new EventFolder().fold([entry('user/message', { id: 'a', content: [] }, 1).event])
+    folder.prepend(older)
+    expect(folder.lastSeq).toBe(11)
+    folder.seed(folder.snapshot().slice(-1), folder.lastSeq)
+    expect(folder.lastSeq).toBe(11)
+    expect(folder.fold([entry('user/message', { id: 'no', content: [] }, 8).event])).toHaveLength(1)
+  })
+
+  it('merges a newer projection frame with a stale revalidation result instead of losing it', async () => {
+    vi.useFakeTimers()
+    try {
+      const { fetcher } = fakeFetcher([{ hasMore: false }, {
+        hasMore: false, projections: { asOfSeq: 4, values: { title: 'older' } },
+      }])
+      const service = new ChatWindowService(fetcher)
+      await service.tail('title', 25)
+      service.handleProjection('title', 'title', 'new', 7)
+      vi.advanceTimersByTime(WINDOW_REVALIDATE_MS)
+      expect((await service.tail('title', 25)).projections).toMatchObject({ asOfSeq: 7, values: { title: 'new' } })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('a cold tail that throws propagates (the phone falls back itself)', async () => {

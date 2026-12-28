@@ -15,10 +15,11 @@
  * 行组件在本用例里被替换成一个 `memo` 桩：它只记录自己被渲染的次数，于是"重画了
  * 几行"就是可以直接断言的数字，不依赖 DOM 细节。
  */
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react'
 import { memo, useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { RenderMessage } from '../../../render/messages.ts'
+import { EventFolder, type RenderMessage } from '../../../render/messages.ts'
+import { useChatSession } from '../hooks/use-chat-session.ts'
 import { applySnapshot, resetSessionStoreForTest } from '../../../stream/session-store.ts'
 import { ChatRows, type ChatRowsView } from './chat-rows.tsx'
 
@@ -98,6 +99,38 @@ beforeEach(() => { rendered.length = 0; hydratedFlags.length = 0 })
 afterEach(() => { cleanup(); resetSessionStoreForTest() })
 
 describe('消息列表的渲染边界', () => {
+  it('does not read the completed prefix from fold through windowing on repeated assistant chunks', () => {
+    let oldFields = 0
+    const history = Array.from({ length: 800 }, (_, i) => ({
+      get id() { if (i > 0 && i < 600) oldFields++; return 'u-' + i },
+      get kind() { if (i > 0 && i < 600) oldFields++; return 'user' as const },
+      get seq() { if (i > 0 && i < 600) oldFields++; return i + 1 },
+      time: 1, text: '已完成',
+    }))
+    const { result } = renderHook(() => useChatSession({ sessionId: 's1', initialRows: [], getOpenTurn: () => 401 }))
+    const folder = new EventFolder(history)
+    const feed = (seq: number) => {
+      const raw = folder.fold([{ type: 'assistant/chunk', seq, time: seq,
+        data: { turn: 401, step: 0, chunk: { type: 'text-delta', text: '片', index: 0 } },
+      }])
+      act(() => result.current.commitRows(raw))
+    }
+    feed(801)
+    const view = viewOf(result.current.rows)
+    const { rerender } = render(<ChatRows {...view} />)
+    expect(oldFields).toBeGreaterThan(600)
+    oldFields = 0
+    rendered.length = 0
+    for (let seq = 802; seq < 822; seq++) {
+      feed(seq)
+      rerender(<ChatRows {...view} messages={result.current.rows} />)
+    }
+    expect(result.current.rows.at(-1)?.text).toBe('片'.repeat(21))
+    expect(oldFields).toBe(0)
+    expect(new Set(rendered).size).toBe(1)
+    expect(screen.getAllByTestId('row').length).toBeLessThanOrEqual(96)
+  })
+
   it('与消息无关的状态变化：一行都不重画（20 行规模）', () => {
     const view = viewOf(MANY)
     render(<Host view={view} />)

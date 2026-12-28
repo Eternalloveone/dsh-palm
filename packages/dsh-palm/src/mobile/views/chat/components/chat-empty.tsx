@@ -8,6 +8,7 @@
 import { useRef, useState } from 'react'
 import { SendIcon } from '../../../components/icons.tsx'
 import { errorText } from '../../../shared/error-text.ts'
+import { clearSubmittedDraft, useChatDraft } from '../hooks/use-chat-draft.ts'
 import { Button } from '../../../ui/primitives.tsx'
 import { ChatHeader } from './chat-header.tsx'
 import { ChatMoreMenu } from './session-sheets.tsx'
@@ -16,6 +17,7 @@ import { ChatMoreMenu } from './session-sheets.tsx'
 export const EMPTY_CHIPS: readonly string[] = ['修复移动端跳转', '跑一遍全量测试', '看看产物']
 
 export interface ChatEmptyViewProps {
+  draftKey?: string | undefined
   /** 顶栏标题（固定「新会话」）。 */
   title: string
   /** 顶栏副标题：工作区名。 */
@@ -32,8 +34,8 @@ export interface ChatEmptyViewProps {
  * @param props - 标题、抽屉/设置入口与首句发送
  * @returns 会话页空态（含输入区与 ⋯ 菜单）
  */
-export function ChatEmptyView({ title, workspaceName, onOpenDrawer, onOpenSettings, onStartSession }: ChatEmptyViewProps) {
-  const [draft, setDraft] = useState('')
+export function ChatEmptyView({ draftKey = 'empty:', title, workspaceName, onOpenDrawer, onOpenSettings, onStartSession }: ChatEmptyViewProps) {
+  const { input: draft, setInput: setDraft } = useChatDraft(draftKey)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | undefined>(undefined)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -51,7 +53,7 @@ export function ChatEmptyView({ title, workspaceName, onOpenDrawer, onOpenSettin
     setBusy(true)
     setError(undefined)
     void Promise.resolve(onStartSession(text)).then(
-      () => { setBusy(false) },
+      () => { clearSubmittedDraft(draftKey, draft); setBusy(false) },
       (reason: unknown) => { setBusy(false); setError(errorText(reason)) },
     )
   }
@@ -69,7 +71,7 @@ export function ChatEmptyView({ title, workspaceName, onOpenDrawer, onOpenSettin
         </p>
         <div className="empty-state-action">
           {EMPTY_CHIPS.map(chip => (
-            <Button key={chip} type="button" className="mobile-quickchip" onClick={() => { fill(chip) }}>{chip}</Button>
+            <Button key={chip} type="button" className="mobile-quickchip" disabled={busy} onClick={() => { fill(chip) }}>{chip}</Button>
           ))}
         </div>
       </div>
@@ -85,16 +87,17 @@ export function ChatEmptyView({ title, workspaceName, onOpenDrawer, onOpenSettin
             aria-label="说点什么"
             placeholder="说点什么…"
             value={draft}
+            readOnly={busy}
             onChange={(event) => { setDraft(event.target.value) }}
             onKeyDown={(event) => {
               // 手机输入法的「换行」不拦截；桌面回车发送（与 composer 的默认一致）。
-              if (event.key !== 'Enter' || event.shiftKey) return
+              if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return
               event.preventDefault()
               submit()
             }}
           />
           <Button type="submit" className="chat-send" aria-label="发送" disabled={busy || draft.trim() === ''}>
-            <SendIcon />
+            <SendIcon width={16} height={16} />
           </Button>
         </div>
         {error === undefined ? null : <p className="mobile-error mobile-pad" role="alert">{error}</p>}

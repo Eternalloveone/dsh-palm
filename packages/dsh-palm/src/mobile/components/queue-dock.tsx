@@ -1,21 +1,5 @@
-/**
- * 排队条（桌面端 QueueDock 的手机版，2026-11-10 方案 A 重做）。
- *
- * 一次说清三件事，只占一块：
- *  1. **头行**：`N 条排队 · 当前任务结束后执行` + 右侧主操作「立即发送」与 `⋯`；
- *  2. **行**：每条排队消息一行（单行截断）+ `×`，点正文打开这张卡的动作表；
- *     编辑 / 撤回 / 立即发送 / 删除 全在动作表里，不再一行摊四个按钮；
- *  3. 「已插入本轮」由外层 `QueueCard` 作为同一张卡的最后一行渲染（见 queue-card.tsx）。
- *
- * 浮层**不跟着队列消失**：它记的是「打开那一刻的那条消息」（id + 正文快照），队列在
- * 后台被轮询刷新、乐观项被宿主接管（id 从 `local-…` 换成宿主 id）、甚至这一轮把它取走，
- * 浮层都留在原地 —— 只有用户自己点关闭/选一项才关。
- * （2026-11-10 真机：动作表打开几秒后「自己关了」；根因是它按 id 在**当帧队列**里找条目，
- *  找不到就整块不渲染。）
- *
- * 为什么改：真机上「已插入 1 条」+ 一块四按钮大卡 + 一条黄色排队条同时出现，
- * 同一件事说三遍，还吃掉近四分之一屏。设计稿与取舍写在 docs/refactor-progress.md 切片 69。
- */
+/** Keep the action sheet open while the queue updates. If the selected
+ * identity disappears, disable actions until the user picks another item. */
 import { useRef, useState } from 'react'
 import type { QueueItemView } from '../api.ts'
 import { Button } from '../ui/primitives.tsx'
@@ -25,8 +9,10 @@ export interface QueueDockProps {
   items: QueueItemView[]
   /** Whether the agent is currently running (steer is only then available). */
   running: boolean
+  blocked?: string | undefined
   /** Each mutation resolves when the host answers (rejected included) so the
    *  dock can hold one in-flight operation at a time. */
+  onResume?(headId: string): Promise<void>
   onEdit(itemId: string, text: string): Promise<void>
   onRemove(itemId: string): Promise<void>
   onSteer(itemId: string): Promise<void>
@@ -34,7 +20,7 @@ export interface QueueDockProps {
   onWithdraw(itemId: string): Promise<void>
 }
 
-export function QueueDock({ items, running, onEdit, onRemove, onSteer, onWithdraw }: QueueDockProps) {
+export function QueueDock({ items, running, blocked, onResume, onEdit, onRemove, onSteer, onWithdraw }: QueueDockProps) {
   const [editingId, setEditingId] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   /**
@@ -58,20 +44,20 @@ export function QueueDock({ items, running, onEdit, onRemove, onSteer, onWithdra
    */
   const [listOpen, setListOpen] = useState(false)
   /** 哪一行、哪个动作正在等宿主回话（点完立刻变成「发送中…」）。 */
-  const [pending, setPending] = useState<{ id: string; verb: 'remove' | 'steer' | 'withdraw' } | null>(null)
+  const [pending, setPending] = useState<{ id: string; verb: 'remove' | 'steer' | 'withdraw' | 'resume' } | null>(null)
 
   const queue = items.filter(item => item.placement === 'queued')
   const first = queue[0]
   const openSheet = (item: QueueItemView): void => { setSheetTarget(item) }
   // 一条时永远摊开；多条时由头行的 ▸ 控制，默认收起。
   const showList = listOpen || queue.length <= 1
-  // 正文归一：宿主接管后 id 变了、正文可能被改写（图片前缀/折行），先按原文精确匹配，
-  // 再退回归一化匹配 —— 匹配上就用**新 id**，用户手里的这张表继续可用。
-  const norm = (text: string): string => text.replace(/\s+/g, ' ').trim()
-  const sheetLive = sheetTarget === null
-    ? undefined
-    : queue.find(item => item.id === sheetTarget.id)
-      ?? queue.find(item => norm(item.text) === norm(sheetTarget.text))
+  // Text fallback only applies to a legacy optimistic row with a unique successor.
+  const local = sheetTarget?.id.startsWith('local-') && !sheetTarget.requestId
+    ? queue.filter(item => item.text.trim() === sheetTarget.text.trim()) : []
+  const sheetLive = !sheetTarget ? undefined
+    : queue.find(item => item.id === sheetTarget.id || (!!sheetTarget.requestId && item.requestId === sheetTarget.requestId))
+      ?? (local.length === 1 ? local[0] : undefined)
+  const plain = sheetLive?.editable && !sheetLive.keepParts?.length && !sheetLive.receipts?.length
   // 队列里已经没有它了（被这一轮取走 / 别处删掉）：浮层**留在原地**，只是选项不可点，
   // 并明说原因 —— 静默消失比报错更让人不知所措。
   const sheetStale = sheetTarget !== null && sheetLive === undefined
@@ -99,7 +85,7 @@ export function QueueDock({ items, running, onEdit, onRemove, onSteer, onWithdra
   const run = async (
     action: (itemId: string) => Promise<void>,
     itemId: string,
-    verb: 'remove' | 'steer' | 'withdraw',
+    verb: 'remove' | 'steer' | 'withdraw' | 'resume',
   ): Promise<void> => {
     if (busyRef.current) return
     busyRef.current = true
@@ -122,7 +108,6 @@ export function QueueDock({ items, running, onEdit, onRemove, onSteer, onWithdra
     ? null
     : (
       <SheetPortal>
-        <SheetPortal>
         <Sheet title="这条排队消息" onClose={() => { setSheetTarget(null) }}>
           {/* 复用底部浮层现有的 `.sheet-option` 行式布局：竖排、整行可点。
               直接套 `.queue-dockBtn` 会变成一行四个小按钮挤在一起（真机试过）。 */}
@@ -134,8 +119,8 @@ export function QueueDock({ items, running, onEdit, onRemove, onSteer, onWithdra
               type="button"
               role="menuitem"
               className="sheet-option"
-              disabled={sheetStale || !sheetTarget.editable || busy}
-              title={sheetTarget.editable ? undefined : '仅纯文本消息可编辑'}
+              disabled={!plain || busy}
+              title={plain ? undefined : '仅纯文本消息可编辑'}
               onClick={() => { if (sheetLive === undefined) return; setSheetTarget(null); startEdit(sheetLive) }}
             >
               <span className="sheet-option-copy"><span className="sheet-option-title">编辑</span></span>
@@ -145,10 +130,10 @@ export function QueueDock({ items, running, onEdit, onRemove, onSteer, onWithdra
               type="button"
               role="menuitem"
               className="sheet-option"
-              disabled={sheetStale || busy}
+              disabled={!plain || busy}
               onClick={() => { if (sheetId === undefined) return; setSheetTarget(null); void run(onWithdraw, sheetId, 'withdraw') }}
             >
-              <span className="sheet-option-copy"><span className="sheet-option-title">撤回并放回输入框</span><span className="sheet-option-desc">不发送，先回到输入框里改</span></span>
+              <span className="sheet-option-copy"><span className="sheet-option-title">撤回并放回输入框</span><span className="sheet-option-desc">{plain ? '不发送，先回到输入框里改' : '附件消息不可撤回'}</span></span>
             </Button>
             <Button
               type="button"
@@ -171,7 +156,6 @@ export function QueueDock({ items, running, onEdit, onRemove, onSteer, onWithdra
             </Button>
           </div>
         </Sheet>
-        </SheetPortal>
       </SheetPortal>
     )
   // 队列空了也要把浮层画出去：用户可能正在操作最后一条（它刚被这一轮取走）。
@@ -189,19 +173,25 @@ export function QueueDock({ items, running, onEdit, onRemove, onSteer, onWithdra
           {queue.length} 条排队
           <span className="palm-proc-caret" aria-hidden="true">{showList ? '▾' : '▸'}</span>
         </Button>
-        <span className="queue-dockHint">当前任务结束后执行</span>
+        <span className="queue-dockHint">{blocked ?? (running ? '当前任务结束后执行' : onResume ? '队列等待执行' : '等待宿主调度')}</span>
         <span className="queue-dockActions">
-          {/* 主操作说人话：这条不等队尾，立刻塞进正在跑的这轮。 */}
-          <Button
-            type="button"
-            className="queue-dockBtn queue-dockBtn-primary"
-            aria-label="立即插入当前回合"
-            disabled={!running || busy}
-            title={running ? '不用等这一轮结束，现在就发' : '当前没有运行中的回合'}
-            onClick={() => { if (first !== undefined) void run(onSteer, first.id, 'steer') }}
-          >
-            {headBusy && pending?.verb === 'steer' ? '发送中…' : '立即发送'}
-          </Button>
+          {!running && onResume ? (
+            <Button type="button" className="queue-dockBtn queue-dockBtn-primary" aria-label="继续执行队列"
+              disabled={busy || editingId !== null} onClick={() => { if (first) void run(onResume, first.id, 'resume') }}>
+              {pending?.verb === 'resume' ? '恢复中…' : '继续执行'}
+            </Button>
+          ) : running ? (
+            <Button
+              type="button"
+              className="queue-dockBtn queue-dockBtn-primary"
+              aria-label="立即插入当前回合"
+              disabled={!running || busy}
+              title={running ? '不用等这一轮结束，现在就发' : '当前没有运行中的回合'}
+              onClick={() => { if (first !== undefined) void run(onSteer, first.id, 'steer') }}
+            >
+              {headBusy && pending?.verb === 'steer' ? '发送中…' : '立即发送'}
+            </Button>
+          ) : null}
           <Button
             type="button"
             className="queue-dockBtn"

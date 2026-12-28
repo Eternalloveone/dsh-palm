@@ -1,4 +1,3 @@
-import tsconfigPaths from 'vite-tsconfig-paths'
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
@@ -6,11 +5,7 @@ export default defineConfig({
   // mark the pnpm store/link tree read-only, which makes Vitest fail before
   // it can collect any tests.
   cacheDir: '.vitest-cache',
-  plugins: [tsconfigPaths({
-    projects: [
-      './tsconfig.vitest.json',
-    ],
-  })],
+  resolve: { tsconfigPaths: true },
   // npm SDK packages reference sourcemaps that are not published (files
   // exclude *.map); do not attempt to load them during transform.
   server: {

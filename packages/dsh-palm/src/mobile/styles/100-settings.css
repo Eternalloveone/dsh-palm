@@ -655,6 +655,57 @@ button.settings-row:focus-visible {
   line-height: 1.45;
 }
 
+/* The About sheet uses the settings field and card, with a compact version header. */
+.sheet-body > article.settings-field {
+  padding-top: 0;
+}
+
+.sheet-body > article.settings-field > header,
+.sheet-body > article.settings-field > p {
+  margin: 0 var(--space-1) var(--space-2);
+  color: var(--palm-fg-2);
+  font-size: var(--palm-t-s);
+  line-height: var(--palm-lh-body);
+  overflow-wrap: anywhere;
+}
+
+.sheet-body > article.settings-field > header strong {
+  display: block;
+  margin-bottom: var(--space-1);
+  color: var(--palm-fg);
+  font-size: var(--palm-t-l);
+  font-weight: var(--palm-w-bold);
+}
+
+.sheet-body > article.settings-field > p {
+  margin-top: var(--space-2);
+  color: var(--palm-fg);
+}
+
+.sheet-body > article.settings-field .settings-card {
+  margin: var(--space-3) var(--space-1) 0;
+  padding: var(--space-3);
+  background: var(--palm-sur-2);
+  color: var(--palm-fg);
+  font-size: var(--palm-t-m);
+  line-height: var(--palm-lh-body);
+}
+
+.settings-card h3 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--palm-t-l);
+  font-weight: var(--palm-w-bold);
+}
+
+.settings-card ul {
+  margin: 0;
+  padding-inline-start: 1.25em;
+  list-style: disc;
+}
+
+.settings-card li::marker { color: var(--palm-accent); }
+.settings-card li + li { margin-top: var(--space-2); }
+
 .settings-readonly {
   color: var(--text-tertiary);
   font-size: var(--text-md);

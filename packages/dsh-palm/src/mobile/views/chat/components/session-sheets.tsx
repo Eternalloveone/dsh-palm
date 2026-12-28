@@ -158,6 +158,7 @@ export function SessionSheets(props: SessionSheetsProps) {
         <Sheet title="导出对话" onClose={() => { setExportOpen(false) }}>
           {/* 分享出去的文本会进 issue、群聊、邮件 —— 一旦发出去就收不回。
               所以每条路径都先过 redact.ts（不是各调用点自己记得脱敏）。 */}
+          <p className="sheet-note">只导出已加载的内容。需要早期消息时，请先向上翻阅。</p>
           <div role="menu" aria-label="导出方式">
             <Button
               type="button"
@@ -167,7 +168,7 @@ export function SessionSheets(props: SessionSheetsProps) {
             >
               <span className="sheet-option-copy">
                 <span className="sheet-option-title">复制 Markdown</span>
-                <span className="sheet-option-desc">整段对话，适合贴进 issue / 笔记</span>
+                <span className="sheet-option-desc">复制已加载的对话，适合贴进笔记</span>
               </span>
             </Button>
             <Button
@@ -199,7 +200,7 @@ export function SessionSheets(props: SessionSheetsProps) {
             >
               <span className="sheet-option-copy">
                 <span className="sheet-option-title">保存长图（PNG）</span>
-                <span className="sheet-option-desc">整段对话一张图；超长会自动截断并提示分段</span>
+                <span className="sheet-option-desc">超长图片会截断并提示分段</span>
               </span>
             </Button>
           </div>

@@ -1,15 +1,6 @@
-/**
- * 会话抽屉（`docs/prototype/single-surface.html` C 图）：工作区身份 + 新建/搜索 +
- * 按今天/昨天/更早分组的会话 + 底部三入口。只吃 props，不碰数据层。
- *
- * 2026-11-08 架构收敛后，抽屉是**唯一导航**：会话列表页、工作区页都删掉了，
- * 换会话 / 新建 / 搜索 / 设置 / 产物 / 用量全从这里进。
- *
- * 行右侧只在三种有据可查的状态下画 132×22 迷你条：等审批（宿主 pending 镜像）、
- * 运行中（宿主运行集合）、完成（刚结束账本）。普通会话保持干净。
- */
+/** Primary workspace navigation with grouped sessions, activity and separate local/shared pins. */
 import { useState } from 'react'
-import type { SessionView } from '../shared/session-view.ts'
+import { displaySessionTitle, type SessionView } from '../shared/session-view.ts'
 import { ChevronDownIcon, ChevronRightIcon, GaugeIcon, RowsIcon, SearchIcon, SlidersIcon } from '../components/icons.tsx'
 import { Button, ListRow } from './primitives.tsx'
 import { SKIN_LABEL, getSkin } from '../platform/skin.ts'
@@ -55,14 +46,17 @@ export function drawerBucketOf(updatedAt: number, now: number): (typeof BUCKETS)
 }
 
 export interface SessionDrawerProps {
-  workspace: { title: string; path: string }
+  workspace: { title: string; path: string; resourceCount?: number }
   rows: readonly SessionView[]
   /** 刚跑完的会话 id：这些行画「完成」mini 条。 */
   finishedIds: ReadonlySet<string>
   /** 等用户批准的会话 id（mux pending 镜像）：画「等审批」mini 条。 */
   pendingIds?: ReadonlySet<string>
+  attention?: ReadonlyMap<string, string>
   /** 用户主动置顶的会话 id：这些行排在分组最前，标题前带一枚图钉。 */
   pinnedSessions?: ReadonlySet<string>
+  sharedPins?: ReadonlySet<string>
+  onToggleSharedPin?: (sessionId: string) => void
   /** 长按一行切换它的置顶状态（未传则长按无效）。 */
   onTogglePin?: ((sessionId: string) => void) | undefined
   /**
@@ -90,6 +84,7 @@ export interface SessionDrawerProps {
    * 会让用户在列表到达前先看到一句假话（2026-11-13 的三态收尾）。
    */
   listing?: boolean
+  onRetryList?: (() => void) | undefined
   onSwitchWorkspace?: (() => void) | undefined
   /** 打开「外观」面板（点头像）：换皮肤与背景图。 */
   onOpenAppearance?(): void
@@ -129,6 +124,7 @@ export interface SessionDrawerProps {
  * 所以落点统一交给底部面板去选（面板见 `ui/session-actions.tsx`）。
  */
 function PinnableRow({
+  sessionId,
   current,
   pinned,
   held,
@@ -136,6 +132,7 @@ function PinnableRow({
   onOpenMenu,
   children,
 }: {
+  sessionId: string
   current: boolean
   pinned: boolean
   /** 这一行的动作面板正开着：行本身给一个「选中了」的底色，并把长按让出去。 */
@@ -147,6 +144,7 @@ function PinnableRow({
   const handlers = useLongPress(held ? undefined : onOpenMenu)
   return (
     <li
+      data-session-id={sessionId}
       onPointerDown={handlers.onPointerDown}
       onPointerMove={handlers.onPointerMove}
       onPointerUp={handlers.onPointerUp}
@@ -192,8 +190,10 @@ export function SessionDrawer(props: SessionDrawerProps) {
    * localStorage 也写了，但那一行还在原位）。所以这里先把它抽出来，
    * 原时间组里要排除掉，否则同一行会出现两次。
    */
-  const pinnedIds = props.pinnedSessions ?? new Set<string>()
-  const pinnedRows = props.rows.filter(row => pinnedIds.has(row.sessionId))
+  const shared = new Map([...props.sharedPins ?? []].map((id, index) => [id, index]))
+  const pinnedIds = new Set([...props.pinnedSessions ?? [], ...shared.keys()])
+  const pinnedRows = props.rows.filter(row => pinnedIds.has(row.sessionId)).sort((a, b) =>
+    (shared.get(a.sessionId) ?? Infinity) - (shared.get(b.sessionId) ?? Infinity))
   const restRows = props.rows.filter(row => !pinnedIds.has(row.sessionId))
   const groups = [
     ...(pinnedRows.length === 0 ? [] : [{ title: '置顶', rows: pinnedRows }]),
@@ -236,7 +236,9 @@ export function SessionDrawer(props: SessionDrawerProps) {
    * 抽屉这里不再自己按路径猜 —— 以前每处各猜一次，三处三种结果。空串只是最后一道防线。
    */
   const name = props.workspace.title !== '' ? props.workspace.title : '工作区'
-  const showSwitch = (props.workspaceCount ?? 1) > 1 && props.onSwitchWorkspace !== undefined
+  const pathLabel = (props.workspace.resourceCount ?? 0) > 1
+    ? `${props.workspace.resourceCount} 个目录 · ${props.workspace.path}` : props.workspace.path
+  const showSwitch = props.onSwitchWorkspace !== undefined
   /*
    * 动作面板状态：哪一行的面板开着（`menuFor`）、是否已翻到删除确认页（`confirmFor`）。
    *
@@ -297,22 +299,30 @@ export function SessionDrawer(props: SessionDrawerProps) {
           <Button
             type="button"
             className="palm-drawer-ws-btn"
-            aria-label="切换工作区"
+            aria-label={(props.workspaceCount ?? 1) > 1 ? '切换工作区' : '管理工作区'}
             onClick={props.onSwitchWorkspace}
           >
-            <span className="palm-drawer-ws"><b>{name}<ChevronDownIcon /></b><small>{props.workspace.path}</small></span>
+            <span className="palm-drawer-ws"><b>{name}<ChevronDownIcon /></b><small title={pathLabel}>{pathLabel}</small></span>
           </Button>
         ) : (
-          <span className="palm-drawer-ws"><b>{name}</b><small>{props.workspace.path}</small></span>
+          <span className="palm-drawer-ws"><b>{name}</b><small title={pathLabel}>{pathLabel}</small></span>
         )}
       </div>
       {/* 文案一律包一层 span：图标固定 16px 之后，折行的唯一来源就是文案本身，
           而 text-overflow 只对外层盒子生效 —— 裸文本节点在 flex 行里是匿名项，
           省略号挂不上去（实机就是「新建会话」被压成两行）。 */}
-      <Button type="button" className="palm-drawer-new" onClick={props.onNew}><span>新建会话</span></Button>
-      <Button type="button" className="palm-drawer-search" onClick={props.onSearch}><SearchIcon /><span>搜索会话和消息</span></Button>
+      <div className="palm-drawer-actions">
+        <Button type="button" className="palm-drawer-new" onClick={props.onNew}>
+          <span>新建会话</span>
+        </Button>
+        <Button type="button" className="palm-drawer-search" aria-label="搜索会话和消息" onClick={props.onSearch}>
+          <SearchIcon /><span>搜索会话和消息</span>
+        </Button>
+      </div>
       <div className="palm-drawer-list" ref={drawerListRef}>
-        {groups.length === 0 ? (
+        {props.onRetryList ? (
+          <p className="palm-drawer-empty">会话列表暂时无法读取 <Button type="button" onClick={props.onRetryList}>重试读取会话</Button></p>
+        ) : groups.length === 0 ? (
           /* 空列表要说清楚"是真的没有"，而不是留一块空白让人以为界面坏了
              （2026-11-10「会话列表显示失效」的观感就是从这里来的）。 */
           <p className="palm-drawer-empty">
@@ -328,21 +338,24 @@ export function SessionDrawer(props: SessionDrawerProps) {
             </h2>
             <ul className="palm-drawer-rows">
               {group.rows.map((row) => {
+                const action = props.attention?.get(row.sessionId)
                 const status = statusOf(row, props.finishedIds, pending)
+                const pin = shared.has(row.sessionId) ? (props.pinnedSessions?.has(row.sessionId) ? '本机 + DSH' : 'DSH') : '本机'
                 const when = drawerWhenLabel(row.updatedAt, now)
                 return (
                   <PinnableRow
                     key={row.sessionId}
+                    sessionId={row.sessionId}
                     current={row.sessionId === props.currentSessionId}
-                    pinned={props.pinnedSessions?.has(row.sessionId) === true}
+                    pinned={pinnedIds.has(row.sessionId)}
                     held={menuFor === row.sessionId}
                     onPick={() => { props.onPick(row) }}
                     onOpenMenu={() => { setMenuFor(row.sessionId); setConfirmFor(undefined) }}
                   >
-                    <span className="palm-drawer-title">{row.title}</span>
-                    {status === undefined ? null : <StatusStrip kind={status.kind} label={status.label} size="mini" />}
+                    <span className="palm-drawer-title">{displaySessionTitle(row)}{pinnedIds.has(row.sessionId) && <small>{pin}</small>}</span>
+                    {action ? <small data-part="attention">{action}</small> : status === undefined ? null : <StatusStrip kind={status.kind} label={status.label} size="mini" />}
                     {/* 右侧那句「什么时候」：2026-11-11 用户「侧边栏的右边有点空」。 */}
-                    {when === '' ? null : <small className="palm-drawer-when">{when}</small>}
+                    {action || when === '' ? null : <small className="palm-drawer-when">{when}</small>}
                   </PinnableRow>
                 )
               })}
@@ -399,9 +412,14 @@ export function SessionDrawer(props: SessionDrawerProps) {
        */}
       {actionRow === undefined ? null : (
         <SessionActions
-          title={actionRow.title}
+          title={displaySessionTitle(actionRow)}
           meta={`${drawerWhenLabel(actionRow.updatedAt, now)} · ${name}`}
           pinned={props.pinnedSessions?.has(actionRow.sessionId) === true}
+          sharedPinned={shared.has(actionRow.sessionId)}
+          onToggleSharedPin={!props.onToggleSharedPin ? undefined : () => {
+            props.onToggleSharedPin?.(actionRow.sessionId)
+            closeActions()
+          }}
           confirming={confirmFor === actionRow.sessionId}
           renaming={renameFor === actionRow.sessionId}
           onTogglePin={() => { togglePinFor(actionRow.sessionId) }}

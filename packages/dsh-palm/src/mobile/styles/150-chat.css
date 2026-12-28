@@ -142,6 +142,11 @@
   /* 滚动性能：每行是独立的布局/样式边界，长会话上下滑时不必为整个消息列重排。
      不裁剪绘制（不用 paint），否则描边/脉冲动画会被切掉。 */
   contain: layout style;
+}
+
+/* The row window already reserves off-screen space. A second intrinsic
+   placeholder inside a measured row can grow for several frames after a jump. */
+.chat-msg:not([data-row-key]) {
   content-visibility: auto;
 }
 
@@ -633,4 +638,13 @@
   flex-wrap: wrap;
   gap: var(--palm-s2);
   justify-content: center;
+}
+
+/* A stable reading surface without changing measured message heights. */
+.chat-msg-assistant .chat-msg-text {
+  background-color: var(--palm-sur-1);
+  box-shadow: 0 0 0 var(--palm-s1) var(--palm-sur-1);
+  border-radius: var(--palm-r-s);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }

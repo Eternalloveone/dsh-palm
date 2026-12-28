@@ -46,6 +46,49 @@ afterEach(() => {
 })
 
 describe('useChatVoice', () => {
+  it('点完成时麦克风还在授权，迟到的录音流必须关闭', async () => {
+    const wait = Promise.withResolvers<Awaited<ReturnType<typeof startVoiceRecording>>>()
+    const mic = recorder()
+    startMock.mockReturnValueOnce(wait.promise)
+    render(<Harness />)
+    act(() => voice?.openVoice())
+    act(() => voice?.finishVoice())
+    await act(async () => wait.resolve(mic as never))
+    expect(mic.cancel).toHaveBeenCalledOnce()
+    expect(voice?.voiceOpen).toBe(false)
+  })
+
+  it('换会话后停止编码的录音不能再发起转写', async () => {
+    const wav = Promise.withResolvers<string>()
+    const mic = recorder()
+    mic.stop.mockReturnValueOnce(wav.promise)
+    startMock.mockResolvedValue(mic as never)
+    const view = render(<Harness />)
+    await act(async () => voice?.openVoice())
+    act(() => voice?.finishVoice())
+    view.rerender(<Harness sessionId="s-2" />)
+    await act(async () => wav.resolve('old wav'))
+    expect(transcribeMock).not.toHaveBeenCalled()
+    await act(async () => voice?.openVoice())
+    expect(voice?.voiceOpen).toBe(true)
+    await act(async () => voice?.finishVoice())
+    expect(view.getByTestId('state').textContent).toBe('false|recording|你好')
+  })
+
+  it('旧转写失败不会关闭新一轮录音', async () => {
+    const late = Promise.withResolvers<string>()
+    transcribeMock.mockReturnValueOnce(late.promise)
+    startMock.mockResolvedValue(recorder() as never)
+    render(<Harness />)
+    await act(async () => voice?.openVoice())
+    await act(async () => voice?.finishVoice())
+    act(() => voice?.closeVoice())
+    await act(async () => voice?.openVoice())
+    await act(async () => late.reject(new Error('old error')))
+    expect(voice?.voiceOpen).toBe(true)
+    expect(toastMock).not.toHaveBeenCalled()
+  })
+
   it('opens the sheet on record and fills the composer with the transcript', async () => {
     const mic = recorder()
     startMock.mockResolvedValue(mic as never)

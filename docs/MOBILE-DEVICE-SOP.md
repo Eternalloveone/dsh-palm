@@ -54,17 +54,15 @@
 | 4 | 侧滑返回 / 系统返回键 | 从会话回列表，不误退出整个 PWA |
 | 5 | 深色 ↔ 浅色切换 | 立刻生效；刷新后保持（场景 `settings-apply-instantly` 的真机版） |
 
-## 六、发版前必须跑的三条命令
+## 六、发版前复跑自动化
+
+先按 [本机金丝雀说明](../tools/dsh-canary/README.md) 构建隔离副本，安装候选包，写入合成样本并启动回环宿主。在同一副本根目录执行以下命令，`$canary` 指向该宿主的专用目录。
 
 ```powershell
-cd dsh-source/dsh-palm/packages/dsh-palm
-pnpm verify --profile release      # 16 步：CI + 只读场景 + 渲染审计 + 压测 + 验收 SOP + 性能 + 视觉 + 手工场景
-# 只想单独复跑"会发消息"的那 9 个旅程：
-node tools/mobile-scenarios/run.mjs --manual --create-test-session
+node tools/dsh-canary/verify-local.mjs $canary release
 ```
 
-`verify --profile release` 里已经包含手工场景那一步；单跑第二条是为了快速定位。
-两者都会自己建一条专用测试会话（标题带 `[palm-e2e]`）、跑完自动归档，不会碰你自己的会话。
+该命令运行 `pnpm verify --profile release --strict` 对应的检查，临时配对并在结束时撤销设备。验收会新建并归档测试会话。旧版 `mobile-scenarios --manual` 会发送消息，已经退出发布检查。请单独记录实体设备、系统版本、浏览器或 PWA 入口及上述各项结果。
 
 ## 七、发现问题怎么报
 

@@ -18,6 +18,19 @@ import { mobileCss } from '../mobile-styles.ts'
 
 afterEach(() => { cleanup() })
 
+it('只让主状态行的轮播词展开画布，切换状态不重建鲸尾', () => {
+  const view = render(<StatusStrip kind="think" label="琢磨着" wind />)
+  const tail = view.container.querySelector('.palm-strip-whale-loop')
+  expect(tail).not.toBeNull()
+  expect(view.container.querySelector('[data-wind] .palm-word-slot')).not.toBeNull()
+  expect(ruleBody(".palm-strip[data-size='main'] [data-part='label'][data-wind]")).toContain('overflow: visible')
+  view.rerender(<StatusStrip kind="read" label="琢磨着" wind right="16s" />)
+  expect(view.container.querySelector('.palm-strip-whale-loop')).toBe(tail)
+  view.rerender(<StatusStrip kind="approve" label="等你放行" />)
+  expect(view.container.querySelector('[data-wind]')).toBeNull()
+  expect(view.getByRole('status').textContent).toContain('等你放行')
+})
+
 /** 去掉注释后的样式表：规则边界才好用 `}` 定位。 */
 const CSS = mobileCss.replace(/\/\*[\s\S]*?\*\//g, '')
 

@@ -24,7 +24,7 @@
 
 export type { MobileDirectoryEntry, MobileDirectoryListing } from './host/directory.ts'
 /** Short-lived cache: the phone's settings page must not hammer provider APIs. */
-import { processState, type OrdinarySearchSession, type OrdinarySearchSnapshot } from './mobile/api/process-state.ts'
+import { detachRosterReads, processState } from './mobile/api/process-state.ts'
 import { isAllowedSettingsOp } from './mobile/api/settings.ts'
 import { readChatInclude } from './mobile/api/chat-include.ts'
 
@@ -38,7 +38,7 @@ export type { RosterItem } from './host/session-list.ts'
 import type { RosterItem } from './host/session-list.ts'
 import { subagentCatalogWithActivity, unwrapProxyValue, LIVE_RUNNING_RESEED_MS, RUNNING_SESSIONS_TTL_MS, liveRunningSeededAtOf, mobileRunningCacheOf, setFinishedRunNotifier, setMobileRunningCache, setRunningProxy, isLiveSessionRunning, isLiveSessionNotRunningConfirmed, noteRunningFrame, noteRunningEvidence, adoptRunningBaseline, pruneRunningEvidence, reseedRunning, verifiedRunningSessionIds, computeTurnState, turnVerdict, TURN_ABANDONED_MS } from './host/running-evidence.ts'
 export { isLiveSessionRunning, isLiveSessionNotRunningConfirmed, noteRunningFrame, noteRunningEvidence, adoptRunningBaseline, pruneRunningEvidence, reseedRunning, verifiedRunningSessionIds, computeTurnState, turnVerdict, TURN_ABANDONED_MS } from './host/running-evidence.ts'
-import { documentRows, excludedText, rowSearchableText, searchCorpusOf, searchableText, stripHiddenAssistantText } from './host/search-text.ts'
+import { excludedText, rowSearchableText, searchCorpusOf, searchableText, stripHiddenAssistantText } from './host/search-text.ts'
 export { documentRows, searchCorpusOf } from './host/search-text.ts'
 // SearchDocumentRow 跟着文档行一起搬到 search-text.ts，这里只借类型（不进运行时）。
 import type { SearchDocumentRow } from './host/search-text.ts'
@@ -50,7 +50,7 @@ export type { FinishedRunEntry } from './host/finished-runs.ts'
 import { bumpQueueRevision, bumpQueueVersion, liveInboxOf, queueItemsOf, queueRevisionOf, queueVersionForRead, queueTokenOf, queueVersionOf, rememberRequestBody, stampQueueVersion } from './host/queue-inbox.ts'
 
 export { bumpQueueRevision, liveInboxOf, queueItemsOf, queueRevisionOf, rememberRequestBody, textOfInboxContent } from './host/queue-inbox.ts'
-import { CommandRegistry, AgentLookup, FileUploadsLike, GoalViewLike, GoalLookup, CommandDescriptorView, resetCommandDirectoryCache, resolveCommandDirectory, GoalActivationView, goalActivationOf, goalSnapshotOf, preferLiveGoal, GoalActionResultLike, applyGoalAction } from './host/commands-goals.ts'
+import { CommandRegistry, AgentLookup, FileUploadsLike, GoalViewLike, GoalLookup, CommandDescriptorView, resolveCommandDirectory, GoalActivationView, goalActivationOf, goalSnapshotOf, preferLiveGoal, GoalActionResultLike, applySessionGoalAction } from './host/commands-goals.ts'
 export { resetCommandDirectoryCache, resolveCommandDirectory, goalActivationOf, goalSnapshotOf, preferLiveGoal, applyGoalAction } from './host/commands-goals.ts'
 export type { CommandRegistry, AgentLookup, FileUploadsLike, GoalViewLike, GoalLookup, CommandDescriptorView, GoalActivationView, GoalActionResultLike } from './host/commands-goals.ts'
 import { MOBILE_READ_FILE_MAX_BYTES, MOBILE_READ_IMAGE_MAX_BYTES, IMAGE_MIME } from './host/directory.ts'
@@ -86,7 +86,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import type { ChatWindowService } from './chat-window.ts'
 import { READ_CHAT_DEFAULT_ROWS, READ_CHAT_MAX_ROWS, type ChatPage } from './chat-window.ts'
-import { coalesceTurnMessages, EventFolder, foldEvents, type RenderMessage } from './mobile/render/messages.ts'
+import { indexHistoryReader } from './host/search-history.ts'
 import { processModel } from './mobile/render/process-rows.ts'
 import type { PreviewCacheService } from './preview-cache.ts'
 import type { SessionObserverRegistry } from './api-proxy-observe.ts'
@@ -95,7 +95,7 @@ import { PREVIEWS_MAX_SESSIONS } from './preview-cache.ts'
 import { fetchLatestVersion, isNewerVersion } from './latest-version.ts'
 import { readChatTailPage, readTurnBoundary } from './mobile-log-source.ts'
 import { readGitSummary } from './mobile-git.ts'
-import { SearchIndex, stripToolBlocks, type SearchIndexRow } from './search-index.ts'
+import { SearchIndex, stripToolBlocks } from './search-index.ts'
 import { SearchIndexer } from './search-indexer.ts'
 import pkg from '../package.json'
 
@@ -300,6 +300,7 @@ const MOBILE_READ_ATTACHMENT_METHOD = 'mobile.readAttachment'
  * is not looking at.
  */
 const MUX_ALWAYS_FORWARDED = new Set<string>([
+  'host/workspaces-invalidated',
   'session/subscribed',
   'session/queue',
   'session/jobs',
@@ -356,17 +357,8 @@ const MOBILE_FOLDERS_METHOD = 'mobile.folders'
  * is resolved host-side through `deps.resolveKey` in the handler.
  */
 
-/** One session.list page (thin phones load incrementally). */
 /** Concurrent SSE mux subscriptions allowed per server (reconnect-tolerant). */
 const MAX_SSE_SUBSCRIBERS = 8
-
-/** session.list sort cache: content key -> sorted row array (see dispatch). */
-
-/** 「刚结束」账本的落盘文件（位置同样由 perfDir 决定，源码里不出现本机路径）。 */
-/** 两次后台刷新之间的最小间隔：枚举要 6~30 秒，刷太勤会把宿主变成其他界面的瓶颈。 */
-/** 落盘快照的体积上限；超出即视为异常文件，不读。实测花名册快照约 2.3 MB（全局所有
- *  会话），所以这里必须留足余量 —— 上限设成 2 MB 时会被静默跳过、冷启动修复形同失效。 */
-const ROSTER_SNAPSHOT_MAX_BYTES = 16_000_000
 
 /**
  * 宿主记账：全局 mux 流里看到某会话 `turn/end` 就写一条「刚结束」。
@@ -394,7 +386,12 @@ function titleForSession(sessionId: string): string {
   return typeof snapshot === 'string' ? snapshot : ''
 }
 
-setFinishedRunNotifier(noteHostFinishedRun)
+setFinishedRunNotifier((sessionId, finishedAt, status, seq) => {
+  noteHostFinishedRun(sessionId, finishedAt, status)
+  if (seq !== undefined && sessionId.startsWith('session-') && processState.activeSearchIndexer?.observeTail(sessionId, seq)) {
+    scheduleSearchSync()
+  }
+})
 
 export function noteHostFinishedRun(sessionId: string, finishedAt: number, status: 'done' | 'stopped' | 'error' = 'done'): void {
   // 只记**主会话**：子代理的子会话 id 不带 `session-` 前缀（实测形如
@@ -471,11 +468,13 @@ export function noteHostFinishedRun(sessionId: string, finishedAt: number, statu
  * session-list TTL is also dropped so the new row set shows right away.
  */
 function invalidateRosterCaches(): void {
+  detachRosterReads()
+  markRosterHydrated()
   setRosterTtlCache(undefined)
-  processState.workspaceListTtlCache = undefined
-  processState.ordinarySearchSnapshotCache = undefined
+  setRosterOwnedCache(undefined)
+  processState.sessionProjectionSnapshots.clear()
   // 会话新增/归档/改名：索引要尽快跟上（否则新会话搜不到、已归档的还在）。
-  scheduleSearchSync()
+  invalidateSessionSearch()
 }
 
 /**
@@ -486,6 +485,7 @@ function invalidateRosterCaches(): void {
  */
 function invalidateSessionSearch(): void {
   processState.ordinarySearchSnapshotCache = undefined
+  processState.ordinarySearchSnapshotRefresh = undefined
   scheduleSearchSync()
 }
 
@@ -494,91 +494,10 @@ function scheduleSearchSync(): void {
   if (processState.searchSyncTimer !== undefined) return
   processState.searchSyncTimer = setTimeout(() => {
     processState.searchSyncTimer = undefined
-    void processState.activeSearchIndexer?.runOnce().catch(() => undefined)
+    processState.activeSearchIndexer?.kick()
   }, SEARCH_SYNC_DEBOUNCE_MS)
   processState.searchSyncTimer.unref?.()
 }
-
-/** TTL for the session→workspace/title attribution backing mobile.searchAll. */
-/** 当前在跑的索引器（宿主进程内唯一）：写操作后可以立刻催它增量同步。 */
-
-/**
- * sessionId → owning workspaceId + display title, from workspace.list's
- * attach relation and session.list's title projection. Cache refreshes every
- * LOCATE_TTL_MS; a failed enumeration returns empty maps so the search still
- * answers (hits just lack attribution and fall back to their snippet).
- */
-async function locateSessionMeta(apiProxy: ApiProxy): Promise<{
-  workspace: Map<string, string>
-  title: Map<string, string>
-  workspaceTitle: Map<string, string>
-}> {
-  const now = Date.now()
-  if (processState.locateSessionCache !== undefined && now - processState.locateSessionCache.at < LOCATE_TTL_MS) {
-    return processState.locateSessionCache
-  }
-  const workspace = new Map<string, string>()
-  const title = new Map<string, string>()
-  const workspaceTitle = new Map<string, string>()
-  try {
-    const [wsResponse, sessionResponse] = await Promise.all([
-      apiProxy.workspace.list({ rpcId: RpcId('dsh-palm-locate-ws'), payload: {} } as never),
-      apiProxy.sessions.list({ rpcId: RpcId('dsh-palm-locate-s'), payload: {} } as never),
-    ])
-    const wsValue = (wsResponse as { result?: { ok?: boolean; value?: { items?: Array<{ workspaceId: string; path?: string; title?: string; sessionIds?: string[] }> } } }).result?.value
-    const workspacePaths: Array<{ id: string; path: string }> = []
-    for (const item of wsValue?.items ?? []) {
-      if (typeof item.title === 'string' && item.title !== '') {
-        workspaceTitle.set(item.workspaceId, item.title)
-      }
-      if (typeof item.path === 'string' && item.path !== '') {
-        workspacePaths.push({ id: item.workspaceId, path: item.path })
-      }
-      for (const sessionId of item.sessionIds ?? []) {
-        workspace.set(sessionId, item.workspaceId)
-      }
-    }
-    const sessionValue = (sessionResponse as { result?: { ok?: boolean; value?: { items?: Array<{ sessionId: string; cwd?: string; projections?: { values?: Record<string, unknown> } }> } } }).result?.value
-    // Some sessions are not explicitly attached to a workspace, but were
-    // created under one of its directories. Longest-prefix cwd attribution
-    // recovers the owning workspace without another RPC and avoids labeling
-    // ordinary project sessions as standalone.
-    const normalizePath = (value: string): string => value.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
-    for (const item of sessionValue?.items ?? []) {
-      const values = item.projections?.values
-      const itemTitle = typeof values?.title === 'string' && values.title !== '' ? values.title : undefined
-      if (itemTitle !== undefined) title.set(item.sessionId, itemTitle)
-      if (!workspace.has(item.sessionId) && typeof item.cwd === 'string' && item.cwd !== '') {
-        const cwd = normalizePath(item.cwd)
-        const owner = workspacePaths
-          .filter(entry => {
-            const path = normalizePath(entry.path)
-            return cwd === path || cwd.startsWith(`${path}/`)
-          })
-          .sort((a, b) => normalizePath(b.path).length - normalizePath(a.path).length)[0]
-        if (owner !== undefined) workspace.set(item.sessionId, owner.id)
-      }
-    }
-  } catch {
-    // best-effort attribution
-  }
-  processState.locateSessionCache = { at: now, workspace, title, workspaceTitle }
-  return processState.locateSessionCache
-}
-/** Message-level hits kept per expanded session hit (bounded view). */
-
-
-/**
- * One authoritative roster for all search paths. Classification failures are
- * fail-closed: an unknown session must never leak a subagent conversation.
- *
- * 冷取一次要 3 秒（宿主那侧要扫会话 + 工作区），而 30 秒 TTL 一过又得重来 ——
- * 表现就是「隔一会儿再搜，第一次要等 3 秒」。所以缓存过期后先进 stale 窗口：
- * 立刻用旧名册作答，后台再刷新（子代理在索引阶段就已排除，旧名册最多让标签
- * 晚几分钟更新，不会漏出不该看的会话）。
- */
-
-
 
 interface SearchDocument {
   rows: SearchDocumentRow[]
@@ -647,7 +566,7 @@ export interface MobileApiDeps {
   pendingTracker: PendingTracker
   /** The resolved mobile composer preference (live per request). */
   mobileEnterToSend: () => boolean
-  /** The host command registry (absent when the commands service is not composed). */
+  sessionServices?: import('./host/session-agent.ts').SessionServices
   commands?: CommandRegistry | undefined
   /** The live agent registry (absent when the agent service is not composed). */
   agents?: AgentLookup | undefined
@@ -792,15 +711,15 @@ const MOBILE_API_METHOD_PREFIX = `${MOBILE_API_PREFIX}/`
  */
 import { registerSearchIndex } from './mobile/api/search-index-registry.ts'
 import type { MobileApiCtx } from './mobile/api/context.ts'
-import { LOCATE_TTL_MS, MAX_ATTACHMENT_BASE64_CHARS, ROSTER_TTL_MS, SEARCH_ALL_SESSIONS, SEARCH_MESSAGES_LIMIT, SEARCH_SYNC_DEBOUNCE_MS, SESSION_LIST_REFRESH_MIN_MS, SESSION_LIST_TTL_MS, SESSION_PAGE_SIZE, SESSION_SNAPSHOT_STALE_MS, USAGE_CACHE_TTL_MS } from './mobile/api/constants.ts'
+import { MAX_ATTACHMENT_BASE64_CHARS, ROSTER_TTL_MS, SEARCH_ALL_SESSIONS, SEARCH_MESSAGES_LIMIT, SEARCH_SYNC_DEBOUNCE_MS, SESSION_LIST_REFRESH_MIN_MS, SESSION_LIST_TTL_MS, SESSION_PAGE_SIZE, SESSION_SNAPSHOT_STALE_MS, USAGE_CACHE_TTL_MS } from './mobile/api/constants.ts'
 import { wrap } from './mobile/api/wrap.ts'
 import { workspaceList } from './mobile/api/workspace-list.ts'
-import { workspaceCreate, workspaceDelete, workspaceRename, workspaceArchiveSession } from './mobile/api/workspace-mutations.ts'
+import { workspaceCreate, workspaceDelete, workspaceRename, workspaceSetPin, workspaceArchiveSession } from './mobile/api/workspace-mutations.ts'
 import { settingsRead, settingsMutate } from './mobile/api/settings-handlers.ts'
 import { pushSubscribe, pushUnsubscribe } from './mobile/api/push-handlers.ts'
 import { pairDevices, pairRevoke, pairRename, pairSetPrimary } from './mobile/api/pair-handlers.ts'
 import { agentPresetList, subagentList } from './mobile/api/roster-handlers.ts'
-import { sessionCreate, sessionHistory, sessionSearch, sessionPrompt, sessionDeliveryCheck, sessionModels, sessionSelectModel, sessionRename, sessionCancel, sessionUpdateQueue } from './mobile/api/session-handlers.ts'
+import { sessionCreate, sessionHistory, sessionSearch, sessionPrompt, sessionDeliveryCheck, sessionModels, sessionSelectModel, sessionRename, sessionCancel, sessionResumeQueue, sessionUpdateQueue } from './mobile/api/session-handlers.ts'
 import { sessionList as sessionListHandler } from './mobile/api/session-list-handler.ts'
 import { pushConfig } from './mobile/api/push-config.ts'
 import { mobilePending, mobilePreferences, mobileTranscribe } from './mobile/api/mobile-handlers.ts'
@@ -824,7 +743,7 @@ import { mobileUsage } from './mobile/api/mobile-usage.ts'
 import { mobileSessionState, readGoalProjection } from './mobile/api/mobile-session-state.ts'
 import { readInboxProjection, shouldRefreshInbox } from './mobile/api/inbox-fresh.ts'
 import { ordinarySearchSnapshot } from './mobile/api/search-snapshot.ts'
-import { mobileSearch } from './mobile/api/mobile-search.ts'
+import { mobileSearch, searchDisabled } from './mobile/api/mobile-search.ts'
 export { shouldRefreshInbox }
 export { MOBILE_ALLOWLIST }
 // 索引库的登记与关闭搬到 api/search-index-registry.ts（B 步第一块）。
@@ -838,7 +757,7 @@ export function makeMobileApiRoutes(deps: MobileApiDeps): WebRoute[] {
 
   // ---- B2：闭包状态收拢到 ctx ----
   // 只收「一个 makeMobileApiRoutes 实例内部、被多个分支共用」的可变状态与三个共享
-  // 工具函数。模块级单例缓存（locateSessionCache / workspaceListTtlCache /
+  // 工具函数。模块级单例缓存（workspaceListTtlCache /
   // agentPresetTtlCache / ordinarySearchSnapshotCache / searchSyncTimer /
   // sessionProjectionSnapshots / inboxFreshAt / sessionListSortedCache / usageCache）
   // 搬进来会从「进程一份」变成「实例一份」，语义会变，原样留在模块作用域；
@@ -874,78 +793,17 @@ export function makeMobileApiRoutes(deps: MobileApiDeps): WebRoute[] {
       if (path === undefined) return undefined
       const index = await SearchIndex.open(path)
       if (index === undefined) return undefined
-      registerSearchIndex(index)
       const indexer = new SearchIndexer({
         index,
         // 花名册复用搜索那套快照：subagent / 空会话 / 已归档会话都在这里被排除。
-        listSessions: async () => (await ordinarySearchSnapshot(apiProxy)).sessions,
-        readRows: async (sessionId, beforeSeq, maxMessages) => {
-          const request = {
-            rpcId: RpcId('dsh-palm-search-index'),
-            payload: { sessionId, maxMessages, ...(beforeSeq === undefined ? {} : { beforeSeq }) },
-          }
-          const response = await apiProxy.sessions.history(request as never)
-          if (!response.result.ok) return { rows: [], hasMore: false }
-          const value = response.result.value as { events?: Array<{ event: unknown; view?: unknown }>; hasMore?: boolean } | undefined
-          // 历史页按「条数」切，切点可能落在一轮（turn）中间：这一页折出来的第一张卡
-          // 只是「半截回合」。手机端的窗口是按整轮折叠的，索引若按半截行建文档，就会
-          // 出现「搜得到、点过去一个高亮都没有」的命中（真机：一条命中的正文只存在于
-          // 索引里）。往前补读到 turn/start 或用户消息为止，索引与渲染才用同一个切点。
-          let rawEvents = value?.events ?? []
-          let hasMore = value?.hasMore === true
-          const isBoundary = (entry: { event?: unknown } | undefined): boolean => {
-            const type = (entry?.event as { type?: unknown } | undefined)?.type
-            return type === 'turn/start' || type === 'user/message'
-          }
-          for (let attempt = 0; attempt < 3; attempt += 1) {
-            if (rawEvents.length === 0 || isBoundary(rawEvents[0])) break
-            const oldestSeq = (rawEvents[0]?.event as { seq?: unknown } | undefined)?.seq
-            if (typeof oldestSeq !== 'number') break
-            const older = await apiProxy.sessions.history({
-              rpcId: RpcId('dsh-palm-search-index-align'),
-              payload: { sessionId, maxMessages, beforeSeq: oldestSeq },
-            } as never)
-            if (!older.result.ok) break
-            const olderValue = older.result.value as { events?: Array<{ event: unknown; view?: unknown }>; hasMore?: boolean } | undefined
-            const olderEvents = olderValue?.events ?? []
-            if (olderEvents.length === 0) break
-            // 补读必须真的更早：游标若被当成「含端点」，同一段会被重复读三遍。
-            const olderMax = olderEvents.reduce((max, item) => {
-              const at = (item.event as { seq?: unknown } | undefined)?.seq
-              return typeof at === 'number' && at > max ? at : max
-            }, -1)
-            if (olderMax < 0 || olderMax >= oldestSeq) break
-            rawEvents = [...olderEvents, ...rawEvents]
-            hasMore = olderValue?.hasMore === true
-          }
-          const events = rawEvents.map(entry => ({ ...(entry.event as object), ...(entry.view !== undefined ? { view: entry.view } : {}) }))
-          const folded = coalesceTurnMessages(new EventFolder(foldEvents(events as never)).snapshot())
-          const rows: SearchIndexRow[] = documentRows(folded).map(row => ({
-            messageId: row.messageId ?? `${sessionId}:${row.seq}`,
-            seq: row.seq,
-            ...(row.partId !== undefined ? { partId: row.partId } : {}),
-            text: row.text,
-            user: row.user,
-            // 结构坐标（图谱寻址）：原样透传，缺了就不写，让库里保持「未知」。
-            ...(row.turn === undefined ? {} : { turn: row.turn }),
-            ...(row.step === undefined ? {} : { step: row.step }),
-          }))
-          // 页游标取「这一页所有事件」的最小 seq：一整页工具/推理事件折叠后是 0 条文档，
-          // 但索引器仍然得往更早走，否则这个会话永远补不完。
-          let nextBeforeSeq: number | undefined
-          for (const entry of rawEvents) {
-            const seq = (entry.event as { seq?: unknown } | undefined)?.seq
-            if (typeof seq !== 'number') continue
-            if (nextBeforeSeq === undefined || seq < nextBeforeSeq) nextBeforeSeq = seq
-          }
-          return {
-            rows,
-            hasMore,
-            ...(nextBeforeSeq === undefined ? {} : { nextBeforeSeq }),
-          }
+        listSessions: async () => {
+          const snapshot = await ordinarySearchSnapshot(apiProxy)
+          return { sessions: snapshot.sessions, partial: snapshot.rosterPartial }
         },
+        readRows: indexHistoryReader(apiProxy),
         log: (message) => { console.log('[dsh-palm search-index]', message) },
       })
+      registerSearchIndex(index, indexer)
       ctx.searchIndexer = indexer
       processState.activeSearchIndexer = indexer
       indexer.start()
@@ -1074,7 +932,7 @@ export function makeMobileApiRoutes(deps: MobileApiDeps): WebRoute[] {
           fail('bad-request', '目标内容为空')
           return
         }
-        const outcome = applyGoalAction(deps, sessionId, action, objective)
+        const outcome = await applySessionGoalAction(deps, sessionId, action, objective)
         if (!outcome.ok) {
           fail(outcome.code, outcome.message)
           return
@@ -1200,6 +1058,9 @@ export function makeMobileApiRoutes(deps: MobileApiDeps): WebRoute[] {
         return { items, version: queueVersionForRead(sessionId, items as readonly { id: string; text: string }[]) }
       }
       const response = await dispatch(apiProxy, method, parsed?.payload, rpcId, abort.signal, readQueue)
+      if (method === 'session.search' && !abort.signal.aborted && searchDisabled(response)) {
+        return await mobileSearch(ctx, true)
+      }
       // Pass the request so large payloads (session.list, history pages) are
       // gzip-compressed for the phone link.
       writeJson(res, 200, response, {}, req)
@@ -1692,6 +1553,8 @@ async function dispatch(
     ['workspace.list', async (ctx) => workspaceList({ apiProxy: ctx.apiProxy, rpcId: ctx.rpcId, request: ctx.request })],
     ['workspace.create', async (ctx) => workspaceCreate({ apiProxy: ctx.apiProxy, rpcId: ctx.rpcId, request: ctx.request, invalidateRosterCaches })],
     ['workspace.rename', async (ctx) => workspaceRename({ apiProxy: ctx.apiProxy, rpcId: ctx.rpcId, request: ctx.request, invalidateRosterCaches })],
+    ['workspace.pinSession', ctx => workspaceSetPin(ctx, true)],
+    ['workspace.unpinSession', ctx => workspaceSetPin(ctx, false)],
     ['workspace.delete', async (ctx) => workspaceDelete({ apiProxy: ctx.apiProxy, rpcId: ctx.rpcId, request: ctx.request, invalidateRosterCaches })],
   // Session delete (= the desktop's archive semantics): the row leaves every
   // roster and never reappears after a refresh, while the session log stays
@@ -1710,6 +1573,7 @@ async function dispatch(
   ['session.rename', async (ctx) => sessionRename({ ...ctx, invalidateRosterCaches, invalidateSessionSearch })],
   ['session.cancel', async (ctx) => sessionCancel({ ...ctx, invalidateRosterCaches, invalidateSessionSearch })],
   ['session.updateQueue', async (ctx) => sessionUpdateQueue({ ...ctx, invalidateRosterCaches, invalidateSessionSearch, ...(readQueue === undefined ? {} : { readQueue }) })],
+  ['session.resumeQueue', async (ctx) => sessionResumeQueue({ ...ctx, invalidateRosterCaches, invalidateSessionSearch, ...(readQueue === undefined ? {} : { readQueue }) })],
   ['subagent.list', async (ctx) => subagentList(ctx)],
     ['settings.read', async (ctx) => settingsRead(ctx)],
     ['settings.mutate', async (ctx) => settingsMutate(ctx)],

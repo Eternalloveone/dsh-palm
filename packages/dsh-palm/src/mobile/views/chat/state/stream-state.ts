@@ -259,7 +259,7 @@ export interface UseChatStreamOptions {
   /** 唯一提交入口（缺口回填 / 实时合批都写这里）。 */
   commitRows: ChatSessionHandle['commitRows']
   /** 整份换行（重载尾页 / 缺口回填用折叠器的快照）。 */
-  applyMessages: (rows: RenderMessage[]) => void
+  applyMessages: (rows: RenderMessage[], options?: { live: boolean }) => void
   setHasOlder: (value: boolean) => void
   setError: (message: string) => void
   /**

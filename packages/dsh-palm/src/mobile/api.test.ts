@@ -74,7 +74,7 @@ describe('workspace roster window', () => {
 
   it('also re-asks after the session mutations that change a roster row', async () => {
     const calls = installFetch((call: RecordedCall) =>
-      call.method === 'workspace.list' ? { items: [] } : {},
+      call.method === 'workspace.list' ? { items: [] } : call.method === 'session.create' ? { sessionId: 's-1' } : {},
     )
     const api = await loadApi()
     await api.listWorkspaces()
@@ -124,7 +124,7 @@ describe('read coalescing', () => {
   })
 
   it('covers the other reads that repeated on a session open', async () => {
-    const calls = installFetch(() => ({}))
+    const calls = installFetch(() => ({ current: { provider: 'p', model: 'm' } }))
     const api = await loadApi()
     await Promise.all([api.fetchMobilePreferences(), api.fetchMobilePreferences()])
     await Promise.all([api.models('s-1'), api.models('s-1')])
@@ -150,7 +150,7 @@ describe('read coalescing', () => {
   })
 
   it('reuses the model directory for 30s, but re-reads it after a selection', async () => {
-    const calls = installFetch(() => ({}))
+    const calls = installFetch(() => ({ current: { provider: 'p', model: 'm' } }))
     const api = await loadApi()
     await api.models('s-1')
     await api.models('s-1')

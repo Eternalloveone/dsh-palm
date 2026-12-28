@@ -246,11 +246,11 @@ describe('architecture guardrails', () => {
   })
 
   it('outbox 存储只有 platform/offline.ts 写，视图只能经两个钩子触达', () => {
-    // 1) 谁直接写这个 store：只允许账本自己 + 建表（history-cache 负责 schema）。
+    // 1) 只有离线账本能访问 outbox，建表统一由 palm-db 负责。
     const touchStore = SOURCES
-      .filter((file) => /'outbox'/.test(stripComments(readFileSync(file, 'utf8'))))
+      .filter((file) => /['"`]outbox['"`]/.test(stripComments(readFileSync(file, 'utf8'))))
       .map(rel)
-      .filter(path => path !== 'platform/offline.ts' && path !== 'session/history-cache.ts')
+      .filter(path => path !== 'platform/offline.ts' && path !== 'platform/palm-db.ts')
     expect(touchStore, `除账本与建表外还有人碰 outbox store: ${touchStore.join(', ')}`).toEqual([])
 
     // 2) 视图侧谁 import 了 offline.ts：只许这两个钩子（其余一律经它们）。

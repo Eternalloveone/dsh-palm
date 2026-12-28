@@ -13,12 +13,12 @@ import { fetchPending } from '../../../api.ts'
 
 const fetchPendingMock = vi.mocked(fetchPending)
 
-type Sse = { live: boolean }
+type Sse = { live: boolean; pending?: string }
 
 function Harness({ running, foreground, sse }: { running: boolean; foreground: boolean; sse: Sse }) {
   const [approvals, setApprovals] = useState<PendingApproval[]>([])
   const [questions, setQuestions] = useState<PendingQuestionItem[]>([])
-  const mux = { isSseLive: () => sse.live }
+  const mux = { isSseLive: () => sse.live, pendingSnapshot: () => sse.pending ? [{ sessionId: sse.pending }] : [] }
   usePendingPoll({
     sessionId: 's-1',
     running,
@@ -41,6 +41,11 @@ afterEach(() => {
 })
 
 describe('usePendingPoll', () => {
+  it('recovers a parked task when opening its session even if the turn is idle', async () => {
+    render(<Harness running={false} foreground sse={{ live: true, pending: 's-1' }} />)
+    await waitFor(() => { expect(fetchPendingMock).toHaveBeenCalledWith('s-1') })
+  })
+
   it('does not poll while the turn is idle', async () => {
     render(<Harness running={false} foreground sse={{ live: true }} />)
     await new Promise(resolve => setTimeout(resolve, 20))

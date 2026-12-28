@@ -45,16 +45,13 @@ export interface SessionSnapshot {
   maxSeq: number
   /** 排队等下一轮的消息。 */
   queue: QueueItemView[]
+  queueKnown?: boolean
+  stale?: boolean
+  canResumeQueue?: boolean
+  pendingInput?: Array<'approval' | 'question' | 'other'>
   /** 队列版本：只有**手机端自己的写操作**会 +1，用来判"我那次写落地了吗"。 */
   queueRevision: number
-  /**
-   * 队列**内容指纹**（宿主按 id + 正文长度算）：任何客户端改了队列它都会变。
-   *
-   * 为什么要它：`queueRevision` 只由手机端自己的写操作递增，桌面端排一条消息时它不变，
-   * 而下面按「版本没变 = 队列没变」处理 —— 桌面排的消息手机永远看不到（2026-10-30 真机
-   * 复现：宿主 queue=1、手机 25 秒无排队条）。判定"权威队列变了没"必须用内容，而不是
-   * 谁写的计数器。老宿主没有这个字段时退回 `queueRevision` 判据。
-   */
+  /** Opaque host fingerprint, including same-length edits by other clients. */
   queueToken?: string
   /** 队列的单调版本（见 data/impl/session.ts 的同名字段；老宿主缺省）。 */
   queueVersion?: number
@@ -84,14 +81,8 @@ interface Entry {
   claimed: Set<string>
   /** 已经应用到仓里的队列版本（版本栅栏：不大于它的快照/帧一律不改队列）。 */
   queueVersion?: number
-  /**
-   * 重订阅基线（`session/subscribed`）记下的队列版本。
-   *
-   * 新连接是新的起点：之前那份队列可能已经过期，桌面端同样会把镜像清空。
-   * 记下当时的 `queueRevision`，在此之后直到宿主给出**更新的**队列
-   * （`session/queue` 帧或更高 revision 的快照）视图都是空的。
-   * 同 revision 的重放**不算**新数据 —— 否则一重放就画回来，等于没清。
-   */
+  queueRead?: symbol
+  /** Hide an old snapshot during resubscription until a newer baseline arrives. */
   queueRebaselineAt?: number
   /**
    * 「已插入本轮」的补充消息（**唯一写入点**）。
@@ -200,6 +191,18 @@ export function cachedRows(sessionId: string): ChatPage['rows'] {
  *  · 不再有空队列观察窗（空就是空，版本栅栏挡住陈旧投影）；
  *  · 不再按正文比对（身份走 `requestId` / 队列 id）。
  */
+/** A confirmed empty queue and an invalidated baseline must both override a cached mux row. */
+export function hasQueueObservation(sessionId: string): boolean {
+  const entry = entries.get(sessionId)
+  return !!entry && (entry.queueRebaselineAt !== undefined || entry.snapshot !== undefined || entry.fallbackQueue !== undefined)
+}
+
+export function canResumeQueue(sessionId: string, headId: string | undefined): boolean {
+  const snapshot = cachedSnapshot(sessionId)
+  return !!headId && snapshot?.canResumeQueue === true && !snapshot.turn.running && !snapshot.pendingInput?.length
+    && queueAuthoritative(sessionId) && queueView(sessionId).find(row => row.placement === 'queued')?.id === headId
+}
+
 export function queueView(sessionId: string): QueueItemView[] {
   const entry = entries.get(sessionId)
   if (entry === undefined) return []
@@ -410,18 +413,22 @@ export function queueAuthoritative(sessionId: string): boolean {
   // 还没有这个会话：没有任何「旧读数」可陈旧，不能因此拦下回填 —— 冷启动首帧
   // 正是「宿主重启把排队吞了、要把原文还给用户」的场景。
   if (entry === undefined) return true
+  if (entry.snapshot?.queueKnown === false) return false
   if (entry.queueRebaselineAt === undefined) return true
   return (entry.snapshot?.queueRevision ?? -1) > entry.queueRebaselineAt
 }
 
-/**
- * 重订阅基线：把当前看到的队列清掉，直到宿主给出更新的队列（见 `Entry.queueRebaselineAt`）。
- *
- * 调用点是 `session/subscribed` 帧（新一条连接的起点）。手机上原来清的是组件里
- * 的镜像数组；队列改成仓的只读投影之后，这个"清空"只能由仓来表达。
- */
+/** Scope replies to the latest read, the active subscription and the same resident session. */
+export function beginQueueRead(sessionId: string): () => boolean {
+  const entry = entryOf(sessionId)
+  const token = Symbol()
+  entry.queueRead = token
+  return () => entries.get(sessionId)?.queueRead === token
+}
+
 export function rebaselineQueueView(sessionId: string): void {
   const entry = entryOf(sessionId)
+  entry.queueRead = undefined
   entry.queueRebaselineAt = entry.snapshot?.queueRevision ?? -1
   // 版本基准同样作废：宿主进程重启后计数器从 0 开始，旧基准会让客户端
   // 永远拒绝新快照（队列冻结）。新连接的下一份快照就是新基准。
@@ -491,16 +498,7 @@ export function applyQueueAck(
   // 同版本要收（2026-11-11 真机「点完发送排队条不出现」）：宿主的版本只在**内容变化**
   // 时推进（见 host/queue-inbox 的 queueVersionForRead），所以"版本相同 + 内容不同"
   // 说明客户端手上的那个号来自事件帧，而 ack 是刚现读的活队列 —— 它更权威。
-  if (!applyQueueItems(sessionId, items, ack.queueVersion, true)) return false
-  // `queueView()` 在**有快照**时优先读 `snapshot.queue`（历史页带来那一份），
-  // 只写 `fallbackQueue` 会被它挡掉：真机上表现为"写入成功、界面不动"。
-  // 权威应答比手里的任何快照都新，所以这里同时覆盖快照里的队列。
-  const entry = entries.get(sessionId)
-  if (entry?.snapshot !== undefined) {
-    entry.snapshot = { ...entry.snapshot, queue: items }
-    publish(sessionId)
-  }
-  return true
+  return applyQueueItems(sessionId, items, ack.queueVersion, true)
 }
 export function applyQueueItems(
   sessionId: string,
@@ -523,6 +521,10 @@ export function applyQueueItems(
     entry.queueVersion = queueVersion
   }
   entry.fallbackQueue = items
+  // A newer versioned push or acknowledgement must also replace a resident snapshot.
+  if (entry.snapshot && queueVersion !== undefined) {
+    entry.snapshot = { ...entry.snapshot, queue: items, queueVersion, queueKnown: true }
+  }
   // 这一帧就是宿主的**新**队列：重订阅基线到此为止。
   entry.queueRebaselineAt = undefined
   // 这条回退路径也可能带着 steering 行（老宿主的 inbox 投影）：插入队列照样要观察。
@@ -564,54 +566,48 @@ export function claimQueueHead(sessionId: string): void {
  * 应用一份宿主快照（单调规则见模块头）。
  * @returns 是否真的改变了状态（调用方可以据此避免无谓渲染）。
  */
-export function applySnapshot(snapshot: SessionSnapshot): boolean {
+export function applySnapshot(snapshot: Omit<SessionSnapshot, 'rows'> & { rows?: SessionSnapshot['rows'] }): boolean {
   const entry = entryOf(snapshot.sessionId)
   const current = entry.snapshot
   const previousQueue = current?.queue ?? entry.fallbackQueue ?? []
-  const currentQueueLength = previousQueue.length
-  let changed = false
-  if (current === undefined) {
-    entry.snapshot = snapshot
-    if (snapshot.queueVersion !== undefined) entry.queueVersion = snapshot.queueVersion
-    changed = true
-  } else {
-    // 行按水位、队列按版本各自单调：允许"行更新但队列更旧"这种部分更新。
-    const rowsNewer = snapshot.maxSeq > current.maxSeq
-    // 队列"变了没"看内容指纹优先：桌面端入队不会动 queueRevision，只认计数器就会把
-    // 权威队列挡在门外（真机：宿主 queue=1，手机一直没有排队条）。
-    const queueTokenChanged = snapshot.queueToken !== undefined && snapshot.queueToken !== current.queueToken
-    // **版本栅栏**（2026-11-10 架构修法）：宿主给了单调版本时，只认「比已应用值更新」的快照。
-    // 同版本 = 队列自上次事件后没变过，哪怕投影内容不一样（陈旧投影）也不许改队列。
-    const versioned = snapshot.queueVersion !== undefined
-    const versionNewer = versioned && (entry.queueVersion === undefined || snapshot.queueVersion! > entry.queueVersion)
-    const queueNewer = versioned
-      ? versionNewer
-      : (snapshot.queueRevision > current.queueRevision || queueTokenChanged)
-    const turnChanged = current.turn.running !== snapshot.turn.running
-      || current.turn.turnStartAt !== snapshot.turn.turnStartAt
-    if (rowsNewer || queueNewer || turnChanged) {
-      // 更新的一版队列到了：重订阅基线自动失效。
-      if (queueNewer) entry.queueRebaselineAt = undefined
-      entry.snapshot = {
-        sessionId: snapshot.sessionId,
-        rows: rowsNewer ? snapshot.rows : current.rows,
-        maxSeq: rowsNewer ? snapshot.maxSeq : current.maxSeq,
-        queue: queueNewer ? snapshot.queue : current.queue,
-        queueRevision: queueNewer ? snapshot.queueRevision : current.queueRevision,
-        ...(queueNewer && snapshot.queueVersion !== undefined ? { queueVersion: snapshot.queueVersion } : {}),
-        ...(queueNewer && snapshot.queueToken !== undefined
-          ? { queueToken: snapshot.queueToken }
-          : (current.queueToken === undefined ? {} : { queueToken: current.queueToken })),
-        turn: turnChanged || rowsNewer ? snapshot.turn : current.turn,
-        asOf: snapshot.asOf,
-      }
-      changed = true
-    }
-    if (versionNewer && snapshot.queueVersion !== undefined) entry.queueVersion = snapshot.queueVersion
+  // A metadata-only read can advance the turn and queue, never the row watermark.
+  const rowsNewer = !snapshot.stale && Array.isArray(snapshot.rows)
+    && (!current || snapshot.maxSeq > current.maxSeq)
+  const version = snapshot.queueVersion
+  const queueNewer = snapshot.queueKnown !== false && (version !== undefined
+    ? entry.queueVersion === undefined || version > entry.queueVersion
+    : entry.queueVersion === undefined && (!current || current.queueKnown === false
+      || snapshot.queueRevision > current.queueRevision
+      || (snapshot.queueToken !== undefined && snapshot.queueToken !== current.queueToken)))
+  const turnNewer = !snapshot.stale && (!current || snapshot.asOf >= current.asOf)
+  const turnChanged = turnNewer && (current?.turn.running !== snapshot.turn.running
+    || current.turn.turnStartAt !== snapshot.turn.turnStartAt
+    || current.turn.lastEventAt !== snapshot.turn.lastEventAt)
+  const resume = turnNewer ? snapshot.canResumeQueue === true && snapshot.queueKnown !== false : current?.canResumeQueue
+  const pendingInput = turnNewer ? snapshot.pendingInput : current?.pendingInput
+  let changed = !current || rowsNewer || queueNewer || turnChanged
+    || !!current.canResumeQueue !== !!resume || current.pendingInput?.join() !== pendingInput?.join()
+  if (queueNewer) {
+    entry.queueRebaselineAt = undefined
+    entry.queueVersion = version
   }
-  // 插入队列跟着同一份原子快照落地：turnStartAt 推进轮号，steering 行按并集合并。
+  const queueToken = queueNewer ? snapshot.queueToken : current?.queueToken
+  entry.snapshot = {
+    sessionId: snapshot.sessionId,
+    rows: rowsNewer ? snapshot.rows! : current?.rows ?? [],
+    maxSeq: rowsNewer ? snapshot.maxSeq : current?.maxSeq ?? -1,
+    queue: queueNewer ? snapshot.queue : previousQueue,
+    queueRevision: queueNewer ? snapshot.queueRevision : current?.queueRevision ?? 0,
+    ...(!queueNewer && (current?.queueKnown === false || (!current && !entry.fallbackQueue)) ? { queueKnown: false } : {}),
+    ...(entry.queueVersion === undefined ? {} : { queueVersion: entry.queueVersion }),
+    ...(queueToken === undefined ? {} : { queueToken }),
+    ...(resume ? { canResumeQueue: true } : {}),
+    ...(pendingInput ? { pendingInput } : {}),
+    turn: turnNewer || !current ? snapshot.turn : current.turn,
+    asOf: turnNewer || !current ? snapshot.asOf : current.asOf,
+  }
   const insertIds = entry.inserts.map(item => item.id).join('\u0000')
-  advanceInsertTurn(entry, snapshot.turn.turnStartAt)
+  if (turnNewer) advanceInsertTurn(entry, snapshot.turn.turnStartAt)
   const nowMs = Date.now()
   applyInsertObservation(entry, insertCandidatesOf(entry.snapshot?.queue ?? [], entry.insertTurnNo, nowMs), nowMs)
   if (entry.inserts.map(item => item.id).join('\u0000') !== insertIds) changed = true

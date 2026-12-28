@@ -183,9 +183,15 @@ export default [
       await ctx.waitForChatRows(page)
       const box = await openInSessionSearch(page)
       const activeKey = () => page.evaluate(() => {
-        const node = document.querySelector('.chat-search-mark-active')
-        if (node === null) return null
-        return node.textContent + '|' + Math.round(node.getBoundingClientRect().top)
+        const active = document.querySelectorAll('mark.chat-search-mark-active')
+        const node = active[0]
+        const row = node?.closest('[data-row-key]')
+        const view = node?.closest('.chat-scroll')?.getBoundingClientRect()
+        if (active.length !== 1 || !row || !view) return null
+        const box = node.getBoundingClientRect()
+        if (box.bottom <= view.top || box.top >= view.bottom) return null
+        const ordinal = [...row.querySelectorAll('mark.chat-search-mark')].indexOf(node)
+        return ordinal < 0 ? null : row.dataset.rowKey + '#' + ordinal
       })
       const candidates = [...await repeatedTerms(page), '会话', '支付', '编译', '完成', '可以', '失败']
       for (const term of candidates) {
@@ -193,11 +199,12 @@ export default [
         if (marks < 2) continue
         await page.waitForTimeout(400)
         const before = await activeKey()
+        ctx.assert(before !== null, '跳转前没有唯一可见的高亮落点')
         await page.locator('[aria-label="下一个"]').first().click()
         await page.waitForTimeout(700)
         const after = await activeKey()
-        ctx.assert(after !== null, '点完读不到计数')
-        // 落点必须换了一格：位置变化，或（同一行内）容器滚动导致坐标变化。
+        ctx.assert(after !== null, '跳转后没有唯一可见的高亮落点')
+        // 同一行里的多处命中可以有相同纵坐标，滚动也能让同一处命中的纵坐标改变。
         ctx.assert(before !== after, `点「下一个」后落点没变：${before} → ${after}`)
         return `${term} → 落点 ${before} → ${after}`
       }

@@ -9,6 +9,7 @@ import { startTransition, type Dispatch, type SetStateAction } from 'react'
 import type { MuxFrame, JobView } from '../../../../api-proxy-types'
 import type { TodoSnapshot, WireEvent } from '../../../render/messages.ts'
 import { queueItemViewOf } from '../../../data/session.ts'
+import { invalidateReadCoalescing } from '../../../data/read-coalescing.ts'
 import type { PendingApproval, PendingQuestionItem, QueueItemView } from '../../../api.ts'
 import { parsePermissionSelect, type PermissionSelectValue } from '../../../components/sheets.tsx'
 import type { MobileGoal } from '../../../session/goal-projection.ts'
@@ -181,7 +182,7 @@ function dispatchFrameInner(ctx: FrameContext, frame: MuxFrame, frameRpcId?: str
     return
   }
   if (frame.type === 'question/resolved') {
-    onQuestionResolved(ctx)
+    onQuestionResolved(ctx, String(frame.questionRpcId))
     return
   }
 }
@@ -384,6 +385,8 @@ function onSubscribed(ctx: FrameContext): void {
   // 队列的清空动作归会话仓（W3-6）：组件里不再有队列数组，清空只能由仓表达。
   // 之后到达的队列帧/更高 revision 的快照会自动让基线失效（见 session-store）。
   startTransition(() => { ctx.rebaselineQueueView(ctx.sessionId); ctx.setJobs([]) })
+  invalidateReadCoalescing()
+  ctx.refreshInbox({ fresh: true })
   // 新一条连接的基线帧：断线期间丢掉的 turn/end（或 turn/start）不会重放，
   // 手机就会一直显示在跑，或者该亮的时候不亮。基线一到就核一次。
   ctx.reconcileRunning()
@@ -450,6 +453,6 @@ function onQuestionRequested(
 }
 
 /** `question/resolved`：问题批次结束，面板清空。 */
-function onQuestionResolved(ctx: FrameContext): void {
-  startTransition(() => { ctx.setPendingQuestions([]) })
+function onQuestionResolved(ctx: FrameContext, rpcId: string): void {
+  startTransition(() => { ctx.setPendingQuestions(current => current.filter(q => q.rpcId && q.rpcId !== rpcId)) })
 }

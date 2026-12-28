@@ -18,6 +18,7 @@
 import { useCallback, useMemo, useSyncExternalStore } from 'react'
 import {
   queueView,
+  hasQueueObservation,
   sessionStoreVersion,
   subscribeSessionStore,
 } from '../../../stream/session-store.ts'
@@ -48,7 +49,7 @@ export function useSessionQueue(sessionId: string, fallback?: QueueFallback): Qu
 
   return useMemo(() => {
     const items = queueView(sessionId)
-    if (items.length > 0 || fallback === undefined) return items
+    if (items.length > 0 || fallback === undefined || hasQueueObservation(sessionId)) return items
     const seeded = fallback()
     return seeded.length > 0 ? seeded : items
   }, [sessionId, version, fallback])
