@@ -76,10 +76,10 @@ The maintainer cuts releases from `main` with `vX.Y.Z` tags; the changelog
 lives in [CHANGELOG.md](CHANGELOG.md). If you depend on this package,
 pin a release tag rather than `main`.
 
-**One commit per version.** A version's work stays uncommitted until release,
-then becomes a single `vX.Y.Z: release dsh-palm (…)` commit plus an annotated
-tag — no history rewriting, no force pushes. That release commit is what gets
-soaked, and the tag is cut from it.
+**One verified release commit.** The tag points to the exact
+`vX.Y.Z: release dsh-palm (…)` commit that completed the soak. Keep any
+intermediate commits already on the public branch. Record the full 40-character
+commit ID before starting the soak.
 
 ### The gated path
 
@@ -97,15 +97,16 @@ Once it graduates, the tag is cut from the commit that was soaked — nothing ne
 is committed at release time:
 
 ```powershell
-# on the soak lane, after bumping packages/dsh-palm/package.json and writing the CHANGELOG section
-pnpm verify                                       # the same gate CI runs, locally
+# In an isolated checkout with a running 0.4 fixture, before promotion
+node tools/dsh-canary/verify-local.mjs $canary dry-run $sha
+# Only after the checks and device acceptance pass and the soak graduates
 git checkout main && git merge --ff-only test     # fast-forward only
-node scripts/release.mjs --from-head --expect-sha <sha> --apply --push --gh-release
-node scripts/release.mjs --check 1.4.0 --wait     # CI and registry verification
+node scripts/release.mjs --from-head --preserve-history --expect-sha $sha --apply --push --gh-release
+node scripts/release.mjs --check 2.2.0 --wait     # CI and registry verification
 ```
 
-Without that local orchestrator the same tag can be cut the older way, with the
-release commit created at release time:
+For a version developed entirely on top of the previous release tag, the
+older workflow can create the release commit at release time:
 
 ```powershell
 # after bumping packages/dsh-palm/package.json and writing the CHANGELOG section
@@ -121,8 +122,9 @@ node scripts/release.mjs --check 1.4.0 --wait     # CI and registry verification
   The pre-push hook runs its `--profile push` subset.
 - `--from-head` releases the commit that is already `HEAD`: it makes no commit
   and instead checks that the tree is clean, that the HEAD subject is the
-  `vX.Y.Z:` release commit, that `HEAD~1` is the previous release tag and — when
-  given — that `HEAD` matches the `--expect-sha` that was soaked. The version
+  `vX.Y.Z:` release commit, and that its parent is the previous release tag by
+  default. With `--preserve-history`, the previous tag must be an ancestor and
+  `--expect-sha` must match the full SHA that completed the soak. The version
   comes from `package.json`, so a tag can no longer disagree with the package.
 - Pushing the tag is what publishes: `.github/workflows/publish.yml` releases to
   npmjs and GitHub Packages. A version without a hyphen goes straight to npm

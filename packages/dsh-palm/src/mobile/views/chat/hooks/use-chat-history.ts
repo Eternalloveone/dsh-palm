@@ -212,7 +212,13 @@ export function useChatHistory(options: ChatHistoryOptions): ChatHistoryHandle {
     // Anchor BEFORE the request: React's commit-time focus restoration can
     // zero scrollTop while the old page is swapped, so measuring after the
     // await would anchor to the wrong content.
-    const anchor = capturePrependAnchor(getScrollRef.current(), silent)
+    const scrollAtRequest = getScrollRef.current()
+    // A search jump may still have follow enabled once the locate timer expires.
+    // Filling a gap is an explicit decision to keep reading at this position.
+    if (!silent && beforeSeqOverride !== undefined && scrollAtRequest) {
+      scrollAtRequest.scrollEvent({ type: 'gesture', at: Date.now(), gap: scrollAtRequest.gapPx(), up: true })
+    }
+    const anchor = capturePrependAnchor(scrollAtRequest, silent)
 
     const controller = new AbortController()
     const requestEpoch = epochRef.current

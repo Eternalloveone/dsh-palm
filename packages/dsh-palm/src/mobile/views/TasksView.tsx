@@ -310,6 +310,7 @@ export function TasksView(props: TasksViewProps) {
                     <li key={row.sessionId}>
                       <Button
                         className="tasks-row"
+                        data-session-id={row.sessionId}
                         onClick={() => { openRow(row.sessionId) }}
                       >
                         <span className="tasks-meta">{row.status}</span>

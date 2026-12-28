@@ -99,6 +99,9 @@ await withFixture(dir, async (call, { base, fixture, deviceId }) => {
       }
       await seekFirst()
       await fill.waitFor()
+      // Let the temporary search anchor expire before testing manual gap fills.
+      await page.waitForTimeout(2100)
+      await seekFirst()
       for (let i = 0; i < 8 && await fill.count(); i++) {
         const previous = await fill.evaluate(el => el.nextElementSibling?.getAttribute('data-mid'))
         await fill.click()
@@ -106,7 +109,9 @@ await withFixture(dir, async (call, { base, fixture, deviceId }) => {
           const button = [...document.querySelectorAll('.chat-load-older')].find(node => node.textContent === '加载中间消息')
           return !button || button.nextElementSibling?.getAttribute('data-mid') !== id
         }, previous)
-        await seekFirst()
+        await page.waitForTimeout(500)
+        assert.ok(await page.locator('.chat-scroll').evaluate(el => el.scrollTop < 100 &&
+          el.querySelector('.chat-msg-text')?.textContent.includes('检查第 1 组')), 'gap fill lost the reading position')
         console.log(engine, 'gap fill', i + 1, await page.locator('.chat-msg-text').nth(1).innerText())
       }
       assert.equal(await fill.count(), 0)

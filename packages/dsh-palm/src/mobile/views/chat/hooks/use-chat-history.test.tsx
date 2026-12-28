@@ -1,4 +1,4 @@
-// @vitest-environment jsdom
+﻿// @vitest-environment jsdom
 import { act, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ChatPageResult } from '../../../data/chat-page.ts'
@@ -151,11 +151,15 @@ describe('useChatHistory', () => {
   it('tracks disjoint history after a deep jump and clears gaps on switch', async () => {
     loadChatPageMock.mockResolvedValueOnce(page([row(1)], false)).mockResolvedValueOnce(page([row(6), row(7)]))
       .mockResolvedValueOnce(page([row(1), row(2)], false))
-    const view = render(<Harness firstSeq={10} />)
+    const scrollEvent = vi.fn()
+    const scroll = { scrollRef: { current: undefined }, scrollEvent, gapPx: () => 900 } as unknown as ChatScrollHandle
+    const view = render(<Harness firstSeq={10} scroll={scroll} />)
     handle!.loadOlder(true, 2, false, 80)
     await vi.waitFor(() => expect(handle!.gaps).toEqual([{ from: 2, before: 10 }]))
-    view.rerender(<Harness firstSeq={1} />)
+    expect(scrollEvent).not.toHaveBeenCalled()
+    view.rerender(<Harness firstSeq={1} scroll={scroll} />)
     handle!.loadOlder(false, 10, false, 80)
+    expect(scrollEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'gesture', gap: 900, up: true }))
     await vi.waitFor(() => expect(handle!.gaps).toEqual([{ from: 2, before: 6 }]))
     expect(handle!.hasOlder).toBe(false)
     handle!.loadOlder(false, 6, false, 80)

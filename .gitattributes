@@ -1,0 +1,3 @@
+# Keep generated assets byte-identical to their generators on Windows.
+packages/dsh-palm/assets/skins/**/*.svg text eol=lf
+packages/dsh-palm/src/mobile/mobile-styles.ts text eol=lf

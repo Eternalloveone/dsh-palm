@@ -29,19 +29,34 @@ export default [
     id: 'runs.count-matches-host',
     group: 'runs',
     surface: 'chat',
-    title: '任务页「进行中」的行数与宿主在跑的会话一致',
+    title: '任务页的运行会话与宿主实时一致，含转入待处理的会话',
     async run(ctx, { page }) {
       await ctx.waitForChatRows(page)
       await openTasks(page)
-      await page.waitForTimeout(2000)
-      const cards = await page.evaluate(() =>
-        document.querySelectorAll('section[aria-label="进行中"] .tasks-row').length,
-      )
-      const running = ctx.fixtures.running.length
-      // 宿主统计的「在跑会话」包含子代理会话，而任务页只列顶层聊天，
-      // 所以口径是「至少 1 行」，不能直接等号比较（那会误报）。
-      ctx.atLeast(cards, Math.min(1, running), `任务行数量（屏幕上 ${cards}，宿主在跑 ${running}）`)
-      return `屏幕 ${cards} / 宿主 ${running}`
+      await page.locator('.tasks-filters').waitFor({ state: 'visible' })
+      const readRunning = async () => {
+        const ids = (await ctx.rpc.call('mobile.runningSessions', {}))?.sessionIds
+        ctx.assert(Array.isArray(ids) && ids.every(id => typeof id === 'string' && id), '宿主未返回有效的运行会话列表')
+        return new Set(ids)
+      }
+      // 发现夹具后其他用例可能已结束任务。读取页面前后各取一次快照，允许页面轮询追上变化。
+      const deadline = Date.now() + 10000
+      let detail
+      do {
+        const before = await readRunning()
+        const { live, waiting, error } = await page.evaluate(() => {
+          const rows = state => Array.from(document.querySelectorAll(`.tasks-group[data-state="${state}"] .tasks-row`), el => el.dataset.sessionId)
+          return { live: rows('live'), waiting: rows('waiting'), error: !!document.querySelector('.tasks-page-body .settings-note') }
+        })
+        const current = await readRunning()
+        const stable = before.size === current.size && [...before].every(id => current.has(id))
+        const cards = [...live, ...waiting.filter(id => current.has(id))]
+        detail = `屏幕 ${cards.length} / 宿主 ${current.size}，快照稳定 ${stable}，读取异常 ${error}`
+        if (stable && !error && cards.length === current.size && new Set(cards).size === cards.length &&
+            cards.every(id => current.has(id))) return detail
+        await page.waitForTimeout(500)
+      } while (Date.now() < deadline)
+      throw new Error(`任务页运行会话不一致：${detail}`)
     },
   },
   {

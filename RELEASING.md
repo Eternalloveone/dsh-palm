@@ -1,6 +1,6 @@
 # 发布清单（dsh-palm）
 
-一版一提交：一个版本的所有改动收在一个 `release: vX.Y.Z` 提交里，tag 打在这个提交上。
+候选提交标题用 `vX.Y.Z: release dsh-palm (...)`。保留已推送的中间提交，验证和打标使用同一个完整 SHA。
 下面按顺序做，任何一关红了就停，不要往下走。
 
 ## 0. 开工前确认
@@ -8,7 +8,7 @@
 | 检查 | 命令 | 期望 |
 |---|---|---|
 | 工作区干净 | `git status --short` | 空 |
-| 分支与远端同步 | `git fetch && git status -sb` | `main...origin/main`，无 ahead/behind |
+| 分支与远端同步 | `git fetch origin main && git status -sb` | 候选分支包含 origin/main，正式发布前确认可以快进 |
 | 版本号 | `node -p "require('./packages/dsh-palm/package.json').version"` | 与要发的号一致 |
 | 上一版 tag | `git tag --list "v*" | tail -3` | 上一版在，便于写 changelog |
 
@@ -18,68 +18,41 @@
 |---|---|
 | `CHANGELOG.md` | `## [Unreleased]` 全部并入新版小节；标题写 `## [X.Y.Z] - YYYY-MM-DD`；Unreleased 留空并写「暂无」；底部补 `[X.Y.Z]:` 链接 |
 | `COMPATIBILITY.md` | 兼容矩阵加一行（含实测证据与退化说明）；「版本带说明」换成新版的值；引擎/peer 与实际一致 |
-| `README.md` / `README.zh-CN.md` | 特性列表、验收入口、破坏性变更（若有） |
+| `README.md` / `README.en.md` | 特性列表、验收入口、破坏性变更（若有） |
 | `packages/dsh-palm/package.json` | `version`、`dsh.engines.dsh`、`peerDependencies` 一处都不能漏 |
 | 工具 README | `tools/mobile-verify/README.md`、`tools/dsh-canary/README.md` 的实测结论与当前版本对齐 |
 
-## 2. 五道硬门禁（全绿才能继续）
+## 2. 固定候选与隔离构建
+
+逐项审查并按路径暂存，检查 `git diff --cached --check` 后在 test 提交。保存 `$sha = git rev-parse HEAD` 的 40 位值。在独立、干净的检出中工作，避免改写日用 profile 链接的 lib。使用锁文件安装依赖并按 [canary 指南](tools/dsh-canary/README.md) 生成夹具和候选包。
+
+核对 npm 和 pnpm 包的文件清单、运行文件内容、版本和 peer 声明。应包含 lib 与资源，排除源码树、测试、探针、私有数据和 sourcemap。记录候选归档 SHA-256 并与灰度安装内容逐文件比对。
+
+## 3. 发布前验证
+
+- 在包目录运行 `node scripts/adapt-matrix.mjs --local`，逐项检查六组 SDK 的安装、类型检查与测试。在独立检出中复现 CI 的 Node 版本与检查项。
+- 从仓库根目录对隔离的 0.4.0-rc.1 执行 `node tools/dsh-canary/verify-local.mjs $canary dry-run $sha`。核对严格发布检查全部通过（2.2.0 为 19 项）。另在 0.3.0-rc.5 检查旧接口，覆盖搜索、历史补载、斜杠命令、皮肤、离线投递和 2.1.0 升降级。
+- 对同一候选包做 24 小时灰度，成功率至少 95%，最后一次成功距今不超过 30 分钟。复核探针覆盖与间隔、24 小时内的生命周期工具自测、真实手机验收记录。单独记录中文选词、附件、PWA 冷启动、离线恢复、通知和滚动。
+- 发现失败先修复。候选变更后重新固定 SHA 和包摘要并重新验证。
+
+## 4. 正式发布前确认
+
+仅在验收通过且获准发布后，确认 origin/main 没有新分叉、远端无同名 tag、npm 尚无目标版本，再快进 main。保留预演时记录的 $sha，禁止以新 HEAD 覆盖。
 
 ```powershell
-# ① 类型 + 单测 + 构建
-cd packages\dsh-palm
-pnpm typecheck
-pnpm test
-pnpm build
-
-# ② 手机端验收（67 条，真宿主 + 真浏览器）
-pnpm verify:mobile
-
-# ③ SDK 适配矩阵（容器里逐版本重装 SDK 再编译+单测）
-pnpm verify:adapt
-
-# ④ 金丝雀真跑（独立 HOME + 3099，验证"能跑起来"而不只是"能编译"）
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\dsh-canary\start.ps1
-node tools\dsh-canary\probe-api.mjs
-node tools\dsh-canary\probe-session.mjs
-# 跑完把金丝雀进程停掉，别长期占端口
-
-# ⑤ 官方门禁（install/build/coverage/typecheck/audit/hygiene/secrets/pack/commitlint）
-pnpm verify
-
-# ⑥ 密钥扫描（已并入 ⑤，单独跑一次也是一行）
-pnpm verify:secrets
+git switch main
+git merge --ff-only test
+if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne $sha) { throw 'Candidate mismatch' }
 ```
 
-## 3. 打包自检
-
-```powershell
-cd packages\dsh-palm
-npm pack --dry-run
-```
-
-要确认的三件事：
-
-1. `lib/**/*.js`、`lib/**/*.d.ts`、`assets/`、`src/`（不含测试）在包里；
-2. 测试文件、`tools/`、探针脚本**不在**包里；
-3. 包大小与上一版同量级（`lib/mobile.js` 约 600 KB 属正常）。
-
-## 4. 提交与打 tag
-
-```powershell
-# 一个版本一个提交
-git add -A
-git commit -m "release: vX.Y.Z"
-git tag -a vX.Y.Z -m "dsh-palm X.Y.Z：<一句话概括>"
-```
-
-## 5. 发布（只推 tag，绝不在本机 publish）
+## 5. 发布（推送 main 和精确 tag，由 CI 发布）
 
 **不要在本机跑 `npm publish`。** npm 页面上的绿色「Provenance」徽章只在发布当下由 CI 的 OIDC 证明生成，事后补不了：本机手发出来的版本永久缺徽章（2.0.0 就是这么丢的——18:12 手发，CI 18:18 才开跑，发现版本已存在就跳过了带证明的发布；1.2.0、1.3.1 同病）。
 
 这道护栏现在有牙齿：`packages/dsh-palm/package.json` 的 `prepublishOnly` 会跑 `scripts/publish-guard.mjs`，在本机执行 `npm publish` / `pnpm publish` 直接 exit 1 并告诉你改成推 tag（CI 里 `GITHUB_ACTIONS=true` 才放行）。只有真应急才用 `PALM_ALLOW_LOCAL_PUBLISH=1` 绕过——该版本不会有徽章，记得在 release notes 里写明。
 
 ```powershell
-git push origin main --follow-tags
+node scripts/release.mjs --from-head --preserve-history --expect-sha $sha --apply --push --gh-release
 ```
 
 推完去 Actions 看 `publish` 工作流跑完（质量门禁 + 真发，约 5–15 分钟，排队久时更慢），再验三样：
@@ -114,7 +87,7 @@ npm view @eternalloveone/dsh-palm dist.attestations.url --json  # 必须非空 �
 | 坑 | 现象 | 处理 |
 |---|---|---|
 | PowerShell 5.1 写 UTF-8 带 BOM | 宿主读 profile/JSON 直接 `SyntaxError: Unexpected token '﻿'` | 用 `.NET` 的 `UTF8Encoding($false)`，或本仓 `write`/`edit` 工具 |
-| `$HOME` 是只读 | 脚本里 `$Home = ...` 报错，路径算成 `C:\Users\<用户>\profiles\web` | 换变量名 |
+| `$HOME` 是只读 | 脚本里 `$Home = ...` 报错，路径算成 `$HOME\profiles\web` | 换变量名 |
 | 宿主编译产物不重载 | 改了 host 侧代码但手机行为没变 | 宿主侧改动必须重启 dsh；手机侧改动刷新页面即可 |
 | 本地门禁全绿、CI 却红 | `pnpm verify` 原来**不含** gitleaks，而 CI 的 `release-preflight` 会用
 它扫密钥；一个「名字带 `_KEY` 的 localStorage 常量」被判成泄露的密钥，本地 8/8 全绿，
