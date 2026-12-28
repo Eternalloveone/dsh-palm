@@ -46,7 +46,10 @@ export default [
         const before = await readRunning()
         const { live, waiting, error } = await page.evaluate(() => {
           const rows = state => Array.from(document.querySelectorAll(`.tasks-group[data-state="${state}"] .tasks-row`), el => el.dataset.sessionId)
-          return { live: rows('live'), waiting: rows('waiting'), error: !!document.querySelector('.tasks-page-body .settings-note') }
+          // The clear-history hint and empty state also use .settings-note.
+          const error = Array.from(document.querySelectorAll('.tasks-page-body .settings-note'))
+            .some(el => el.textContent.trim().startsWith('读取任务失败'))
+          return { live: rows('live'), waiting: rows('waiting'), error }
         })
         const current = await readRunning()
         const stable = before.size === current.size && [...before].every(id => current.has(id))
